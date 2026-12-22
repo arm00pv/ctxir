@@ -106,3 +106,78 @@ class TraceRecorder:
                 else 0.0
             ),
         }
+
+    def to_otlp_payload(self, service_name: str = "ctxir") -> dict[str, Any]:
+        """Export recorded events as an OpenTelemetry OTLP/JSON `resourceSpans` document."""
+        spans: list[dict[str, Any]] = []
+        trace_id = (
+            (self.events[0].stable_prefix_hash or "0" * 32)[:32].ljust(32, "0")
+            if self.events
+            else "0" * 32
+        )
+        for idx, ev in enumerate(self.events):
+            dt = _dt.datetime.strptime(ev.timestamp_utc, "%Y-%m-%dT%H:%M:%S.%fZ").replace(
+                tzinfo=_dt.timezone.utc
+            )
+            end_ns = int(dt.timestamp() * 1_000_000_000)
+            start_ns = max(0, end_ns - (ev.latency_ms * 1_000_000))
+            attrs: list[dict[str, Any]] = [
+                {"key": "ctxir.event", "value": {"stringValue": ev.event}},
+                {"key": "gen_ai.request.model", "value": {"stringValue": ev.model or ""}},
+                {"key": "gen_ai.system", "value": {"stringValue": ev.provider or ""}},
+                {"key": "gen_ai.usage.input_tokens", "value": {"intValue": str(ev.input_tokens)}},
+                {"key": "gen_ai.usage.cached_tokens", "value": {"intValue": str(ev.cached_tokens)}},
+                {"key": "gen_ai.usage.output_tokens", "value": {"intValue": str(ev.output_tokens)}},
+                {"key": "ctxir.cost_usd", "value": {"doubleValue": ev.cost_usd}},
+                {"key": "ctxir.budget_pressure", "value": {"doubleValue": ev.budget_pressure}},
+                {"key": "ctxir.verified", "value": {"boolValue": ev.verified}},
+            ]
+            if ev.ttft_ms is not None:
+                attrs.append({"key": "ctxir.ttft_ms", "value": {"intValue": str(ev.ttft_ms)}})
+            if ev.stable_prefix_hash:
+                attrs.append(
+                    {
+                        "key": "ctxir.stable_prefix_hash",
+                        "value": {"stringValue": ev.stable_prefix_hash},
+                    }
+                )
+            if ev.action:
+                attrs.append({"key": "ctxir.routing.action", "value": {"stringValue": ev.action}})
+            spans.append(
+                {
+                    "traceId": trace_id,
+                    "spanId": f"{idx + 1:016x}",
+                    "name": f"ctxir.{ev.event}",
+                    "kind": 3,  # SPAN_KIND_CLIENT
+                    "startTimeUnixNano": str(start_ns),
+                    "endTimeUnixNano": str(end_ns),
+                    "attributes": attrs,
+                    "status": {"code": 1 if ev.verified else 2},
+                }
+            )
+        return {
+            "resourceSpans": [
+                {
+                    "resource": {
+                        "attributes": [
+                            {"key": "service.name", "value": {"stringValue": service_name}}
+                        ]
+                    },
+                    "scopeSpans": [
+                        {
+                            "scope": {"name": "ctxir.telemetry", "version": "0.1.0"},
+                            "spans": spans,
+                        }
+                    ],
+                }
+            ]
+        }
+
+    def export_otlp_json(self, path: str | Path, service_name: str = "ctxir") -> Path:
+        out_path = Path(path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(
+            json.dumps(self.to_otlp_payload(service_name=service_name), indent=2),
+            encoding="utf-8",
+        )
+        return out_path

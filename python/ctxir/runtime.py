@@ -126,6 +126,16 @@ class ProviderEndpoint:
 
 
 @dataclass(frozen=True)
+class ToolCall:
+    """Normalized tool/function call emitted by OpenAI, Anthropic, Gemini, or Ollama/vLLM."""
+
+    id: str
+    name: str
+    arguments: dict[str, Any]
+    raw_arguments: str = ""
+
+
+@dataclass(frozen=True)
 class ProviderResponse:
     """Normalized response returned from any supported LLM provider."""
 
@@ -141,6 +151,8 @@ class ProviderResponse:
     request_url: str
     request_headers: dict[str, str]
     ttft_ms: int | None = None
+    tool_calls: tuple[ToolCall, ...] = ()
+    reasoning_text: str | None = None
 
 
 class HttpTransport(Protocol):
@@ -266,6 +278,19 @@ def build_wire_request(
     return url, headers, body
 
 
+def _parse_json_args(raw_args: Any) -> tuple[dict[str, Any], str]:
+    if isinstance(raw_args, dict):
+        return raw_args, json.dumps(raw_args, sort_keys=True)
+    raw_str = str(raw_args or "{}")
+    try:
+        parsed = json.loads(raw_str)
+        if isinstance(parsed, dict):
+            return parsed, raw_str
+        return {"value": parsed}, raw_str
+    except json.JSONDecodeError:
+        return {}, raw_str
+
+
 def parse_provider_response(
     compiled: CompiledRequest,
     raw: dict[str, Any],
@@ -277,6 +302,8 @@ def parse_provider_response(
 ) -> ProviderResponse:
     """Normalize wire responses across OpenAI/vLLM/Ollama, Anthropic, and Gemini."""
     provider = compiled.provider
+    tool_calls: list[ToolCall] = []
+    reasoning_text: str | None = None
 
     if provider in ("openai", "vllm"):
         choices = raw.get("choices") or []
@@ -284,6 +311,20 @@ def parse_provider_response(
         if choices:
             msg = choices[0].get("message") or {}
             text = str(msg.get("content") or "")
+            r_val = msg.get("reasoning") or msg.get("reasoning_content")
+            if r_val:
+                reasoning_text = str(r_val)
+            for idx, tc in enumerate(msg.get("tool_calls") or []):
+                fn = tc.get("function") or {}
+                args_dict, args_raw = _parse_json_args(fn.get("arguments"))
+                tool_calls.append(
+                    ToolCall(
+                        id=str(tc.get("id") or f"call_{idx}"),
+                        name=str(fn.get("name") or ""),
+                        arguments=args_dict,
+                        raw_arguments=args_raw,
+                    )
+                )
         usage = raw.get("usage") or {}
         in_tok = int(usage.get("prompt_tokens", compiled.estimated_tokens))
         details = usage.get("prompt_tokens_details") or {}
@@ -291,12 +332,29 @@ def parse_provider_response(
         out_tok = int(usage.get("completion_tokens", max(1, len(text) // 4)))
     elif provider == "anthropic":
         blocks = raw.get("content") or []
-        parts = [
-            str(b.get("text", ""))
-            for b in blocks
-            if isinstance(b, dict) and b.get("type") == "text"
-        ]
+        parts: list[str] = []
+        r_parts: list[str] = []
+        for idx, b in enumerate(blocks):
+            if not isinstance(b, dict):
+                continue
+            btype = b.get("type")
+            if btype == "text":
+                parts.append(str(b.get("text", "")))
+            elif btype == "thinking":
+                r_parts.append(str(b.get("thinking", "")))
+            elif btype == "tool_use":
+                args_dict, args_raw = _parse_json_args(b.get("input"))
+                tool_calls.append(
+                    ToolCall(
+                        id=str(b.get("id") or f"toolu_{idx}"),
+                        name=str(b.get("name") or ""),
+                        arguments=args_dict,
+                        raw_arguments=args_raw,
+                    )
+                )
         text = "".join(parts)
+        if r_parts:
+            reasoning_text = "".join(r_parts)
         usage = raw.get("usage") or {}
         cache_read = int(usage.get("cache_read_input_tokens", 0))
         cache_create = int(usage.get("cache_creation_input_tokens", 0))
@@ -308,12 +366,26 @@ def parse_provider_response(
         out_tok = int(usage.get("output_tokens", max(1, len(text) // 4)))
     elif provider == "gemini":
         candidates = raw.get("candidates") or []
-        text = ""
+        text_parts: list[str] = []
         if candidates:
-            parts = ((candidates[0].get("content") or {}).get("parts")) or []
-            text = "".join(
-                str(p.get("text", "")) for p in parts if isinstance(p, dict) and "text" in p
-            )
+            parts_list = ((candidates[0].get("content") or {}).get("parts")) or []
+            for idx, p in enumerate(parts_list):
+                if not isinstance(p, dict):
+                    continue
+                if "text" in p:
+                    text_parts.append(str(p.get("text", "")))
+                if "functionCall" in p and isinstance(p["functionCall"], dict):
+                    fc = p["functionCall"]
+                    args_dict, args_raw = _parse_json_args(fc.get("args"))
+                    tool_calls.append(
+                        ToolCall(
+                            id=f"gem_call_{idx}",
+                            name=str(fc.get("name") or ""),
+                            arguments=args_dict,
+                            raw_arguments=args_raw,
+                        )
+                    )
+        text = "".join(text_parts)
         usage = raw.get("usageMetadata") or {}
         in_tok = int(usage.get("promptTokenCount", compiled.estimated_tokens))
         cached_tok = int(usage.get("cachedContentTokenCount", 0))
@@ -333,6 +405,8 @@ def parse_provider_response(
         raw=raw,
         request_url=request_url,
         request_headers=request_headers,
+        tool_calls=tuple(tool_calls),
+        reasoning_text=reasoning_text,
     )
 
 
@@ -385,8 +459,9 @@ def execute_compiled_stream(
     on_delta: Callable[[str], None] | None = None,
     transport: HttpTransport | None = None,
 ) -> ProviderResponse:
-    """Execute a compiled OpenAI/vLLM/Ollama request with SSE streaming (`stream: true`)
-    to measure exact Time-To-First-Token (`ttft_ms`) alongside total `latency_ms`.
+    """Execute a compiled OpenAI/vLLM/Ollama, Anthropic, or Gemini request with SSE streaming
+    to measure exact Time-To-First-Token (`ttft_ms`), assemble streamed tool calls and
+    thinking/reasoning tokens, and return a normalized [`ProviderResponse`].
 
     If a custom non-stdlib `transport` (e.g. `MockHttpTransport`) is passed, falls back to
     single-shot `execute_compiled` and sets `ttft_ms = latency_ms` for deterministic tests.
@@ -408,21 +483,30 @@ def execute_compiled_stream(
             request_url=resp.request_url,
             request_headers=resp.request_headers,
             ttft_ms=resp.latency_ms,
+            tool_calls=resp.tool_calls,
+            reasoning_text=resp.reasoning_text,
         )
 
     url, headers, raw_body = build_wire_request(compiled, endpoint)
     payload_dict = json.loads(raw_body.decode("utf-8"))
-    payload_dict["stream"] = True
-    if compiled.provider in ("openai", "vllm"):
-        payload_dict["stream_options"] = {"include_usage": True}
-    stream_body = json.dumps(payload_dict, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    if compiled.provider == "gemini":
+        sep = "&" if "?" in url else "?"
+        url = url.replace(":generateContent", ":streamGenerateContent") + f"{sep}alt=sse"
+    else:
+        payload_dict["stream"] = True
+        if compiled.provider in ("openai", "vllm"):
+            payload_dict["stream_options"] = {"include_usage": True}
 
+    stream_body = json.dumps(payload_dict, sort_keys=True, separators=(",", ":")).encode("utf-8")
     req = urllib.request.Request(url, data=stream_body, headers=headers, method="POST")
     t0 = time.perf_counter()
     ttft_ms: int | None = None
     chunks: list[str] = []
+    reasoning_chunks: list[str] = []
     usage: dict[str, Any] = {}
     status = 200
+    assembled_tool_calls: dict[int, dict[str, str]] = {}
+    finished_tool_calls: list[ToolCall] = []
 
     try:
         with urllib.request.urlopen(req, timeout=endpoint.timeout_secs) as resp:
@@ -438,30 +522,142 @@ def execute_compiled_stream(
                     ev = json.loads(data_str)
                 except json.JSONDecodeError:
                     continue
-                if isinstance(ev.get("usage"), dict):
-                    usage = ev["usage"]
-                choices = ev.get("choices") or []
-                if choices:
-                    delta = choices[0].get("delta") or {}
-                    piece = delta.get("content")
-                    if piece:
-                        if ttft_ms is None:
-                            ttft_ms = int((time.perf_counter() - t0) * 1000)
-                        chunks.append(str(piece))
-                        if on_delta is not None:
-                            on_delta(str(piece))
+
+                if compiled.provider in ("openai", "vllm"):
+                    if isinstance(ev.get("usage"), dict):
+                        usage = ev["usage"]
+                    choices = ev.get("choices") or []
+                    if choices:
+                        delta = choices[0].get("delta") or {}
+                        r_piece = delta.get("reasoning") or delta.get("reasoning_content")
+                        if r_piece:
+                            if ttft_ms is None:
+                                ttft_ms = int((time.perf_counter() - t0) * 1000)
+                            reasoning_chunks.append(str(r_piece))
+                        piece = delta.get("content")
+                        if piece:
+                            if ttft_ms is None:
+                                ttft_ms = int((time.perf_counter() - t0) * 1000)
+                            chunks.append(str(piece))
+                            if on_delta is not None:
+                                on_delta(str(piece))
+                        for tc_delta in delta.get("tool_calls") or []:
+                            idx = int(tc_delta.get("index", 0))
+                            slot = assembled_tool_calls.setdefault(
+                                idx, {"id": f"call_{idx}", "name": "", "arguments": ""}
+                            )
+                            if tc_delta.get("id"):
+                                slot["id"] = str(tc_delta["id"])
+                            fn = tc_delta.get("function") or {}
+                            if fn.get("name"):
+                                slot["name"] += str(fn["name"])
+                            if fn.get("arguments"):
+                                slot["arguments"] += str(fn["arguments"])
+                            if ttft_ms is None:
+                                ttft_ms = int((time.perf_counter() - t0) * 1000)
+                elif compiled.provider == "anthropic":
+                    ev_type = ev.get("type")
+                    if ev_type == "message_start":
+                        msg_usage = (ev.get("message") or {}).get("usage")
+                        if isinstance(msg_usage, dict):
+                            usage.update(msg_usage)
+                    elif ev_type == "message_delta":
+                        if isinstance(ev.get("usage"), dict):
+                            usage.update(ev["usage"])
+                    elif ev_type == "content_block_start":
+                        cb = ev.get("content_block") or {}
+                        if cb.get("type") == "tool_use":
+                            idx = int(ev.get("index", len(assembled_tool_calls)))
+                            assembled_tool_calls[idx] = {
+                                "id": str(cb.get("id") or f"toolu_{idx}"),
+                                "name": str(cb.get("name") or ""),
+                                "arguments": "",
+                            }
+                    elif ev_type == "content_block_delta":
+                        delta = ev.get("delta") or {}
+                        dtype = delta.get("type")
+                        if dtype == "text_delta" and delta.get("text"):
+                            if ttft_ms is None:
+                                ttft_ms = int((time.perf_counter() - t0) * 1000)
+                            piece = str(delta["text"])
+                            chunks.append(piece)
+                            if on_delta is not None:
+                                on_delta(piece)
+                        elif dtype == "thinking_delta" and delta.get("thinking"):
+                            if ttft_ms is None:
+                                ttft_ms = int((time.perf_counter() - t0) * 1000)
+                            reasoning_chunks.append(str(delta["thinking"]))
+                        elif dtype == "input_json_delta" and delta.get("partial_json"):
+                            idx = int(ev.get("index", 0))
+                            slot = assembled_tool_calls.setdefault(
+                                idx, {"id": f"toolu_{idx}", "name": "", "arguments": ""}
+                            )
+                            slot["arguments"] += str(delta["partial_json"])
+                elif compiled.provider == "gemini":
+                    if isinstance(ev.get("usageMetadata"), dict):
+                        usage.update(ev["usageMetadata"])
+                    candidates = ev.get("candidates") or []
+                    if candidates:
+                        parts_list = ((candidates[0].get("content") or {}).get("parts")) or []
+                        for p in parts_list:
+                            if not isinstance(p, dict):
+                                continue
+                            if p.get("text"):
+                                if ttft_ms is None:
+                                    ttft_ms = int((time.perf_counter() - t0) * 1000)
+                                piece = str(p["text"])
+                                chunks.append(piece)
+                                if on_delta is not None:
+                                    on_delta(piece)
+                            if isinstance(p.get("functionCall"), dict):
+                                fc = p["functionCall"]
+                                args_dict, args_raw = _parse_json_args(fc.get("args"))
+                                finished_tool_calls.append(
+                                    ToolCall(
+                                        id=f"gem_call_{len(finished_tool_calls)}",
+                                        name=str(fc.get("name") or ""),
+                                        arguments=args_dict,
+                                        raw_arguments=args_raw,
+                                    )
+                                )
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
         raise RuntimeError(f"HTTP {exc.code} from {url}: {detail}") from exc
+
+    for idx in sorted(assembled_tool_calls):
+        slot = assembled_tool_calls[idx]
+        args_dict, args_raw = _parse_json_args(slot["arguments"])
+        finished_tool_calls.append(
+            ToolCall(
+                id=slot["id"],
+                name=slot["name"],
+                arguments=args_dict,
+                raw_arguments=args_raw,
+            )
+        )
 
     latency_ms = int((time.perf_counter() - t0) * 1000)
     if ttft_ms is None:
         ttft_ms = latency_ms
     full_text = "".join(chunks)
-    in_tok = int(usage.get("prompt_tokens", compiled.estimated_tokens))
-    details = usage.get("prompt_tokens_details") or {}
-    cached_tok = int(details.get("cached_tokens", 0))
-    out_tok = int(usage.get("completion_tokens", max(1, len(full_text) // 4)))
+    reasoning_text = "".join(reasoning_chunks) if reasoning_chunks else None
+
+    if compiled.provider in ("openai", "vllm"):
+        in_tok = int(usage.get("prompt_tokens", compiled.estimated_tokens))
+        details = usage.get("prompt_tokens_details") or {}
+        cached_tok = int(details.get("cached_tokens", 0))
+        out_tok = int(usage.get("completion_tokens", max(1, len(full_text) // 4)))
+    elif compiled.provider == "anthropic":
+        cache_read = int(usage.get("cache_read_input_tokens", 0))
+        cache_create = int(usage.get("cache_creation_input_tokens", 0))
+        base_in = int(usage.get("input_tokens", 0))
+        in_tok = (base_in + cache_read + cache_create) or compiled.estimated_tokens
+        cached_tok = cache_read
+        out_tok = int(usage.get("output_tokens", max(1, len(full_text) // 4)))
+    else:
+        in_tok = int(usage.get("promptTokenCount", compiled.estimated_tokens))
+        cached_tok = int(usage.get("cachedContentTokenCount", 0))
+        out_tok = int(usage.get("candidatesTokenCount", max(1, len(full_text) // 4)))
 
     return ProviderResponse(
         provider=compiled.provider,
@@ -476,6 +672,8 @@ def execute_compiled_stream(
         request_url=url,
         request_headers=headers,
         ttft_ms=ttft_ms,
+        tool_calls=tuple(finished_tool_calls),
+        reasoning_text=reasoning_text,
     )
 
 
@@ -773,6 +971,7 @@ __all__: Sequence[str] = [
     "ProviderResponse",
     "SessionStepResult",
     "StdlibHttpTransport",
+    "ToolCall",
     "async_execute_compiled",
     "build_wire_request",
     "execute_compiled",

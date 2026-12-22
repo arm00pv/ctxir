@@ -1,6 +1,6 @@
 # `ctxir` Engineering & Research Notes
 
-> **Purpose:** Permanent architectural memory, step-by-step execution traces, empirical benchmarks, and a complete log of real bugs & environment pitfalls discovered while building `ctxir` (Phases 1–8). Read this file at the start of any new session before modifying the codebase.
+> **Purpose:** Permanent architectural memory, step-by-step execution traces, empirical benchmarks, and a complete log of real bugs & environment pitfalls discovered while building `ctxir` (Phases 1–9). Read this file at the start of any new session before modifying the codebase.
 
 ---
 
@@ -57,11 +57,12 @@ ctxir/
 │   ├── __init__.py        Public Python exports (all 7 phases)
 │   ├── _core.pyi          Complete PEP 561 type stubs for Rust extension
 │   ├── cli.py / __main__.py (Phase 6) Python CLI (`ctxir` console script & `python -m ctxir`)
-│   ├── runtime.py         (Phase 7-8) ProviderEndpoint, execute_compiled, execute_compiled_stream (SSE TTFT), AdaptiveSession, AsyncAdaptiveSession
+│   ├── runtime.py         (Phase 7-9) ProviderEndpoint, execute_compiled, execute_compiled_stream (OpenAI/Anthropic/Gemini SSE + tool_calls + reasoning), AdaptiveSession, AsyncAdaptiveSession
 │   ├── orchestrator.py    (Phase 8) Multi-agent parallel fan-out (`fan_out_subagents`, `async_fan_out_subagents`)
-│   └── telemetry.py       (Phase 8) Structured JSONL trace recorder (`TraceRecorder`, `TraceEvent`)
-├── python/tests/          test_phase1_ir.py .. test_phase8_async_fanout.py (31 pytest tests)
-└── examples/              fleet_benchmark.py, phase3..phase8 runnable demos & live TTFT benchmark
+│   ├── telemetry.py       (Phase 8-9) Structured JSONL trace recorder (`TraceRecorder`, `TraceEvent`) + OpenTelemetry OTLP/JSON export
+│   └── tools.py           (Phase 9) Canonical `ToolRegistry` & prefix-cache-safe multi-round `AgentToolLoop`
+├── python/tests/          test_phase1_ir.py .. test_phase9_tools_otlp.py (33 pytest tests)
+└── examples/              fleet_benchmark.py, phase3..phase9 runnable demos & live local/cloud benchmarks
 ```
 
 ---
@@ -126,6 +127,14 @@ Below is the exact execution flow inside `AdaptiveSession.step()` verified live 
     - Prompt tokens cut vs uncompacted parent: `20,475 → 12,374` (**-39.6%**)
     - Real Ollama-reported cached tokens across the 3 workers: `6,551 / 9,905` (**66.1% overall**, i.e., worker 1 cold population + ~99% real KV-cache hits on workers 2 & 3!), `avg_ttft_ms = 22,214 ms`.
   - **Architecture note**: Even on a hybrid SSM/Attention model (`lfm3-omni` in `llama.cpp`), `ctxir` cut real TTFT by 59.2%. On pure Transformer KV-cache engines (`vLLM`, `SGLang`, Anthropic, OpenAI) where full attention KV blocks skip prefill completely, steady-state TTFT & cost reductions reach 70–92%.
+- **Phase 9 Live Cloud Model Verification (`examples/phase9_cloud_tool_loop_demo.py --live-cloud`, `deepseek-v4.1-flash:1214-cloud` 763B FP8 cloud model via `127.0.0.1:11434`)**:
+  - **Experiment 1 — Live Multi-Round Tool-Calling Loop (`AgentToolLoop` + `ToolRegistry`)**:
+    - Round 1: `ttft=1,103 ms`, `total=1,320 ms`, `in=445 (cached=0)`, `out=66`, `tools=['kubectl_get_pods']`
+    - Round 2: `ttft=412 ms` (**62.6% faster TTFT, 2.68× speedup**), `total=1,055 ms`, `in=538` with **`cached=384` (71.4% real cloud-reported cached tokens)**, `out=154`, accurately diagnosed `vllm-worker-3` (`OOMKilled`, 4 restarts).
+  - **Experiment 2 — Live Cloud Streaming TTFT & Cache-Hit Benchmark (~2,650 tokens, 3 turns)**:
+    - **Naive (volatile timestamp in system prompt, `lint_errors=True`)**: Turn 1 `cached=0` (`987 ms`), Turn 2 `cached=0` (`682 ms`), Turn 3 `cached=0` (`608 ms`) → **0.0% cloud cache hit**, steady-state avg TTFT **`645 ms`**.
+    - **`ctxir` (immutable prefix + ephemeral tail, `lint_errors=False`)**: Turn 1 `cached=0` (`265 ms`), Turn 2 **`cached=2,560 / 2,651` (96.6% hit, `425 ms`)**, Turn 3 **`cached=2,560 / 2,649` (96.6% hit, `281 ms`)** → **96.6% real cloud-reported KV-cache hit rate**, steady-state avg TTFT **`353 ms` (-45.3% TTFT)**!
+    - Note: `2,560 = 40 × 64` confirms exact paged-KV block alignment on the cloud serving cluster!
 
 ---
 
@@ -171,9 +180,9 @@ cmd /c "`"C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxili
 
 ---
 
-## 6. Future Roadmap Ideas (Post-Phase 8)
-- **Phase 9 candidates**:
+## 6. Future Roadmap Ideas (Post-Phase 9)
+- **Phase 10 candidates**:
   - Exact optional BPE tokenizer feature flag (`tiktoken-rs`) in `ctxir-core`.
-  - Native Anthropic & Gemini SSE streaming parsers in `execute_compiled_stream`.
-  - OpenTelemetry OTLP exporter bridging `TraceRecorder` directly into Grafana/Jaeger/Tempo.
+  - Direct OTLP HTTP push (`TraceRecorder.push_otlp(endpoint_url)`) to live Jaeger/Tempo/Grafana collectors.
   - Framework drop-in middleware adapters (LangGraph, PydanticAI, CrewAI, OpenAI Agents SDK).
+  - Tag & publish `v0.1.0` release wheels across Linux/macOS/Windows.

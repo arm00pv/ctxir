@@ -65,6 +65,7 @@ from ctxir.runtime import (
     ProviderResponse,
     SessionStepResult,
     StdlibHttpTransport,
+    ToolCall,
     async_execute_compiled,
     build_wire_request,
     execute_compiled,
@@ -72,9 +73,11 @@ from ctxir.runtime import (
     parse_provider_response,
 )
 from ctxir.telemetry import TraceEvent, TraceRecorder
+from ctxir.tools import AgentToolLoop, ToolLoopResult, ToolRegistry
 
 __all__ = [
     "AdaptiveSession",
+    "AgentToolLoop",
     "AsyncAdaptiveSession",
     "AsyncHttpTransport",
     "AsyncStdlibHttpTransport",
@@ -122,7 +125,10 @@ __all__ = [
     "TaskSignals",
     "TokenCountReport",
     "TokenizerProfile",
+    "ToolCall",
     "ToolDef",
+    "ToolLoopResult",
+    "ToolRegistry",
     "TraceEvent",
     "TraceRecorder",
     "WorkloadComparison",
