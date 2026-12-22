@@ -2,6 +2,17 @@
 
 All notable changes to `ctxir` are documented in this file.
 
+## [0.7.0] - 2026-12-22
+
+Standalone native Rust `ctxir-proxy` binary (zero external HTTP dependencies), built-in `ctxir update` CLI self-updater, one-command install/update scripts, and precompiled Linux/Windows CLI + proxy release binaries.
+
+### Added
+- **Phase 18 — Native Rust `ctxir-proxy` Binary & One-Command CLI Self-Updater**:
+  - Added `crates/ctxir-proxy` — a zero-dependency standalone Rust HTTP reverse-proxy sidecar built purely on `std::net` + `ctxir-core` + `serde_json` (~5 MB RAM, zero external HTTP crates, zero new `Cargo.lock` entries). Auto-heals `/v1/chat/completions`, `/v1/responses`, and `/v1/messages`, streams SSE incrementally, and serves `/health`, `/metrics`, and `/metrics/prometheus`.
+  - Added `ctxir update` CLI command (`ctxir.updater`: `check_for_update`, `perform_update`, `select_wheel_asset`) supporting `--check`, `--version`, `--dry-run`, and authenticated private or public GitHub Releases.
+  - Added one-command install/update scripts [scripts/install.sh](scripts/install.sh) (Linux/macOS) and [scripts/install.ps1](scripts/install.ps1) (Windows PowerShell).
+  - Extended `.github/workflows/release.yml` to build and attach standalone `ctxir` + `ctxir-proxy` native binary archives (`ctxir-bins-linux-x86_64.tar.gz`, `ctxir-bins-windows-x86_64.zip`) alongside `cp310-abi3` wheels and sdist on every release.
+
 ## [0.6.0] - 2026-12-22
 
 Deployment & distribution readiness release: pre-built Grafana dashboard, hardened Kubernetes sidecar manifests, and opt-in PyPI / GHCR publishing workflows.

@@ -1,0 +1,15 @@
+[package]
+name = "ctxir-proxy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-dependency standalone native Rust HTTP prefix-cache reverse-proxy sidecar for ctxir"
+
+[[bin]]
+name = "ctxir-proxy"
+path = "src/main.rs"
+
+[dependencies]
+ctxir-core = { path = "../ctxir-core" }
+serde_json.workspace = true

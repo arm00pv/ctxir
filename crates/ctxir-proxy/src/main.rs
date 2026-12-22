@@ -1,0 +1,105 @@
+use std::process::ExitCode;
+use std::thread;
+use std::time::Duration;
+
+use ctxir_proxy::{ProxyConfig, ProxyServer};
+
+fn usage() -> &'static str {
+    "ctxir-proxy — Zero-Dependency Native Rust Prefix-Cache Reverse-Proxy Sidecar
+
+USAGE:
+  ctxir-proxy [--host <ip>] [--port <port>] [--upstream <http://host:port>]
+              [--anthropic-ttl 5m|1h] [--strict-lint] [--no-extract-volatile]
+
+ENVIRONMENT VARIABLES:
+  CTXIR_HOST, CTXIR_PORT, CTXIR_UPSTREAM, CTXIR_ANTHROPIC_TTL,
+  CTXIR_STRICT_LINT, CTXIR_NO_EXTRACT_VOLATILE
+
+ENDPOINTS:
+  POST /v1/chat/completions   OpenAI / DeepSeek / Ollama / vLLM auto-healing proxy
+  POST /v1/responses          OpenAI Responses API auto-healing proxy
+  POST /v1/messages           Anthropic Messages API auto-healing proxy
+  GET  /health                JSON liveness/readiness check
+  GET  /metrics               JSON live metrics snapshot
+  GET  /metrics/prometheus    Prometheus 0.0.4 exposition metrics
+"
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help" | "help")) {
+        print!("{}", usage());
+        return ExitCode::SUCCESS;
+    }
+
+    let mut cfg = ProxyConfig::from_env();
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--host" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.host = v.clone();
+                } else {
+                    eprintln!("error: --host requires a value");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--port" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<u16>().ok()) {
+                    Some(p) => cfg.port = p,
+                    None => {
+                        eprintln!("error: --port requires a valid 0..65535 integer");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            "--upstream" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.upstream_base_url = v.clone();
+                } else {
+                    eprintln!("error: --upstream requires a value");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--anthropic-ttl" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.anthropic_cache_ttl = Some(v.clone());
+                } else {
+                    eprintln!("error: --anthropic-ttl requires 5m or 1h");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--strict-lint" => cfg.strict_lint = true,
+            "--no-extract-volatile" => cfg.extract_volatile_ephemerals = false,
+            other => {
+                eprintln!("error: unknown argument `{other}`\n\n{}", usage());
+                return ExitCode::FAILURE;
+            }
+        }
+        i += 1;
+    }
+
+    match ProxyServer::start(cfg.clone()) {
+        Ok(server) => {
+            println!(
+                "ctxir-proxy (rust-native {}) listening on {} -> upstream {} (health: {}/health, prometheus: {}/metrics/prometheus)",
+                env!("CARGO_PKG_VERSION"),
+                server.base_url(),
+                cfg.upstream_base_url,
+                server.base_url(),
+                server.base_url(),
+            );
+            loop {
+                thread::sleep(Duration::from_secs(60));
+            }
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}

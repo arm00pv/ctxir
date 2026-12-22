@@ -17,8 +17,10 @@ from ctxir import (
     PricingModel,
     ProxyConfig,
     TraceRecorder,
+    check_for_update,
     compare_workloads,
     lint_sequence,
+    perform_update,
 )
 
 
@@ -46,7 +48,7 @@ def _pricing_by_name(name: str) -> PricingModel:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="ctxir",
-        description="Prefix-cache-safe Context IR CLI (lint, diff, sim, compile, tokens, proxy)",
+        description="Prefix-cache-safe Context IR CLI (lint, diff, sim, compile, tokens, proxy, update)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -150,6 +152,32 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Optional JSONL path to record structured proxy telemetry events (env: CTXIR_TRACE_JSONL)",
     )
+
+    p_upd = sub.add_parser(
+        "update",
+        help="Check for or install the latest ctxir release from GitHub Releases",
+    )
+    p_upd.add_argument(
+        "--check",
+        action="store_true",
+        help="Only check whether a newer release is available without installing",
+    )
+    p_upd.add_argument(
+        "--version",
+        default=None,
+        help="Optional specific release tag to install (e.g. v0.7.0)",
+    )
+    p_upd.add_argument(
+        "--repo",
+        default="arm00pv/ctxir",
+        help="GitHub repository slug (default: arm00pv/ctxir)",
+    )
+    p_upd.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print the pip upgrade command without executing it",
+    )
+    p_upd.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
     args = parser.parse_args(argv)
 
@@ -354,6 +382,45 @@ def main(argv: Sequence[str] | None = None) -> int:
             pass
         finally:
             server.shutdown()
+        return 0
+
+    if args.command == "update":
+        chk = check_for_update(repo=args.repo, target_version=args.version)
+        out = {
+            "current_version": chk.current_version,
+            "latest_version": chk.latest_version,
+            "update_available": chk.update_available,
+            "asset_name": chk.asset_name,
+            "download_url": chk.download_url,
+            "release_url": chk.release_url,
+        }
+        if args.check:
+            if args.as_json:
+                print(json.dumps(out, indent=2))
+            elif chk.update_available:
+                print(
+                    f"Update available: {chk.current_version} -> {chk.latest_version} "
+                    f"(asset: {chk.asset_name})"
+                )
+            else:
+                print(f"ctxir {chk.current_version} is up to date (latest: {chk.latest_version}).")
+            return 0
+
+        if not chk.update_available and not args.version:
+            if args.as_json:
+                print(json.dumps(out, indent=2))
+            else:
+                print(f"ctxir {chk.current_version} is already up to date.")
+            return 0
+
+        cmd = perform_update(chk, dry_run=args.dry_run)
+        if args.as_json:
+            out["command"] = cmd
+            print(json.dumps(out, indent=2))
+        elif args.dry_run:
+            print(f"[dry-run] Would run: {' '.join(cmd)}")
+        else:
+            print(f"Updated ctxir to {chk.latest_version} successfully.")
         return 0
 
     return 1

@@ -198,7 +198,7 @@ cmd /c "`"C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxili
 
 ---
 
-## 6. Future Roadmap Ideas (Post-Phase 17 / `v0.6.0`)
-- Native Rust `ctxir-proxy` binary (ultra-low-overhead standalone sidecar with zero Python runtime needed).
+## 6. Future Roadmap Ideas (Post-Phase 18 / `v0.7.0`)
+- Optional lightweight built-in web dashboard (`/ui`) served directly by `ctxir proxy` for teams without Prometheus/Grafana.
 - OpenAI/Anthropic/vLLM distributed KV-cache affinity routing integration (forwarding `X-Ctxir-Stable-Prefix-Hash` directly to `llm-d` / SGLang Router / vLLM Production Stack).
-- Official `crates.io` publication for `ctxir-core` and `ctxir-cli`.
+- Flip `ENABLE_PYPI_PUBLISH=true` & `ENABLE_GHCR_PUBLISH=true` + publish `ctxir-core` / `ctxir-cli` / `ctxir-proxy` to `crates.io` once ready for public distribution.

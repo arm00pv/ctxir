@@ -31,7 +31,8 @@ pub use hash::{
     PrefixMatch,
 };
 pub use lint::{
-    lint_frame, lint_sequence, LintCode, LintFinding, LintReport, LintSeverity, SequenceLintReport,
+    line_is_volatile, lint_frame, lint_sequence, LintCode, LintFinding, LintReport, LintSeverity,
+    SequenceLintReport,
 };
 pub use mcp::{export_mcp_tools, parse_mcp_tools, parse_mcp_tools_json, McpImportOptions};
 pub use sim::{

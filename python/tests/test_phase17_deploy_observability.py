@@ -13,7 +13,8 @@ _METRIC_RE = re.compile(r"\b(ctxir_proxy_[a-z0-9_]+)\b")
 
 
 def test_grafana_dashboard_matches_live_prometheus_metrics() -> None:
-    assert ctxir.__version__ == "0.6.0"
+    major, minor, _ = (int(x) for x in ctxir.__version__.split(".")[:3])
+    assert (major, minor) >= (0, 6)
 
     root = Path(__file__).resolve().parents[2]
     dashboard = json.loads((root / "deploy" / "grafana-dashboard.json").read_text(encoding="utf-8"))

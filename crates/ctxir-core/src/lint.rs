@@ -434,6 +434,14 @@ fn find_uuid(text: &str) -> Option<&str> {
     None
 }
 
+/// Return `true` if a single text line contains an ISO-8601 timestamp, UUID, or common
+/// per-request volatile marker (`request_id=`, `trace_id:`, `session_id=`, etc.).
+pub fn line_is_volatile(line: &str) -> bool {
+    find_iso_timestamp(line).is_some()
+        || find_uuid(line).is_some()
+        || find_volatile_marker(line).is_some()
+}
+
 /// Detect common per-request volatile key markers (`request_id=`, `trace_id:`, etc.).
 fn find_volatile_marker(text: &str) -> Option<&'static str> {
     const MARKERS: &[&str] = &[

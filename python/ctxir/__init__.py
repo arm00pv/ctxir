@@ -87,6 +87,13 @@ from ctxir.runtime import (
 from ctxir.sigv4 import sign_aws_sigv4
 from ctxir.telemetry import TraceEvent, TraceRecorder
 from ctxir.tools import AgentToolLoop, ToolLoopResult, ToolRegistry
+from ctxir.updater import (
+    UpdateCheck,
+    check_for_update,
+    parse_version_tuple,
+    perform_update,
+    select_wheel_asset,
+)
 
 __all__ = [
     "AdaptiveSession",
@@ -154,11 +161,13 @@ __all__ = [
     "ToolRegistry",
     "TraceEvent",
     "TraceRecorder",
+    "UpdateCheck",
     "WorkloadComparison",
     "async_execute_compiled",
     "async_fan_out_subagents",
     "build_wire_request",
     "check_budget",
+    "check_for_update",
     "compact_frame",
     "compare_workloads",
     "compile_frame",
@@ -172,10 +181,13 @@ __all__ = [
     "messages_to_frame",
     "parse_mcp_tools",
     "parse_provider_response",
+    "parse_version_tuple",
+    "perform_update",
+    "select_wheel_asset",
     "sign_aws_sigv4",
     "slice_for_subagent",
     "wrap_anthropic_client",
     "wrap_openai_client",
 ]
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
