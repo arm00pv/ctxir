@@ -202,9 +202,11 @@
           <div class="kpi"><div class="label">Volatile Lines Moved</div><div id="k-vol" class="val" style="color:var(--accent)">0</div></div>
           <div class="kpi"><div class="label">Unique Prefixes</div><div id="k-uniq" class="val">0</div></div>
           <div class="kpi"><div class="label">Passthrough</div><div id="k-pass" class="val">0</div></div>
+          <div class="kpi"><div class="label">Failovers</div><div id="k-failover" class="val" style="color:var(--warn)">0</div></div>
           <div class="kpi"><div class="label">Errors</div><div id="k-err" class="val" style="color:var(--bad)">0</div></div>
         </div>
         <div id="proto-bars" class="proto-bars"></div>
+        <div id="replica-bars" class="proto-bars"></div>
       </div>
     </section>
 
@@ -319,6 +321,7 @@
         document.getElementById("k-vol").textContent = m.volatile_lines_extracted ?? 0;
         document.getElementById("k-uniq").textContent = m.unique_stable_prefixes ?? 0;
         document.getElementById("k-pass").textContent = m.passthrough_requests ?? 0;
+        document.getElementById("k-failover").textContent = m.failover_events ?? 0;
         document.getElementById("k-err").textContent = m.error_requests ?? 0;
 
         const protos = m.requests_by_protocol || {};
@@ -328,6 +331,14 @@
           return `<div class="proto-row"><span>${escapeHtml(k)}</span><div class="bar-track"><div class="bar-fill" style="width:${w}%"></div></div><span>${v}</span></div>`;
         }).join("");
         document.getElementById("proto-bars").innerHTML = bars || '<div class="muted">Waiting for protocol traffic…</div>';
+
+        const reps = m.requests_by_replica || {};
+        const maxR = Math.max(1, ...Object.values(reps));
+        const rBars = Object.entries(reps).map(([k, v]) => {
+          const w = Math.round((v / maxR) * 100);
+          return `<div class="proto-row"><span title="${escapeHtml(k)}">${escapeHtml(k.replace(/^https?:\/\//, ""))}</span><div class="bar-track"><div class="bar-fill" style="width:${w}%"></div></div><span>${v}</span></div>`;
+        }).join("");
+        document.getElementById("replica-bars").innerHTML = rBars;
 
         const events = m.recent_events || [];
         const tbody = document.getElementById("events-body");

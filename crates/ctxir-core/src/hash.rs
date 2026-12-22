@@ -192,3 +192,29 @@ pub fn compare_prefix_chains(left: &[PrefixEntry], right: &[PrefixEntry]) -> Pre
         first_divergence,
     }
 }
+
+/// Rank candidate inference replicas for a given `affinity_key` using deterministic
+/// BLAKE3 Rendezvous Hashing (Highest Random Weight — HRW).
+///
+/// Properties:
+/// - Requests sharing a prefix (`PinnedPrefix` + `ToolSet` + `MemorySlice`) always map
+///   to the same primary GPU replica for maximum KV-cache locality.
+/// - Adding or removing 1 replica out of `N` remaps only ~`1/N` of keys (minimal churn).
+/// - Returning the full ranked list enables instant ordered failover if the primary replica
+///   is unreachable.
+pub fn rank_replicas_hrw(affinity_key: &str, replicas: &[String]) -> Vec<String> {
+    let mut scored: Vec<([u8; 32], &String)> = replicas
+        .iter()
+        .map(|replica| {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"ctxir:hrw:v1:");
+            hasher.update(affinity_key.as_bytes());
+            hasher.update(b"|");
+            hasher.update(replica.as_bytes());
+            (*hasher.finalize().as_bytes(), replica)
+        })
+        .collect();
+    // Descending weight, tie-broken lexicographically by replica URL for total determinism.
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    scored.into_iter().map(|(_, r)| r.clone()).collect()
+}

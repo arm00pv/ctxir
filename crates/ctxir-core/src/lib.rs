@@ -27,8 +27,8 @@ pub use exec::{
     TaskSignals,
 };
 pub use hash::{
-    compare_prefix_chains, compute_prefix_chain, Divergence, DivergenceReason, PrefixEntry,
-    PrefixMatch,
+    compare_prefix_chains, compute_prefix_chain, rank_replicas_hrw, Divergence, DivergenceReason,
+    PrefixEntry, PrefixMatch,
 };
 pub use lint::{
     line_is_volatile, lint_frame, lint_sequence, LintCode, LintFinding, LintReport, LintSeverity,

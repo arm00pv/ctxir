@@ -127,6 +127,25 @@
           "refId": "C"
         }
       ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Rendezvous Replica Traffic & Failovers",
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 14 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "expr": "rate(ctxir_proxy_requests_by_replica_total[5m])",
+          "legendFormat": "replica={{replica}}",
+          "refId": "A"
+        },
+        {
+          "expr": "ctxir_proxy_failover_events_total",
+          "legendFormat": "Failovers",
+          "refId": "B"
+        }
+      ]
     }
   ]
 }

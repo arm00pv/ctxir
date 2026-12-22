@@ -37,7 +37,8 @@ def _start_stub() -> tuple[ThreadingHTTPServer, str]:
 
 
 def test_web_ui_security_headers_inspect_playground_and_recent_events() -> None:
-    assert ctxir.__version__ == "0.8.0"
+    major, minor, _ = (int(x) for x in ctxir.__version__.split(".")[:3])
+    assert (major, minor) >= (0, 8)
 
     stub, upstream = _start_stub()
     try:

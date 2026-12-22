@@ -14,6 +14,7 @@ use compile_mcp::{
 use tokenizer_io::{count_tokens_py, PyTokenCountReport};
 use ctxir_core::{
     compare_workloads as core_compare_workloads, lint_sequence as core_lint_sequence,
+    rank_replicas_hrw as core_rank_replicas_hrw,
     ContextFrame as CoreContextFrame, CtxError, Divergence as CoreDivergence,
     LintFinding as CoreLintFinding, LintReport as CoreLintReport, LintSeverity, MediaKind,
     MemoryOrdering,
@@ -1193,6 +1194,11 @@ fn compare_workloads(
     }
 }
 
+#[pyfunction]
+fn rank_replicas_hrw(affinity_key: &str, replicas: Vec<String>) -> Vec<String> {
+    core_rank_replicas_hrw(affinity_key, &replicas)
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyToolDef>()?;
@@ -1211,6 +1217,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyPrefixCacheSimulator>()?;
     m.add_function(wrap_pyfunction!(lint_sequence, m)?)?;
     m.add_function(wrap_pyfunction!(compare_workloads, m)?)?;
+    m.add_function(wrap_pyfunction!(rank_replicas_hrw, m)?)?;
     budget_slice::register_phase3(m)?;
     compile_mcp::register_phase4(m)?;
     exec_router::register_phase5(m)?;

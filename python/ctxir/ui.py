@@ -103,9 +103,11 @@ _EMBEDDED_DASHBOARD_HTML = r"""<!doctype html>
           <div class="kpi"><div class="label">Volatile Lines Moved</div><div id="k-vol" class="val" style="color:var(--accent)">0</div></div>
           <div class="kpi"><div class="label">Unique Prefixes</div><div id="k-uniq" class="val">0</div></div>
           <div class="kpi"><div class="label">Passthrough</div><div id="k-pass" class="val">0</div></div>
+          <div class="kpi"><div class="label">Failovers</div><div id="k-failover" class="val" style="color:var(--warn)">0</div></div>
           <div class="kpi"><div class="label">Errors</div><div id="k-err" class="val" style="color:var(--bad)">0</div></div>
         </div>
         <div id="proto-bars" class="proto-bars"></div>
+        <div id="replica-bars" class="proto-bars"></div>
       </div>
     </section>
     <section class="card">
@@ -166,10 +168,14 @@ _EMBEDDED_DASHBOARD_HTML = r"""<!doctype html>
         document.getElementById("k-vol").textContent = m.volatile_lines_extracted ?? 0;
         document.getElementById("k-uniq").textContent = m.unique_stable_prefixes ?? 0;
         document.getElementById("k-pass").textContent = m.passthrough_requests ?? 0;
+        document.getElementById("k-failover").textContent = m.failover_events ?? 0;
         document.getElementById("k-err").textContent = m.error_requests ?? 0;
         const protos = m.requests_by_protocol || {};
         const maxC = Math.max(1, ...Object.values(protos));
         document.getElementById("proto-bars").innerHTML = Object.entries(protos).map(([k, v]) => `<div class="proto-row"><span>${esc(k)}</span><div class="bar-track"><div class="bar-fill" style="width:${Math.round((v/maxC)*100)}%"></div></div><span>${v}</span></div>`).join("") || '<div class="muted">Waiting for protocol traffic…</div>';
+        const reps = m.requests_by_replica || {};
+        const maxR = Math.max(1, ...Object.values(reps));
+        document.getElementById("replica-bars").innerHTML = Object.entries(reps).map(([k, v]) => `<div class="proto-row"><span title="${esc(k)}">${esc(k.replace(/^https?:\/\//,""))}</span><div class="bar-track"><div class="bar-fill" style="width:${Math.round((v/maxR)*100)}%"></div></div><span>${v}</span></div>`).join("");
         const events = m.recent_events || [];
         document.getElementById("events-body").innerHTML = events.length ? events.slice().reverse().map(ev => `<tr><td>${esc(ev.protocol||"-")}</td><td>${esc(ev.path||"-")}</td><td><span class="badge ${ev.auto_healed?"good":"warn"}">${ev.auto_healed?"healed":"clean"}</span></td><td>${ev.extracted_count??0}</td><td>${esc((ev.stable_prefix_hash||"-").slice(0,12))}</td><td>${((ev.simulated_cache_hit_ratio||0)*100).toFixed(1)}%</td></tr>`).join("") : '<tr><td colspan="6" class="muted">No LLM requests observed yet.</td></tr>';
       } catch (_) {}

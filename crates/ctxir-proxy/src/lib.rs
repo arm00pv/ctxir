@@ -14,8 +14,8 @@ use std::thread;
 use std::time::Duration;
 
 use ctxir_core::{
-    line_is_volatile, CompileOptions, ContextFrame, PrefixCacheSimulator, PricingModel, Provider,
-    Role, ToolDef,
+    line_is_volatile, rank_replicas_hrw, CompileOptions, ContextFrame, PrefixCacheSimulator,
+    PricingModel, Provider, Role, Stratum, ToolDef,
 };
 use serde_json::{json, Map, Value};
 
@@ -28,6 +28,9 @@ pub struct ProxyConfig {
     pub host: String,
     pub port: u16,
     pub upstream_base_url: String,
+    /// Optional multi-replica upstream pool for BLAKE3 Rendezvous (HRW) KV-cache affinity routing.
+    /// When empty, falls back to `[upstream_base_url]`.
+    pub upstream_base_urls: Vec<String>,
     pub extract_volatile_ephemerals: bool,
     pub strict_lint: bool,
     pub anthropic_cache_ttl: Option<String>,
@@ -43,6 +46,7 @@ impl Default for ProxyConfig {
             host: "127.0.0.1".to_owned(),
             port: 8787,
             upstream_base_url: "http://127.0.0.1:11434".to_owned(),
+            upstream_base_urls: Vec::new(),
             extract_volatile_ephemerals: true,
             strict_lint: false,
             anthropic_cache_ttl: None,
@@ -55,6 +59,14 @@ impl Default for ProxyConfig {
 }
 
 impl ProxyConfig {
+    pub fn effective_upstreams(&self) -> Vec<String> {
+        if !self.upstream_base_urls.is_empty() {
+            self.upstream_base_urls.clone()
+        } else {
+            vec![self.upstream_base_url.clone()]
+        }
+    }
+
     pub fn from_env() -> Self {
         let mut cfg = Self::default();
         if let Ok(v) = std::env::var("CTXIR_HOST") {
@@ -70,6 +82,17 @@ impl ProxyConfig {
         if let Ok(v) = std::env::var("CTXIR_UPSTREAM") {
             if !v.is_empty() {
                 cfg.upstream_base_url = v;
+            }
+        }
+        if let Ok(v) = std::env::var("CTXIR_UPSTREAMS") {
+            let parsed: Vec<String> = v
+                .split(',')
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !parsed.is_empty() {
+                cfg.upstream_base_url = parsed[0].clone();
+                cfg.upstream_base_urls = parsed;
             }
         }
         if let Ok(v) = std::env::var("CTXIR_ANTHROPIC_TTL") {
@@ -98,10 +121,12 @@ pub struct ProxyMetrics {
     pub passthrough_requests: u64,
     pub error_requests: u64,
     pub volatile_lines_extracted: u64,
+    pub failover_events: u64,
     sim_hit_sum: f64,
     sim_hit_count: u64,
     unique_prefixes: HashSet<String>,
     protocol_counts: BTreeMap<String, u64>,
+    replica_counts: BTreeMap<String, u64>,
     recent_events: Vec<Value>,
     pub last_stable_prefix_hash: Option<String>,
 }
@@ -111,6 +136,7 @@ impl ProxyMetrics {
         &mut self,
         protocol: &str,
         path: &str,
+        replica: &str,
         extracted_count: usize,
         sim_hit_ratio: f64,
         stable_prefix_hash: Option<String>,
@@ -123,6 +149,7 @@ impl ProxyMetrics {
         self.sim_hit_sum += sim_hit_ratio;
         self.sim_hit_count += 1;
         *self.protocol_counts.entry(protocol.to_owned()).or_insert(0) += 1;
+        *self.replica_counts.entry(replica.to_owned()).or_insert(0) += 1;
         if let Some(ref h) = stable_prefix_hash {
             self.unique_prefixes.insert(h.clone());
             self.last_stable_prefix_hash = Some(h.clone());
@@ -131,6 +158,7 @@ impl ProxyMetrics {
         self.recent_events.push(json!({
             "protocol": protocol,
             "path": clean_path,
+            "replica": replica,
             "auto_healed": extracted_count > 0,
             "extracted_count": extracted_count,
             "stable_prefix_hash": stable_prefix_hash,
@@ -140,6 +168,10 @@ impl ProxyMetrics {
             let drain_count = self.recent_events.len() - 25;
             self.recent_events.drain(..drain_count);
         }
+    }
+
+    pub fn record_failover(&mut self) {
+        self.failover_events += 1;
     }
 
     pub fn record_passthrough(&mut self) {
@@ -167,9 +199,11 @@ impl ProxyMetrics {
             "passthrough_requests": self.passthrough_requests,
             "error_requests": self.error_requests,
             "volatile_lines_extracted": self.volatile_lines_extracted,
+            "failover_events": self.failover_events,
             "avg_simulated_cache_hit_ratio": self.avg_sim_hit_ratio(),
             "unique_stable_prefixes": self.unique_prefixes.len(),
             "requests_by_protocol": self.protocol_counts,
+            "requests_by_replica": self.replica_counts,
             "last_stable_prefix_hash": self.last_stable_prefix_hash,
             "recent_events": self.recent_events,
         })
@@ -192,6 +226,9 @@ impl ProxyMetrics {
             "# HELP ctxir_proxy_volatile_lines_extracted_total Volatile timestamp/request-id lines moved to Ephemeral stratum.".to_owned(),
             "# TYPE ctxir_proxy_volatile_lines_extracted_total counter".to_owned(),
             format!("ctxir_proxy_volatile_lines_extracted_total {}", self.volatile_lines_extracted),
+            "# HELP ctxir_proxy_failover_events_total Automatic replica failover hops triggered by unreachable primaries.".to_owned(),
+            "# TYPE ctxir_proxy_failover_events_total counter".to_owned(),
+            format!("ctxir_proxy_failover_events_total {}", self.failover_events),
             "# HELP ctxir_proxy_avg_simulated_cache_hit_ratio Rolling average simulated KV-cache prefix hit ratio (0.0-1.0).".to_owned(),
             "# TYPE ctxir_proxy_avg_simulated_cache_hit_ratio gauge".to_owned(),
             format!("ctxir_proxy_avg_simulated_cache_hit_ratio {}", self.avg_sim_hit_ratio()),
@@ -207,6 +244,14 @@ impl ProxyMetrics {
                 "ctxir_proxy_requests_by_protocol_total{{protocol=\"{safe}\"}} {count}"
             ));
         }
+        lines.push("# HELP ctxir_proxy_requests_by_replica_total Processed LLM requests labeled by Rendezvous-selected upstream replica.".to_owned());
+        lines.push("# TYPE ctxir_proxy_requests_by_replica_total counter".to_owned());
+        for (replica, count) in &self.replica_counts {
+            let safe = replica.replace('\\', "\\\\").replace('"', "\\\"");
+            lines.push(format!(
+                "ctxir_proxy_requests_by_replica_total{{replica=\"{safe}\"}} {count}"
+            ));
+        }
         lines.push(String::new());
         lines.join("\n")
     }
@@ -219,6 +264,7 @@ pub struct HealOutcome {
     pub extra_upstream_headers: Vec<(String, String)>,
     pub extracted_volatile_lines: Vec<String>,
     pub extracted_volatile_count: usize,
+    pub affinity_key: Option<String>,
     pub stable_prefix_hash: Option<String>,
     pub simulated_cache_hit_ratio: f64,
 }
@@ -545,12 +591,17 @@ pub fn heal_proxy_payload(
 
     let extra_upstream_headers = compiled.headers.into_iter().collect();
     let extracted_count = extracted.len();
+    let affinity_key = frame
+        .fork_through(Stratum::MemorySlice)
+        .root_prefix_hash()
+        .or_else(|| frame.stable_prefix_hash());
     Ok(Some(HealOutcome {
         protocol,
         body: Value::Object(out),
         extra_upstream_headers,
         extracted_volatile_lines: extracted,
         extracted_volatile_count: extracted_count,
+        affinity_key,
         stable_prefix_hash: frame.stable_prefix_hash(),
         simulated_cache_hit_ratio: sim_res.cache_hit_ratio,
     }))
@@ -573,8 +624,9 @@ fn is_hop_by_hop(name: &str) -> bool {
     )
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct ParsedUpstream {
+    raw_url: String,
     host_header: String,
     connect_addr: String,
     base_path: String,
@@ -604,6 +656,7 @@ fn parse_http_upstream(base_url: &str) -> Result<ParsedUpstream, String> {
     };
 
     Ok(ParsedUpstream {
+        raw_url: trimmed.to_owned(),
         host_header: authority.to_owned(),
         connect_addr,
         base_path,
@@ -628,7 +681,7 @@ fn join_upstream_path(base_path: &str, req_path: &str) -> String {
 
 struct SharedState {
     config: ProxyConfig,
-    upstream: ParsedUpstream,
+    upstreams: Vec<ParsedUpstream>,
     simulator: Mutex<PrefixCacheSimulator>,
     metrics: Mutex<ProxyMetrics>,
 }
@@ -896,11 +949,13 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
     }
 
     if method == "GET" && clean_path == "/health" {
+        let replicas: Vec<&str> = state.upstreams.iter().map(|u| u.raw_url.as_str()).collect();
         let body = json!({
             "status": "ok",
             "version": env!("CARGO_PKG_VERSION"),
             "engine": "rust-native",
             "upstream": state.config.upstream_base_url,
+            "upstreams": replicas,
         })
         .to_string();
         let _ = write_simple_response(
@@ -955,6 +1010,8 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
     let mut outgoing_body = raw_body;
     let mut ctxir_resp_headers: Vec<(String, String)> = Vec::new();
     let mut is_stream = false;
+    let mut healed_meta: Option<(&'static str, usize, f64, Option<String>)> = None;
+    let mut affinity_key: Option<String> = None;
 
     if method == "POST" && !outgoing_body.is_empty() && detect_route_protocol(&path).is_some() {
         let parsed: Value = match serde_json::from_slice(&outgoing_body) {
@@ -1006,6 +1063,14 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
                         forward_headers.push((hk, hv));
                     }
                 }
+                if let Some(ref ak) = outcome.affinity_key {
+                    forward_headers.push(("X-Ctxir-Affinity-Key".to_owned(), ak.clone()));
+                    ctxir_resp_headers.push(("X-Ctxir-Affinity-Key".to_owned(), ak.clone()));
+                }
+                if let Some(ref sp) = outcome.stable_prefix_hash {
+                    forward_headers.push(("X-Ctxir-Stable-Prefix-Hash".to_owned(), sp.clone()));
+                    ctxir_resp_headers.push(("X-Ctxir-Stable-Prefix-Hash".to_owned(), sp.clone()));
+                }
                 ctxir_resp_headers.push((
                     "X-Ctxir-Auto-Healed".to_owned(),
                     if outcome.extracted_volatile_count > 0 {
@@ -1018,22 +1083,17 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
                     "X-Ctxir-Extracted-Count".to_owned(),
                     outcome.extracted_volatile_count.to_string(),
                 ));
-                if let Some(ref sp) = outcome.stable_prefix_hash {
-                    ctxir_resp_headers.push(("X-Ctxir-Stable-Prefix-Hash".to_owned(), sp.clone()));
-                }
                 ctxir_resp_headers.push((
                     "X-Ctxir-Sim-Cache-Hit".to_owned(),
                     format!("{:.4}", outcome.simulated_cache_hit_ratio),
                 ));
-                if let Ok(mut m) = state.metrics.lock() {
-                    m.record_healed(
-                        outcome.protocol,
-                        &path,
-                        outcome.extracted_volatile_count,
-                        outcome.simulated_cache_hit_ratio,
-                        outcome.stable_prefix_hash,
-                    );
-                }
+                affinity_key = outcome.affinity_key;
+                healed_meta = Some((
+                    outcome.protocol,
+                    outcome.extracted_volatile_count,
+                    outcome.simulated_cache_hit_ratio,
+                    outcome.stable_prefix_hash,
+                ));
             }
             Ok(None) => {
                 if let Ok(mut m) = state.metrics.lock() {
@@ -1060,14 +1120,45 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
         m.record_passthrough();
     }
 
-    // Forward upstream over HTTP/1.1 with Connection: close for clean streaming framing
-    let mut upstream = match TcpStream::connect(&state.upstream.connect_addr) {
-        Ok(s) => s,
-        Err(e) => {
+    // Rank upstream replicas via BLAKE3 Rendezvous Hashing (HRW) and connect with ordered failover
+    let candidate_order: Vec<&ParsedUpstream> = if state.upstreams.len() > 1 {
+        let key = affinity_key.as_deref().unwrap_or(clean_path);
+        let urls: Vec<String> = state.upstreams.iter().map(|u| u.raw_url.clone()).collect();
+        let ranked = rank_replicas_hrw(key, &urls);
+        ranked
+            .iter()
+            .filter_map(|u| state.upstreams.iter().find(|p| p.raw_url == *u))
+            .collect()
+    } else {
+        state.upstreams.iter().collect()
+    };
+
+    let mut connected: Option<(TcpStream, &ParsedUpstream)> = None;
+    let mut last_err = String::new();
+    for (attempt, replica) in candidate_order.iter().enumerate() {
+        match TcpStream::connect(&replica.connect_addr) {
+            Ok(s) => {
+                if attempt > 0 {
+                    if let Ok(mut m) = state.metrics.lock() {
+                        m.record_failover();
+                    }
+                }
+                connected = Some((s, replica));
+                break;
+            }
+            Err(e) => {
+                last_err = format!("{} ({e})", replica.raw_url);
+            }
+        }
+    }
+
+    let (mut upstream, chosen_replica) = match connected {
+        Some(pair) => pair,
+        None => {
             if let Ok(mut m) = state.metrics.lock() {
                 m.record_error();
             }
-            let err_json = json!({"error": format!("upstream connect error: {e}")}).to_string();
+            let err_json = json!({"error": format!("upstream connect error: {last_err}")}).to_string();
             let _ = write_simple_response(
                 &mut client,
                 502,
@@ -1079,13 +1170,31 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
             return;
         }
     };
+
+    ctxir_resp_headers.push((
+        "X-Ctxir-Target-Replica".to_owned(),
+        chosen_replica.raw_url.clone(),
+    ));
+    if let Some((proto, extracted_cnt, sim_hit, sp_hash)) = healed_meta {
+        if let Ok(mut m) = state.metrics.lock() {
+            m.record_healed(
+                proto,
+                &path,
+                &chosen_replica.raw_url,
+                extracted_cnt,
+                sim_hit,
+                sp_hash,
+            );
+        }
+    }
+
     let _ = upstream.set_read_timeout(Some(timeout));
     let _ = upstream.set_write_timeout(Some(timeout));
 
-    let upstream_path = join_upstream_path(&state.upstream.base_path, &path);
+    let upstream_path = join_upstream_path(&chosen_replica.base_path, &path);
     let mut req_head = format!(
         "{method} {upstream_path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
-        state.upstream.host_header
+        chosen_replica.host_header
     );
     if !outgoing_body.is_empty() || matches!(method.as_str(), "POST" | "PUT" | "PATCH") {
         req_head.push_str(&format!("Content-Length: {}\r\n", outgoing_body.len()));
@@ -1210,7 +1319,11 @@ pub struct ProxyServer {
 
 impl ProxyServer {
     pub fn start(config: ProxyConfig) -> Result<Self, String> {
-        let upstream = parse_http_upstream(&config.upstream_base_url)?;
+        let raw_upstreams = config.effective_upstreams();
+        let mut upstreams = Vec::with_capacity(raw_upstreams.len());
+        for raw in &raw_upstreams {
+            upstreams.push(parse_http_upstream(raw)?);
+        }
         let bind_addr = format!("{}:{}", config.host, config.port);
         let listener = TcpListener::bind(&bind_addr)
             .map_err(|e| format!("failed to bind {bind_addr}: {e}"))?;
@@ -1223,7 +1336,7 @@ impl ProxyServer {
             PrefixCacheSimulator::new(config.kv_capacity_tokens, PricingModel::vllm_cluster());
         let state = Arc::new(SharedState {
             config,
-            upstream,
+            upstreams,
             simulator: Mutex::new(simulator),
             metrics: Mutex::new(ProxyMetrics::default()),
         });
@@ -1439,5 +1552,86 @@ mod tests {
         assert!(inspect_resp.contains("request_id: req-inspect"));
 
         server.shutdown();
+    }
+
+    #[test]
+    fn rust_proxy_routes_multi_turn_consistently_with_hrw_and_fails_over() {
+        let (up1, seen1) = start_stub_upstream();
+        let (up2, seen2) = start_stub_upstream();
+        // Reserve & immediately close a third port to simulate an unreachable replica for failover.
+        let dead_port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+
+        let cfg = ProxyConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            upstream_base_url: format!("http://{up1}"),
+            upstream_base_urls: vec![format!("http://{up1}"), format!("http://{up2}")],
+            ..ProxyConfig::default()
+        };
+        let mut server = ProxyServer::start(cfg).unwrap();
+        let addr = server.addr();
+
+        // Turn 1 and Turn 2 share the same pinned system prompt -> must hit the EXACT same replica!
+        let turn1 = json!({
+            "model": "gpt-4o",
+            "messages": [
+                {"role": "system", "content": "Shared fleet prompt.\nrequest_id: req-t1"},
+                {"role": "user", "content": "First question"}
+            ]
+        })
+        .to_string();
+        let turn2 = json!({
+            "model": "gpt-4o",
+            "messages": [
+                {"role": "system", "content": "Shared fleet prompt.\nrequest_id: req-t2"},
+                {"role": "user", "content": "First question"},
+                {"role": "assistant", "content": "First answer"},
+                {"role": "user", "content": "Second question"}
+            ]
+        })
+        .to_string();
+        for body in [&turn1, &turn2] {
+            let req = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let resp = http_request(addr, &req);
+            assert!(resp.contains("200 OK"));
+            assert!(resp.contains("X-Ctxir-Target-Replica: http://127.0.0.1:"));
+        }
+        let c1 = seen1.lock().unwrap().len();
+        let c2 = seen2.lock().unwrap().len();
+        assert_eq!(c1 + c2, 2);
+        assert!(
+            c1 == 2 || c2 == 2,
+            "multi-turn conversation should pin to one HRW replica, got ({c1}, {c2})"
+        );
+        server.shutdown();
+
+        // Automatic failover when primary replica is unreachable
+        let failover_cfg = ProxyConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            upstream_base_url: format!("http://127.0.0.1:{dead_port}"),
+            upstream_base_urls: vec![
+                format!("http://127.0.0.1:{dead_port}"),
+                format!("http://{up1}"),
+            ],
+            ..ProxyConfig::default()
+        };
+        let mut fo_server = ProxyServer::start(failover_cfg).unwrap();
+        let fo_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            turn1.len(),
+            turn1
+        );
+        let fo_resp = http_request(fo_server.addr(), &fo_req);
+        assert!(fo_resp.contains("200 OK"));
+        assert!(fo_resp.contains(&format!("X-Ctxir-Target-Replica: http://{up1}")));
+        fo_server.shutdown();
     }
 }

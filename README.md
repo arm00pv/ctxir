@@ -39,6 +39,7 @@ Modern inference engines save 50–90% on GPU prefill compute and API costs by r
 - **Phase 17 (Done — `v0.6.0`):** Pre-built Grafana dashboard ([deploy/grafana-dashboard.json](deploy/grafana-dashboard.json)), hardened Kubernetes sidecar manifest ([deploy/k8s-sidecar.yaml](deploy/k8s-sidecar.yaml)), and opt-in PyPI Trusted Publisher & GHCR sidecar image workflows.
 - **Phase 18 (Done — `v0.7.0`):** Standalone zero-dependency native Rust `ctxir-proxy` sidecar binary (`crates/ctxir-proxy`), built-in `ctxir update` CLI self-updater, one-command install/update scripts ([scripts/install.sh](scripts/install.sh), [scripts/install.ps1](scripts/install.ps1)), and standalone Linux/Windows binary release archives.
 - **Phase 19 (Done — `v0.8.0`):** Built-in zero-dependency Web UI (`GET /ui`) and interactive Prefix-Heal Playground (`POST /ui/inspect`) served directly by both Python `ctxir proxy` and native Rust `ctxir-proxy`, with live hit-ratio gauge, sanitized `recent_events` feed, and one-click public release update checks.
+- **Phase 20 (Done — `v0.9.0`):** Multi-replica BLAKE3 Rendezvous (HRW) KV-cache affinity routing (`--upstreams` / `CTXIR_UPSTREAMS`, `rank_replicas_hrw`), automatic ordered failover, upstream `X-Ctxir-Affinity-Key` / `X-Ctxir-Stable-Prefix-Hash` forwarding for `llm-d`/vLLM/SGLang, per-replica Prometheus & `/ui` telemetry, and `crates.io`/PyPI metadata polish.
 
 ## Quickstart
 
@@ -56,6 +57,9 @@ ctxir update
 
 # Start the prefix-cache reverse proxy with built-in Web UI at http://127.0.0.1:8787/ui
 ctxir proxy --port 8787 --upstream http://127.0.0.1:11434
+
+# Multi-replica KV-cache-aware Rendezvous (HRW) routing with automatic failover:
+ctxir proxy --port 8787 --upstreams http://gpu-1:8000,http://gpu-2:8000,http://gpu-3:8000
 ```
 
 ### Rust

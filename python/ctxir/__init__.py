@@ -46,6 +46,7 @@ from ctxir._core import (
     export_mcp_tools,
     lint_sequence,
     parse_mcp_tools,
+    rank_replicas_hrw,
     slice_for_subagent,
 )
 from ctxir.adapters import ContextMiddleware, MiddlewareAudit, messages_to_frame
@@ -183,6 +184,7 @@ __all__ = [
     "parse_provider_response",
     "parse_version_tuple",
     "perform_update",
+    "rank_replicas_hrw",
     "select_wheel_asset",
     "sign_aws_sigv4",
     "slice_for_subagent",
@@ -190,4 +192,4 @@ __all__ = [
     "wrap_openai_client",
 ]
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"

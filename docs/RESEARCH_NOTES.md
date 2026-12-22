@@ -198,7 +198,7 @@ cmd /c "`"C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxili
 
 ---
 
-## 6. Future Roadmap Ideas (Post-Phase 19 / `v0.8.0`)
-- OpenAI/Anthropic/vLLM distributed KV-cache affinity routing integration (forwarding `X-Ctxir-Stable-Prefix-Hash` directly to `llm-d` / SGLang Router / vLLM Production Stack).
+## 6. Future Roadmap Ideas (Post-Phase 20 / `v0.9.0` → `v1.0.0` Ready)
 - Flip `ENABLE_PYPI_PUBLISH=true` & `ENABLE_GHCR_PUBLISH=true` + publish `ctxir-core` / `ctxir-cli` / `ctxir-proxy` to `crates.io` for `pip install ctxir` and `cargo install ctxir-cli ctxir-proxy`.
-- Native TLS (`rustls`) upstream support in `ctxir-proxy` so the standalone Rust binary can also forward directly to `https://api.openai.com` / `https://api.anthropic.com` without an HTTPS egress sidecar.
+- Optional active background health-probing for multi-replica GPU pools (proactively evicting unhealthy replicas before failover hops).
+- Optional native TLS (`rustls`) upstream feature flag on `ctxir-proxy` for direct `https://` forwarding from the standalone Rust binary.

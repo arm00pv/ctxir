@@ -131,6 +131,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Upstream provider base URL (env: CTXIR_UPSTREAM, default: http://127.0.0.1:11434)",
     )
     p_proxy.add_argument(
+        "--upstreams",
+        default=None,
+        help="Comma-separated upstream replica URLs for BLAKE3 Rendezvous KV-cache affinity routing (env: CTXIR_UPSTREAMS)",
+    )
+    p_proxy.add_argument(
         "--anthropic-ttl",
         choices=["5m", "1h"],
         default=None,
@@ -360,8 +365,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "proxy":
         recorder = TraceRecorder(jsonl_path=args.trace_jsonl) if args.trace_jsonl else None
+        upstreams_list = (
+            [u.strip() for u in args.upstreams.split(",") if u.strip()]
+            if args.upstreams
+            else None
+        )
         cfg = ProxyConfig.from_env(
             upstream_base_url=args.upstream,
+            upstream_base_urls=upstreams_list,
             host=args.host,
             port=args.port,
             extract_volatile_ephemerals=False if args.no_extract_volatile else None,

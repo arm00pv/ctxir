@@ -57,7 +57,7 @@ dependencies = [
 
 [[package]]
 name = "ctxir-cli"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "ctxir-core",
  "serde_json",
@@ -65,7 +65,7 @@ dependencies = [
 
 [[package]]
 name = "ctxir-core"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "blake3",
  "serde",
@@ -75,7 +75,7 @@ dependencies = [
 
 [[package]]
 name = "ctxir-proxy"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "ctxir-core",
  "serde_json",
@@ -83,7 +83,7 @@ dependencies = [
 
 [[package]]
 name = "ctxir-py"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "ctxir-core",
  "pyo3",

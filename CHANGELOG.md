@@ -2,6 +2,18 @@
 
 All notable changes to `ctxir` are documented in this file.
 
+## [0.9.0] - 2026-12-22
+
+Multi-replica BLAKE3 Rendezvous (HRW) KV-cache affinity routing, automatic ordered failover, `llm-d`/vLLM affinity headers, and PyPI/`crates.io` package metadata polish.
+
+### Added
+- **Phase 20 — Multi-Replica Rendezvous (HRW) KV-Cache Affinity Router & Failover**:
+  - Added `rank_replicas_hrw(affinity_key, replicas)` in `ctxir-core` (using BLAKE3 Highest Random Weight hashing) and exposed it to Python (`ctxir.rank_replicas_hrw`) so Rust and Python produce bit-identical replica routing order with minimal `1/N` churn on cluster scaling.
+  - Added multi-replica `--upstreams <url1,url2,...>` / `CTXIR_UPSTREAMS` support with automatic ordered failover across unreachable replicas to both Python `ctxir proxy` and native Rust `ctxir-proxy`.
+  - Computes stable shared-prefix affinity keys (`PinnedPrefix + ToolSet + MemorySlice`), keeping multi-turn conversations and forked sub-agents pinned to the exact same GPU replica while forwarding `X-Ctxir-Affinity-Key` / `X-Ctxir-Stable-Prefix-Hash` upstream (for `llm-d` / vLLM / SGLang Router) and returning `X-Ctxir-Target-Replica`.
+  - Added per-replica Prometheus counters (`ctxir_proxy_requests_by_replica_total`, `ctxir_proxy_failover_events_total`), replica traffic bars in the built-in `/ui` Web Dashboard, and Panel 7 in `deploy/grafana-dashboard.json`.
+  - Added `homepage`, `keywords`, `categories` in `Cargo.toml` and `[project.urls]` in `pyproject.toml` for `crates.io` / PyPI publishing readiness.
+
 ## [0.8.0] - 2026-12-22
 
 Built-in zero-dependency Web UI (`/ui`) and interactive Prefix-Heal Playground (`/ui/inspect`) across both Python `ctxir proxy` and native Rust `ctxir-proxy`, plus verified public anonymous installation & self-update.

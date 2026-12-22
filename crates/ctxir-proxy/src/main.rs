@@ -9,11 +9,12 @@ fn usage() -> &'static str {
 
 USAGE:
   ctxir-proxy [--host <ip>] [--port <port>] [--upstream <http://host:port>]
-              [--anthropic-ttl 5m|1h] [--strict-lint] [--no-extract-volatile]
+              [--upstreams <url1,url2,...>] [--anthropic-ttl 5m|1h]
+              [--strict-lint] [--no-extract-volatile]
 
 ENVIRONMENT VARIABLES:
-  CTXIR_HOST, CTXIR_PORT, CTXIR_UPSTREAM, CTXIR_ANTHROPIC_TTL,
-  CTXIR_STRICT_LINT, CTXIR_NO_EXTRACT_VOLATILE
+  CTXIR_HOST, CTXIR_PORT, CTXIR_UPSTREAM, CTXIR_UPSTREAMS,
+  CTXIR_ANTHROPIC_TTL, CTXIR_STRICT_LINT, CTXIR_NO_EXTRACT_VOLATILE
 
 ENDPOINTS:
   POST /v1/chat/completions   OpenAI / DeepSeek / Ollama / vLLM auto-healing proxy
@@ -62,6 +63,25 @@ fn main() -> ExitCode {
                     cfg.upstream_base_url = v.clone();
                 } else {
                     eprintln!("error: --upstream requires a value");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--upstreams" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    let parsed: Vec<String> = v
+                        .split(',')
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if parsed.is_empty() {
+                        eprintln!("error: --upstreams requires at least one URL");
+                        return ExitCode::FAILURE;
+                    }
+                    cfg.upstream_base_url = parsed[0].clone();
+                    cfg.upstream_base_urls = parsed;
+                } else {
+                    eprintln!("error: --upstreams requires a comma-separated URL list");
                     return ExitCode::FAILURE;
                 }
             }

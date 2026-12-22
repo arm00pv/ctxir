@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+from ctxir._core import rank_replicas_hrw
 from ctxir.adapters import ContextMiddleware, MiddlewareAudit
 from ctxir.integrations import (
     _coerce_message_dict,
@@ -50,6 +51,7 @@ class ProxyConfig:
     """Configuration for [`CtxirProxyServer`]."""
 
     upstream_base_url: str = "http://127.0.0.1:11434"
+    upstream_base_urls: list[str] = field(default_factory=list)
     host: str = "127.0.0.1"
     port: int = 8787
     extract_volatile_ephemerals: bool = True
@@ -60,6 +62,11 @@ class ProxyConfig:
     kv_capacity_tokens: int = 500_000
     max_body_bytes: int = 20 * 1024 * 1024
     trace_recorder: TraceRecorder | None = None
+
+    def effective_upstreams(self) -> list[str]:
+        if self.upstream_base_urls:
+            return [u.rstrip("/") for u in self.upstream_base_urls if u.strip()]
+        return [self.upstream_base_url.rstrip("/")]
 
     @classmethod
     def from_env(cls, **overrides: Any) -> ProxyConfig:
@@ -73,8 +80,16 @@ class ProxyConfig:
         )
         env_trace = os.environ.get("CTXIR_TRACE_JSONL") or None
         recorder = TraceRecorder(jsonl_path=env_trace) if env_trace else None
+        env_upstreams_raw = os.environ.get("CTXIR_UPSTREAMS", "")
+        env_upstreams = [u.strip() for u in env_upstreams_raw.split(",") if u.strip()]
+        default_upstream = (
+            env_upstreams[0]
+            if env_upstreams
+            else os.environ.get("CTXIR_UPSTREAM", "http://127.0.0.1:11434")
+        )
         base_kwargs: dict[str, Any] = {
-            "upstream_base_url": os.environ.get("CTXIR_UPSTREAM", "http://127.0.0.1:11434"),
+            "upstream_base_url": default_upstream,
+            "upstream_base_urls": env_upstreams,
             "host": os.environ.get("CTXIR_HOST", "127.0.0.1"),
             "port": int(env_port) if env_port else 8787,
             "extract_volatile_ephemerals": not env_no_extract,
@@ -85,6 +100,8 @@ class ProxyConfig:
         for key, value in overrides.items():
             if value is not None:
                 base_kwargs[key] = value
+        if base_kwargs.get("upstream_base_urls") and "upstream_base_url" not in overrides:
+            base_kwargs["upstream_base_url"] = base_kwargs["upstream_base_urls"][0]
         return cls(**base_kwargs)
 
 
@@ -97,10 +114,12 @@ class ProxyMetrics:
     passthrough_requests: int = 0
     error_requests: int = 0
     volatile_lines_extracted: int = 0
+    failover_events: int = 0
     _sim_hit_sum: float = 0.0
     _sim_hit_count: int = 0
     _unique_prefixes: set[str] = field(default_factory=set)
     _protocol_counts: dict[str, int] = field(default_factory=dict)
+    _replica_counts: dict[str, int] = field(default_factory=dict)
     _recent_events: list[dict[str, Any]] = field(default_factory=list)
     last_stable_prefix_hash: str | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
@@ -111,6 +130,7 @@ class ProxyMetrics:
         *,
         protocol: str | None = None,
         path: str = "",
+        replica: str = "",
     ) -> None:
         with self._lock:
             self.requests_total += 1
@@ -122,6 +142,8 @@ class ProxyMetrics:
             self._sim_hit_count += 1
             proto = protocol or audit.compiled.provider
             self._protocol_counts[proto] = self._protocol_counts.get(proto, 0) + 1
+            if replica:
+                self._replica_counts[replica] = self._replica_counts.get(replica, 0) + 1
             sp = audit.frame.stable_prefix_hash()
             if sp:
                 self._unique_prefixes.add(sp)
@@ -130,6 +152,7 @@ class ProxyMetrics:
                 {
                     "protocol": proto,
                     "path": path.split("?", 1)[0] if path else "",
+                    "replica": replica,
                     "auto_healed": extracted_count > 0,
                     "extracted_count": extracted_count,
                     "stable_prefix_hash": sp,
@@ -138,6 +161,10 @@ class ProxyMetrics:
             )
             if len(self._recent_events) > 25:
                 del self._recent_events[:-25]
+
+    def record_failover(self) -> None:
+        with self._lock:
+            self.failover_events += 1
 
     def record_passthrough(self) -> None:
         with self._lock:
@@ -160,9 +187,11 @@ class ProxyMetrics:
                 "passthrough_requests": self.passthrough_requests,
                 "error_requests": self.error_requests,
                 "volatile_lines_extracted": self.volatile_lines_extracted,
+                "failover_events": self.failover_events,
                 "avg_simulated_cache_hit_ratio": round(avg_hit, 6),
                 "unique_stable_prefixes": len(self._unique_prefixes),
                 "requests_by_protocol": dict(sorted(self._protocol_counts.items())),
+                "requests_by_replica": dict(sorted(self._replica_counts.items())),
                 "last_stable_prefix_hash": self.last_stable_prefix_hash,
                 "recent_events": list(self._recent_events),
             }
@@ -186,6 +215,9 @@ class ProxyMetrics:
             "# HELP ctxir_proxy_volatile_lines_extracted_total Volatile timestamp/request-id lines moved to Ephemeral stratum.",
             "# TYPE ctxir_proxy_volatile_lines_extracted_total counter",
             f"ctxir_proxy_volatile_lines_extracted_total {snap['volatile_lines_extracted']}",
+            "# HELP ctxir_proxy_failover_events_total Automatic replica failover hops triggered by unreachable primaries.",
+            "# TYPE ctxir_proxy_failover_events_total counter",
+            f"ctxir_proxy_failover_events_total {snap['failover_events']}",
             "# HELP ctxir_proxy_avg_simulated_cache_hit_ratio Rolling average simulated KV-cache prefix hit ratio (0.0-1.0).",
             "# TYPE ctxir_proxy_avg_simulated_cache_hit_ratio gauge",
             f"ctxir_proxy_avg_simulated_cache_hit_ratio {snap['avg_simulated_cache_hit_ratio']}",
@@ -198,6 +230,13 @@ class ProxyMetrics:
         for proto, count in snap["requests_by_protocol"].items():
             safe_proto = str(proto).replace("\\", "\\\\").replace('"', '\\"')
             lines.append(f'ctxir_proxy_requests_by_protocol_total{{protocol="{safe_proto}"}} {count}')
+        lines.append(
+            "# HELP ctxir_proxy_requests_by_replica_total Processed LLM requests labeled by Rendezvous-selected upstream replica."
+        )
+        lines.append("# TYPE ctxir_proxy_requests_by_replica_total counter")
+        for replica, count in snap["requests_by_replica"].items():
+            safe_rep = str(replica).replace("\\", "\\\\").replace('"', '\\"')
+            lines.append(f'ctxir_proxy_requests_by_replica_total{{replica="{safe_rep}"}} {count}')
         return "\n".join(lines) + "\n"
 
 
@@ -419,6 +458,7 @@ def _build_handler_class(
                         "version": __version__,
                         "engine": "python-stdlib",
                         "upstream": config.upstream_base_url,
+                        "upstreams": config.effective_upstreams(),
                     },
                 )
                 return
@@ -452,6 +492,7 @@ def _build_handler_class(
             audit: MiddlewareAudit | None = None
             is_stream = False
             outgoing_body = raw_body
+            affinity_key: str | None = None
 
             if method == "POST" and raw_body and _detect_route_protocol(self.path) is not None:
                 try:
@@ -480,38 +521,26 @@ def _build_handler_class(
                             # Preserve client-supplied header if already present
                             if not any(existing.lower() == hk.lower() for existing in forward_headers):
                                 forward_headers[hk] = hv
-                        metrics.record_healed(
-                            audit,
-                            protocol=_detect_route_protocol(self.path),
-                            path=self.path,
+                        affinity_key = (
+                            audit.frame.fork_through("memory_slice").root_prefix_hash()
+                            or audit.frame.stable_prefix_hash()
                         )
-                        if config.trace_recorder is not None:
-                            config.trace_recorder.record(
-                                "proxy_request",
-                                model=audit.compiled.model,
-                                provider=audit.compiled.provider,
-                                action="auto_healed" if audit.extracted_volatile_lines else "passthrough",
-                                stable_prefix_hash=audit.frame.stable_prefix_hash(),
-                                verified=not audit.lint_report.has_errors,
-                                attributes={
-                                    "path": self.path.split("?", 1)[0],
-                                    "extracted_volatile_count": len(audit.extracted_volatile_lines),
-                                    "simulated_cache_hit_ratio": audit.simulated_cache_hit_ratio,
-                                    "stream": is_stream,
-                                },
-                            )
+                        if affinity_key:
+                            forward_headers["X-Ctxir-Affinity-Key"] = affinity_key
+                        sp_hdr = audit.frame.stable_prefix_hash()
+                        if sp_hdr:
+                            forward_headers["X-Ctxir-Stable-Prefix-Hash"] = sp_hdr
                     else:
                         metrics.record_passthrough()
             else:
                 metrics.record_passthrough()
 
-            target_url = _join_upstream_url(config.upstream_base_url, self.path)
-            req = urllib.request.Request(
-                target_url,
-                data=outgoing_body if method in ("POST", "PUT", "PATCH") else None,
-                headers=forward_headers,
-                method=method,
-            )
+            # Rank replicas via BLAKE3 Rendezvous Hashing (HRW) with automatic ordered failover
+            upstreams = config.effective_upstreams()
+            if len(upstreams) > 1:
+                candidate_replicas = rank_replicas_hrw(affinity_key or clean_path, upstreams)
+            else:
+                candidate_replicas = upstreams
 
             ctxir_resp_headers: dict[str, str] = {}
             if audit is not None:
@@ -524,58 +553,117 @@ def _build_handler_class(
                 sp_hash = audit.frame.stable_prefix_hash()
                 if sp_hash:
                     ctxir_resp_headers["X-Ctxir-Stable-Prefix-Hash"] = sp_hash
+                if affinity_key:
+                    ctxir_resp_headers["X-Ctxir-Affinity-Key"] = affinity_key
                 ctxir_resp_headers["X-Ctxir-Sim-Cache-Hit"] = (
                     f"{audit.simulated_cache_hit_ratio:.4f}"
                 )
 
-            try:
-                with urllib.request.urlopen(req, timeout=config.timeout_s) as upstream:
-                    status = upstream.status
-                    upstream_ct = upstream.headers.get("Content-Type", "application/json")
-                    streaming_resp = is_stream or ("text/event-stream" in upstream_ct.lower())
-
-                    if streaming_resp:
-                        self.send_response(status)
-                        for hk, hv in upstream.headers.items():
-                            if hk.lower() not in _HOP_BY_HOP_HEADERS:
-                                self.send_header(hk, hv)
-                        for hk, hv in ctxir_resp_headers.items():
-                            self.send_header(hk, hv)
-                        self.send_header("Connection", "close")
-                        self.end_headers()
-                        while True:
-                            chunk = upstream.readline()
-                            if not chunk:
-                                break
-                            self.wfile.write(chunk)
-                            self.wfile.flush()
-                    else:
-                        resp_bytes = upstream.read()
-                        self.send_response(status)
-                        for hk, hv in upstream.headers.items():
-                            if hk.lower() not in _HOP_BY_HOP_HEADERS:
-                                self.send_header(hk, hv)
-                        for hk, hv in ctxir_resp_headers.items():
-                            self.send_header(hk, hv)
-                        self.send_header("Content-Length", str(len(resp_bytes)))
-                        self.send_header("Connection", "close")
-                        self.end_headers()
-                        self.wfile.write(resp_bytes)
-            except urllib.error.HTTPError as exc:
-                err_body = exc.read()
-                self.send_response(exc.code)
-                self.send_header(
-                    "Content-Type", exc.headers.get("Content-Type", "application/json")
+            last_connect_exc: Exception | None = None
+            for attempt, replica_base in enumerate(candidate_replicas):
+                target_url = _join_upstream_url(replica_base, self.path)
+                req = urllib.request.Request(
+                    target_url,
+                    data=outgoing_body if method in ("POST", "PUT", "PATCH") else None,
+                    headers=forward_headers,
+                    method=method,
                 )
-                for hk, hv in ctxir_resp_headers.items():
-                    self.send_header(hk, hv)
-                self.send_header("Content-Length", str(len(err_body)))
-                self.send_header("Connection", "close")
-                self.end_headers()
-                self.wfile.write(err_body)
-            except Exception as exc:  # noqa: BLE001
-                metrics.record_error()
-                self._send_json(502, {"error": f"upstream proxy error: {exc}"})
+                try:
+                    with urllib.request.urlopen(req, timeout=config.timeout_s) as upstream:
+                        if attempt > 0:
+                            metrics.record_failover()
+                        ctxir_resp_headers["X-Ctxir-Target-Replica"] = replica_base
+                        if audit is not None:
+                            metrics.record_healed(
+                                audit,
+                                protocol=_detect_route_protocol(self.path),
+                                path=self.path,
+                                replica=replica_base,
+                            )
+                            if config.trace_recorder is not None:
+                                config.trace_recorder.record(
+                                    "proxy_request",
+                                    model=audit.compiled.model,
+                                    provider=audit.compiled.provider,
+                                    action=(
+                                        "auto_healed"
+                                        if audit.extracted_volatile_lines
+                                        else "passthrough"
+                                    ),
+                                    stable_prefix_hash=audit.frame.stable_prefix_hash(),
+                                    verified=not audit.lint_report.has_errors,
+                                    attributes={
+                                        "path": clean_path,
+                                        "replica": replica_base,
+                                        "affinity_key": affinity_key,
+                                        "extracted_volatile_count": len(
+                                            audit.extracted_volatile_lines
+                                        ),
+                                        "simulated_cache_hit_ratio": audit.simulated_cache_hit_ratio,
+                                        "stream": is_stream,
+                                    },
+                                )
+                        status = upstream.status
+                        upstream_ct = upstream.headers.get("Content-Type", "application/json")
+                        streaming_resp = is_stream or ("text/event-stream" in upstream_ct.lower())
+
+                        if streaming_resp:
+                            self.send_response(status)
+                            for hk, hv in upstream.headers.items():
+                                if hk.lower() not in _HOP_BY_HOP_HEADERS:
+                                    self.send_header(hk, hv)
+                            for hk, hv in ctxir_resp_headers.items():
+                                self.send_header(hk, hv)
+                            self.send_header("Connection", "close")
+                            self.end_headers()
+                            while True:
+                                chunk = upstream.readline()
+                                if not chunk:
+                                    break
+                                self.wfile.write(chunk)
+                                self.wfile.flush()
+                        else:
+                            resp_bytes = upstream.read()
+                            self.send_response(status)
+                            for hk, hv in upstream.headers.items():
+                                if hk.lower() not in _HOP_BY_HOP_HEADERS:
+                                    self.send_header(hk, hv)
+                            for hk, hv in ctxir_resp_headers.items():
+                                self.send_header(hk, hv)
+                            self.send_header("Content-Length", str(len(resp_bytes)))
+                            self.send_header("Connection", "close")
+                            self.end_headers()
+                            self.wfile.write(resp_bytes)
+                        return
+                except urllib.error.HTTPError as exc:
+                    if attempt > 0:
+                        metrics.record_failover()
+                    ctxir_resp_headers["X-Ctxir-Target-Replica"] = replica_base
+                    if audit is not None:
+                        metrics.record_healed(
+                            audit,
+                            protocol=_detect_route_protocol(self.path),
+                            path=self.path,
+                            replica=replica_base,
+                        )
+                    err_body = exc.read()
+                    self.send_response(exc.code)
+                    self.send_header(
+                        "Content-Type", exc.headers.get("Content-Type", "application/json")
+                    )
+                    for hk, hv in ctxir_resp_headers.items():
+                        self.send_header(hk, hv)
+                    self.send_header("Content-Length", str(len(err_body)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(err_body)
+                    return
+                except Exception as exc:  # noqa: BLE001
+                    last_connect_exc = exc
+                    continue
+
+            metrics.record_error()
+            self._send_json(502, {"error": f"upstream proxy error: {last_connect_exc}"})
 
         def do_GET(self) -> None:  # noqa: N802
             self._forward_request("GET")
