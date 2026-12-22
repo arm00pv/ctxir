@@ -1,0 +1,500 @@
+"""Phase 15: Zero-Dependency Local HTTP Reverse-Proxy Sidecar (`ctxir proxy`).
+
+Language-agnostic prefix-cache auto-healing proxy for OpenAI Chat Completions
+(`/v1/chat/completions`), OpenAI Responses (`/v1/responses`), and Anthropic Messages
+(`/v1/messages`). Built purely on Python's standard library (`http.server` + `urllib.request`)
+so Node/TypeScript, Go, Java, Rust, Ruby, Python, or `curl` clients gain automatic KV-cache
+protection simply by pointing their `BASE_URL` at `http://127.0.0.1:8787`.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+from ctxir.adapters import ContextMiddleware, MiddlewareAudit
+from ctxir.integrations import (
+    _coerce_message_dict,
+    _normalize_anthropic_messages,
+    _normalize_responses_input,
+)
+from ctxir.telemetry import TraceRecorder
+
+# RFC 9110 hop-by-hop headers that must not be forwarded verbatim by a proxy.
+_HOP_BY_HOP_HEADERS: frozenset[str] = frozenset(
+    {
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailers",
+        "transfer-encoding",
+        "upgrade",
+        "host",
+        "content-length",
+        "accept-encoding",
+    }
+)
+
+
+@dataclass
+class ProxyConfig:
+    """Configuration for [`CtxirProxyServer`]."""
+
+    upstream_base_url: str = "http://127.0.0.1:11434"
+    host: str = "127.0.0.1"
+    port: int = 8787
+    extract_volatile_ephemerals: bool = True
+    strict_lint: bool = False
+    anthropic_cache_ttl: str | None = None
+    forward_prompt_cache_key: bool = True
+    timeout_s: float = 120.0
+    kv_capacity_tokens: int = 500_000
+    max_body_bytes: int = 20 * 1024 * 1024
+    trace_recorder: TraceRecorder | None = None
+
+
+@dataclass
+class ProxyMetrics:
+    """Thread-safe runtime metrics exposed at `GET /metrics`."""
+
+    requests_total: int = 0
+    healed_requests: int = 0
+    passthrough_requests: int = 0
+    error_requests: int = 0
+    volatile_lines_extracted: int = 0
+    _sim_hit_sum: float = 0.0
+    _sim_hit_count: int = 0
+    _unique_prefixes: set[str] = field(default_factory=set)
+    last_stable_prefix_hash: str | None = None
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def record_healed(self, audit: MiddlewareAudit) -> None:
+        with self._lock:
+            self.requests_total += 1
+            if audit.extracted_volatile_lines:
+                self.healed_requests += 1
+                self.volatile_lines_extracted += len(audit.extracted_volatile_lines)
+            self._sim_hit_sum += audit.simulated_cache_hit_ratio
+            self._sim_hit_count += 1
+            sp = audit.frame.stable_prefix_hash()
+            if sp:
+                self._unique_prefixes.add(sp)
+                self.last_stable_prefix_hash = sp
+
+    def record_passthrough(self) -> None:
+        with self._lock:
+            self.requests_total += 1
+            self.passthrough_requests += 1
+
+    def record_error(self) -> None:
+        with self._lock:
+            self.requests_total += 1
+            self.error_requests += 1
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            avg_hit = (
+                self._sim_hit_sum / self._sim_hit_count if self._sim_hit_count > 0 else 0.0
+            )
+            return {
+                "requests_total": self.requests_total,
+                "healed_requests": self.healed_requests,
+                "passthrough_requests": self.passthrough_requests,
+                "error_requests": self.error_requests,
+                "volatile_lines_extracted": self.volatile_lines_extracted,
+                "avg_simulated_cache_hit_ratio": round(avg_hit, 6),
+                "unique_stable_prefixes": len(self._unique_prefixes),
+                "last_stable_prefix_hash": self.last_stable_prefix_hash,
+            }
+
+
+def _detect_route_protocol(path: str) -> str | None:
+    """Identify supported LLM wire protocols from an incoming HTTP request path."""
+    clean = path.split("?", 1)[0].rstrip("/")
+    if clean.endswith("/chat/completions"):
+        return "openai"
+    if clean.endswith("/responses"):
+        return "openai_responses"
+    if clean.endswith("/messages"):
+        return "anthropic"
+    return None
+
+
+def heal_proxy_payload(
+    path: str,
+    body: dict[str, Any],
+    middleware: ContextMiddleware,
+    config: ProxyConfig,
+) -> tuple[dict[str, Any], dict[str, str], MiddlewareAudit | None]:
+    """Auto-heal a JSON request body for supported OpenAI / Anthropic routes.
+
+    Preserves all non-context fields (`stream`, `response_format`, `tool_choice`, `seed`,
+    `thinking`, etc.) for full forward/backward compatibility across SDK versions.
+    Returns `(rewritten_body, extra_upstream_headers, audit_or_none)`.
+    """
+    protocol = _detect_route_protocol(path)
+    if protocol is None:
+        return body, {}, None
+
+    model = str(body.get("model") or middleware.model or "default")
+    tools = body.get("tools")
+    temperature = body.get("temperature")
+
+    if protocol == "openai":
+        raw_msgs = body.get("messages")
+        if not isinstance(raw_msgs, list):
+            return body, {}, None
+        norm_msgs = [_coerce_message_dict(m) for m in raw_msgs]
+        max_tokens = body.get("max_tokens")
+        audit = middleware.prepare(
+            norm_msgs,
+            tools=tools if isinstance(tools, list) else None,
+            model=model,
+            provider="openai",
+            max_tokens=max_tokens if isinstance(max_tokens, int) else None,
+            temperature=temperature if isinstance(temperature, (int, float)) else None,
+        )
+        compiled_payload = audit.compiled.payload
+        out = dict(body)
+        out["messages"] = compiled_payload["messages"]
+        if "tools" in compiled_payload:
+            out["tools"] = compiled_payload["tools"]
+        if (
+            config.forward_prompt_cache_key
+            and "prompt_cache_key" in compiled_payload
+            and "prompt_cache_key" not in out
+        ):
+            out["prompt_cache_key"] = compiled_payload["prompt_cache_key"]
+        return out, dict(audit.compiled.headers), audit
+
+    if protocol == "openai_responses":
+        if "input" not in body and "instructions" not in body:
+            return body, {}, None
+        norm_msgs = _normalize_responses_input(body.get("instructions"), body.get("input"))
+        max_out = body.get("max_output_tokens")
+        audit = middleware.prepare(
+            norm_msgs,
+            tools=tools if isinstance(tools, list) else None,
+            model=model,
+            provider="openai_responses",
+            max_tokens=max_out if isinstance(max_out, int) else None,
+            temperature=temperature if isinstance(temperature, (int, float)) else None,
+        )
+        compiled_payload = audit.compiled.payload
+        out = dict(body)
+        out["input"] = compiled_payload["input"]
+        if "instructions" in compiled_payload:
+            out["instructions"] = compiled_payload["instructions"]
+        if "tools" in compiled_payload:
+            out["tools"] = compiled_payload["tools"]
+        if (
+            config.forward_prompt_cache_key
+            and "prompt_cache_key" in compiled_payload
+            and "prompt_cache_key" not in out
+        ):
+            out["prompt_cache_key"] = compiled_payload["prompt_cache_key"]
+        return out, dict(audit.compiled.headers), audit
+
+    # Anthropic Messages API (/v1/messages)
+    raw_msgs = body.get("messages")
+    if not isinstance(raw_msgs, list):
+        return body, {}, None
+    norm_msgs = _normalize_anthropic_messages(body.get("system"), raw_msgs)
+    max_tokens = body.get("max_tokens")
+    audit = middleware.prepare(
+        norm_msgs,
+        tools=tools if isinstance(tools, list) else None,
+        model=model,
+        provider="anthropic",
+        max_tokens=max_tokens if isinstance(max_tokens, int) else None,
+        temperature=temperature if isinstance(temperature, (int, float)) else None,
+        anthropic_cache_ttl=config.anthropic_cache_ttl,
+    )
+    compiled_payload = audit.compiled.payload
+    out = dict(body)
+    out["messages"] = compiled_payload["messages"]
+    if "system" in compiled_payload:
+        out["system"] = compiled_payload["system"]
+    if "tools" in compiled_payload:
+        out["tools"] = compiled_payload["tools"]
+    return out, dict(audit.compiled.headers), audit
+
+
+def _join_upstream_url(base_url: str, request_path: str) -> str:
+    """Safely join upstream base URL and incoming path without duplicating `/v1`."""
+    base = base_url.rstrip("/")
+    path = request_path if request_path.startswith("/") else f"/{request_path}"
+    if base.endswith("/v1") and (path == "/v1" or path.startswith("/v1/")):
+        path = path[3:] or "/"
+    return f"{base}{path}"
+
+
+def _build_handler_class(
+    config: ProxyConfig,
+    middleware: ContextMiddleware,
+    mw_lock: threading.Lock,
+    metrics: ProxyMetrics,
+) -> type[BaseHTTPRequestHandler]:
+    class _CtxirProxyHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            # Silence default stderr access logs (and never risk leaking secrets/headers).
+            return
+
+        def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _forward_request(self, method: str) -> None:
+            if method == "GET" and self.path.split("?", 1)[0] == "/health":
+                from ctxir import __version__
+
+                self._send_json(
+                    200,
+                    {
+                        "status": "ok",
+                        "version": __version__,
+                        "upstream": config.upstream_base_url,
+                    },
+                )
+                return
+
+            if method == "GET" and self.path.split("?", 1)[0] == "/metrics":
+                self._send_json(200, metrics.snapshot())
+                return
+
+            content_length = int(self.headers.get("Content-Length") or "0")
+            if content_length > config.max_body_bytes:
+                metrics.record_error()
+                self._send_json(413, {"error": "request body exceeds max_body_bytes limit"})
+                return
+
+            raw_body = self.rfile.read(content_length) if content_length > 0 else b""
+            forward_headers: dict[str, str] = {}
+            for k, v in self.headers.items():
+                if k.lower() not in _HOP_BY_HOP_HEADERS:
+                    forward_headers[k] = v
+
+            audit: MiddlewareAudit | None = None
+            is_stream = False
+            outgoing_body = raw_body
+
+            if method == "POST" and raw_body and _detect_route_protocol(self.path) is not None:
+                try:
+                    parsed = json.loads(raw_body.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    metrics.record_error()
+                    self._send_json(400, {"error": f"invalid JSON request body: {exc}"})
+                    return
+
+                if isinstance(parsed, dict):
+                    is_stream = bool(parsed.get("stream"))
+                    try:
+                        with mw_lock:
+                            healed_body, extra_hdrs, audit = heal_proxy_payload(
+                                self.path, parsed, middleware, config
+                            )
+                    except ValueError as exc:
+                        metrics.record_error()
+                        self._send_json(422, {"error": str(exc)})
+                        return
+
+                    if audit is not None:
+                        outgoing_body = json.dumps(healed_body).encode("utf-8")
+                        forward_headers["Content-Type"] = "application/json"
+                        for hk, hv in extra_hdrs.items():
+                            # Preserve client-supplied header if already present
+                            if not any(existing.lower() == hk.lower() for existing in forward_headers):
+                                forward_headers[hk] = hv
+                        metrics.record_healed(audit)
+                        if config.trace_recorder is not None:
+                            config.trace_recorder.record(
+                                "proxy_request",
+                                model=audit.compiled.model,
+                                provider=audit.compiled.provider,
+                                action="auto_healed" if audit.extracted_volatile_lines else "passthrough",
+                                stable_prefix_hash=audit.frame.stable_prefix_hash(),
+                                verified=not audit.lint_report.has_errors,
+                                attributes={
+                                    "path": self.path.split("?", 1)[0],
+                                    "extracted_volatile_count": len(audit.extracted_volatile_lines),
+                                    "simulated_cache_hit_ratio": audit.simulated_cache_hit_ratio,
+                                    "stream": is_stream,
+                                },
+                            )
+                    else:
+                        metrics.record_passthrough()
+            else:
+                metrics.record_passthrough()
+
+            target_url = _join_upstream_url(config.upstream_base_url, self.path)
+            req = urllib.request.Request(
+                target_url,
+                data=outgoing_body if method in ("POST", "PUT", "PATCH") else None,
+                headers=forward_headers,
+                method=method,
+            )
+
+            ctxir_resp_headers: dict[str, str] = {}
+            if audit is not None:
+                ctxir_resp_headers["X-Ctxir-Auto-Healed"] = (
+                    "true" if audit.extracted_volatile_lines else "false"
+                )
+                ctxir_resp_headers["X-Ctxir-Extracted-Count"] = str(
+                    len(audit.extracted_volatile_lines)
+                )
+                sp_hash = audit.frame.stable_prefix_hash()
+                if sp_hash:
+                    ctxir_resp_headers["X-Ctxir-Stable-Prefix-Hash"] = sp_hash
+                ctxir_resp_headers["X-Ctxir-Sim-Cache-Hit"] = (
+                    f"{audit.simulated_cache_hit_ratio:.4f}"
+                )
+
+            try:
+                with urllib.request.urlopen(req, timeout=config.timeout_s) as upstream:
+                    status = upstream.status
+                    upstream_ct = upstream.headers.get("Content-Type", "application/json")
+                    streaming_resp = is_stream or ("text/event-stream" in upstream_ct.lower())
+
+                    if streaming_resp:
+                        self.send_response(status)
+                        for hk, hv in upstream.headers.items():
+                            if hk.lower() not in _HOP_BY_HOP_HEADERS:
+                                self.send_header(hk, hv)
+                        for hk, hv in ctxir_resp_headers.items():
+                            self.send_header(hk, hv)
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        while True:
+                            chunk = upstream.readline()
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                            self.wfile.flush()
+                    else:
+                        resp_bytes = upstream.read()
+                        self.send_response(status)
+                        for hk, hv in upstream.headers.items():
+                            if hk.lower() not in _HOP_BY_HOP_HEADERS:
+                                self.send_header(hk, hv)
+                        for hk, hv in ctxir_resp_headers.items():
+                            self.send_header(hk, hv)
+                        self.send_header("Content-Length", str(len(resp_bytes)))
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        self.wfile.write(resp_bytes)
+            except urllib.error.HTTPError as exc:
+                err_body = exc.read()
+                self.send_response(exc.code)
+                self.send_header(
+                    "Content-Type", exc.headers.get("Content-Type", "application/json")
+                )
+                for hk, hv in ctxir_resp_headers.items():
+                    self.send_header(hk, hv)
+                self.send_header("Content-Length", str(len(err_body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(err_body)
+            except Exception as exc:  # noqa: BLE001
+                metrics.record_error()
+                self._send_json(502, {"error": f"upstream proxy error: {exc}"})
+
+        def do_GET(self) -> None:  # noqa: N802
+            self._forward_request("GET")
+
+        def do_POST(self) -> None:  # noqa: N802
+            self._forward_request("POST")
+
+        def do_PUT(self) -> None:  # noqa: N802
+            self._forward_request("PUT")
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            self._forward_request("DELETE")
+
+    return _CtxirProxyHandler
+
+
+class CtxirProxyServer:
+    """Embeddable & CLI-runnable zero-dependency prefix-cache reverse proxy."""
+
+    def __init__(
+        self,
+        config: ProxyConfig | None = None,
+        *,
+        middleware: ContextMiddleware | None = None,
+    ) -> None:
+        self.config = config or ProxyConfig()
+        self.middleware = middleware or ContextMiddleware(
+            "openai",
+            "default",
+            anthropic_cache_ttl=self.config.anthropic_cache_ttl,
+            extract_volatile_ephemerals=self.config.extract_volatile_ephemerals,
+            strict_lint=self.config.strict_lint,
+            kv_capacity_tokens=self.config.kv_capacity_tokens,
+            trace_recorder=self.config.trace_recorder,
+        )
+        self.metrics = ProxyMetrics()
+        self._mw_lock = threading.Lock()
+        handler_cls = _build_handler_class(
+            self.config, self.middleware, self._mw_lock, self.metrics
+        )
+        self._httpd = ThreadingHTTPServer((self.config.host, self.config.port), handler_cls)
+        self._thread: threading.Thread | None = None
+
+    @property
+    def host(self) -> str:
+        return str(self._httpd.server_address[0])
+
+    @property
+    def port(self) -> int:
+        return int(self._httpd.server_address[1])
+
+    @property
+    def base_url(self) -> str:
+        return f"http://{self.host}:{self.port}"
+
+    def start(self) -> CtxirProxyServer:
+        """Start serving in a daemon background thread."""
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+            self._thread.start()
+        return self
+
+    def serve_forever(self) -> None:
+        """Serve synchronously until interrupted."""
+        self._httpd.serve_forever()
+
+    def shutdown(self) -> None:
+        """Stop the HTTP server and release the listening socket."""
+        self._httpd.shutdown()
+        self._httpd.server_close()
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+            self._thread = None
+
+    def __enter__(self) -> CtxirProxyServer:
+        return self.start()
+
+    def __exit__(self, *_: Any) -> None:
+        self.shutdown()
+
+
+__all__ = [
+    "CtxirProxyServer",
+    "ProxyConfig",
+    "ProxyMetrics",
+    "heal_proxy_payload",
+]

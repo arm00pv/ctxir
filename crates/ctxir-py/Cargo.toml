@@ -12,5 +12,5 @@ crate-type = ["cdylib"]
 
 [dependencies]
 ctxir-core = { path = "../ctxir-core" }
-pyo3 = { version = "0.23", features = ["extension-module", "abi3-py310"] }
+pyo3 = { version = ">=0.29, <0.31", features = ["extension-module", "abi3-py310"] }
 serde_json.workspace = true

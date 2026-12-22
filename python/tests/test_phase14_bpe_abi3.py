@@ -18,7 +18,8 @@ def _make_tiktoken_table(entries: list[tuple[bytes, int]]) -> str:
 
 
 def test_bpe_tokenizer_from_tiktoken_str_file_and_ranks(tmp_path: Path) -> None:
-    assert ctxir.__version__ == "0.3.0"
+    major, minor, _ = (int(x) for x in ctxir.__version__.split(".")[:3])
+    assert (major, minor) >= (0, 3)
 
     vocab: list[tuple[bytes, int]] = [
         (b"c", 0),

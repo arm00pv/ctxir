@@ -71,10 +71,10 @@ pub(crate) fn py_to_json(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
     if obj.is_none() {
         return Ok(Value::Null);
     }
-    if let Ok(b) = obj.downcast::<PyBool>() {
+    if let Ok(b) = obj.cast::<PyBool>() {
         return Ok(Value::Bool(b.is_true()));
     }
-    if let Ok(i) = obj.downcast::<PyInt>() {
+    if let Ok(i) = obj.cast::<PyInt>() {
         if let Ok(v) = i.extract::<i64>() {
             return Ok(Value::Number(Number::from(v)));
         }
@@ -83,30 +83,30 @@ pub(crate) fn py_to_json(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
         }
         return Err(PyValueError::new_err("integer out of JSON 64-bit range"));
     }
-    if let Ok(f) = obj.downcast::<PyFloat>() {
+    if let Ok(f) = obj.cast::<PyFloat>() {
         let v = f.value();
         let num = Number::from_f64(v)
             .ok_or_else(|| PyValueError::new_err("non-finite float is not valid JSON"))?;
         return Ok(Value::Number(num));
     }
-    if let Ok(s) = obj.downcast::<PyString>() {
+    if let Ok(s) = obj.cast::<PyString>() {
         return Ok(Value::String(s.to_str()?.to_owned()));
     }
-    if let Ok(list) = obj.downcast::<PyList>() {
+    if let Ok(list) = obj.cast::<PyList>() {
         let mut items = Vec::with_capacity(list.len());
         for item in list.iter() {
             items.push(py_to_json(&item)?);
         }
         return Ok(Value::Array(items));
     }
-    if let Ok(tuple) = obj.downcast::<PyTuple>() {
+    if let Ok(tuple) = obj.cast::<PyTuple>() {
         let mut items = Vec::with_capacity(tuple.len());
         for item in tuple.iter() {
             items.push(py_to_json(&item)?);
         }
         return Ok(Value::Array(items));
     }
-    if let Ok(dict) = obj.downcast::<PyDict>() {
+    if let Ok(dict) = obj.cast::<PyDict>() {
         let mut map = Map::with_capacity(dict.len());
         for (k, v) in dict.iter() {
             let key: String = k.extract().map_err(|_| {
@@ -122,7 +122,7 @@ pub(crate) fn py_to_json(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
     )))
 }
 
-#[pyclass(name = "ToolDef", frozen)]
+#[pyclass(name = "ToolDef", frozen, from_py_object)]
 #[derive(Clone)]
 pub struct PyToolDef {
     pub(crate) inner: CoreToolDef,
@@ -139,7 +139,7 @@ impl PyToolDef {
     ) -> PyResult<Self> {
         let schema_val = match input_schema {
             Some(obj) => {
-                if let Ok(s) = obj.downcast::<PyString>() {
+                if let Ok(s) = obj.cast::<PyString>() {
                     serde_json::from_str::<Value>(s.to_str()?)
                         .map_err(|e| PyValueError::new_err(format!("invalid JSON string: {e}")))?
                 } else {
@@ -167,7 +167,7 @@ impl PyToolDef {
     }
 }
 
-#[pyclass(name = "Provenance", frozen)]
+#[pyclass(name = "Provenance", frozen, from_py_object)]
 #[derive(Clone)]
 pub struct PyProvenance {
     inner: CoreProvenance,
@@ -851,7 +851,7 @@ impl PySequenceLintReport {
     }
 }
 
-#[pyclass(name = "PricingModel", frozen)]
+#[pyclass(name = "PricingModel", frozen, from_py_object)]
 #[derive(Clone)]
 pub struct PyPricingModel {
     pub(crate) inner: CorePricingModel,

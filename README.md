@@ -34,6 +34,7 @@ Modern inference engines save 50–90% on GPU prefill compute and API costs by r
 - **Phase 12 (Done):** Native AWS Bedrock Converse compiler (`bedrock_converse` with `cachePoint` breakpoints), zero-dependency pure-stdlib AWS SigV4 request signer (`sign_aws_sigv4`, `ProviderEndpoint.bedrock()`), and hardened cross-OS CI & release workflows.
 - **Phase 13 (Done — `v0.2.0`):** Zero-dependency drop-in SDK & framework adapters (`wrap_openai_client`, `wrap_anthropic_client`, `CtxirLangChainRunnable`, `CtxirAgentsHook`), Node 24 CI/Release upgrades, and `v0.2.0` multi-OS wheel release.
 - **Phase 14 (Done — `v0.3.0`):** Universal Python `abi3-py310` wheels (Python 3.10–3.14+), automated GitHub Release asset publishing on `v*` tags, and zero-dependency pure-Rust `BpeTokenizer` (`.tiktoken` & mergeable-rank tables integrated directly with `ContextFrame.count_tokens()`).
+- **Phase 15 (Done — `v0.4.0`):** Zero-dependency HTTP reverse-proxy sidecar (`ctxir proxy` / `CtxirProxyServer` supporting OpenAI Chat, OpenAI Responses, Anthropic Messages, SSE streaming, `/health`, and `/metrics`), CLI `--tiktoken` BPE counting in both Rust and Python CLIs, and security-audited dependency floors (`pyo3 >=0.29,<0.31` / `0.30.1`, `serde_json >=1.0.157`, Python `>=3.10` `abi3-py310`).
 
 ## Quickstart
 
@@ -64,7 +65,10 @@ uv pip install maturin pytest
 .venv/bin/python examples/phase12_bedrock_converse_demo.py
 .venv/bin/python examples/phase13_framework_integrations_demo.py
 .venv/bin/python examples/phase14_bpe_abi3_demo.py
-# CLI (lint, diff, sim, compile, tokens)
+.venv/bin/python examples/phase15_proxy_sidecar_demo.py
+# Start language-agnostic HTTP reverse proxy sidecar (OpenAI/Anthropic/Ollama):
+# .venv/bin/ctxir proxy --port 8787 --upstream http://127.0.0.1:11434
+# CLI (lint, diff, sim, compile, tokens, proxy)
 .venv/bin/ctxir --help
 ```
 

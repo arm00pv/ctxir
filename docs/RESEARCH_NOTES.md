@@ -169,6 +169,7 @@ Below is the exact execution flow inside `AdaptiveSession.step()` verified live 
 | 13 | **Multi-stage LCEL pipe double-preparation risk (`CtxirLangChainRunnable`)** | Piping `CtxirLangChainRunnable() \| llm \| parser` would run `ContextMiddleware.prepare()` twice if the second `\|` wrapped another `CtxirLangChainRunnable` around the first. | Return a lightweight `_PipedRunnable` when `self.llm` is already bound so `ContextMiddleware.prepare()` executes exactly once per chain `.invoke()` / `.ainvoke()`. |
 | 14 | **Stale `_core.cp313-win_amd64.pyd` shadowed new `abi3` `_core.pyd` on editable upgrade** | CPython's importer prioritizes version-specific `.cp313-win_amd64.pyd` left over from pre-`abi3` `maturin develop` ahead of the universal `_core.pyd`. | Delete stale `python/ctxir/_core.cp*.pyd` (or `_core.cpython-*.so`) whenever migrating a local checkout to `abi3-py310`; verified the resulting single `cp310-abi3` binary loads cleanly on both Python 3.13.1 and Python 3.14.7. |
 | 15 | **GitHub hosted `macos-latest` arm64 capacity outage blocked `publish_release`** | Even a single `macos-latest` job in `release.yml` occasionally hits GitHub's 15m hosted macOS arm64 runner acquisition timeout, skipping `publish_release` even after Ubuntu, Windows, and sdist succeeded. | Decoupled macOS wheel building into `.github/workflows/macos-wheel.yml` (triggered on `release: [published]` or `workflow_dispatch`), so `release.yml` reliably builds Linux/Windows `cp310-abi3` + sdist and publishes the GitHub Release in <2m, and `macos-wheel.yml` attaches the macOS arm64 wheel independently. |
+| 16 | **Security audit of Rust & Python dependency floors (Phase 15)** | `serde_json <1.0.157` had `RUSTSEC-2026-0650` / `RUSTSEC-2026-0659` and `pyo3 <0.29` had `RUSTSEC-2025-0020` / `RUSTSEC-2026-0176` / `RUSTSEC-2026-0177`. | Raised `serde_json` floor to `"1.0.157"` and upgraded `pyo3` to `">=0.29, <0.31"` (resolving `0.30.1`, migrating `.downcast()` → `.cast()`), while keeping `blake3 = "1.5"`, `serde = "1.0"`, `thiserror = "2.0"`, and Python `>=3.10` (`abi3-py310`) backwards-compatible with all non-vulnerable releases. |
 
 ---
 
@@ -197,7 +198,7 @@ cmd /c "`"C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxili
 
 ---
 
-## 6. Future Roadmap Ideas (Post-Phase 14 / `v0.3.0`)
+## 6. Future Roadmap Ideas (Post-Phase 15 / `v0.4.0`)
 - Optional `PyPI` trusted publisher (`pypa/gh-action-pypi-publish`) & `crates.io` publish job in `release.yml`.
-- Native `ctxir-cli` `--tiktoken <path>` flag for exact offline BPE token counts in CI pipelines.
-- Rust-native `ctxir-server` / local reverse proxy sidecar (OpenAI/Anthropic HTTP proxy that auto-heals legacy apps in any language: Node, Go, Java, Ruby, curl).
+- Native Rust `ctxir-proxy` binary (for ultra-low-overhead Kubernetes/Docker sidecar deployments without Python).
+- Prometheus `/metrics/prometheus` exposition format and Grafana dashboard template for fleet KV-cache observability.

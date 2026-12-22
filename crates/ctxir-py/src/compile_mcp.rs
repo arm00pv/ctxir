@@ -26,7 +26,7 @@ pub(crate) fn parse_provider(s: &str) -> PyResult<Provider> {
     }
 }
 
-pub(crate) fn json_to_py(py: Python<'_>, value: &Value) -> PyResult<PyObject> {
+pub(crate) fn json_to_py(py: Python<'_>, value: &Value) -> PyResult<Py<PyAny>> {
     match value {
         Value::Null => Ok(py.None()),
         Value::Bool(b) => Ok(b.into_pyobject(py)?.to_owned().into_any().unbind()),
@@ -60,7 +60,7 @@ pub(crate) fn json_to_py(py: Python<'_>, value: &Value) -> PyResult<PyObject> {
 }
 
 pub(crate) fn py_payload_to_json(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
-    if let Ok(s) = obj.downcast::<PyString>() {
+    if let Ok(s) = obj.cast::<PyString>() {
         serde_json::from_str::<Value>(s.to_str()?)
             .map_err(|e| PyValueError::new_err(format!("invalid JSON string: {e}")))
     } else {
@@ -72,7 +72,7 @@ pub(crate) fn extract_compile_options(obj: &Bound<'_, PyAny>) -> PyResult<CoreCo
     if let Ok(opts) = obj.extract::<PyCompileOptions>() {
         return Ok(opts.inner);
     }
-    if let Ok(model) = obj.downcast::<PyString>() {
+    if let Ok(model) = obj.cast::<PyString>() {
         let m = model.to_str()?;
         if m.trim().is_empty() {
             return Err(PyValueError::new_err("model must not be empty"));
@@ -121,7 +121,7 @@ impl PyMcpImportOptions {
     }
 }
 
-#[pyclass(name = "CompileOptions", frozen)]
+#[pyclass(name = "CompileOptions", frozen, from_py_object)]
 #[derive(Clone)]
 pub struct PyCompileOptions {
     pub(crate) inner: CoreCompileOptions,
@@ -240,7 +240,7 @@ impl PyCompiledRequest {
     }
 
     #[getter]
-    fn payload(&self, py: Python<'_>) -> PyResult<PyObject> {
+    fn payload(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         json_to_py(py, &self.inner.payload)
     }
 
@@ -306,7 +306,7 @@ pub fn parse_mcp_tools(
 }
 
 #[pyfunction]
-pub fn export_mcp_tools(py: Python<'_>, tools: Vec<PyToolDef>) -> PyResult<PyObject> {
+pub fn export_mcp_tools(py: Python<'_>, tools: Vec<PyToolDef>) -> PyResult<Py<PyAny>> {
     let core_tools: Vec<_> = tools.into_iter().map(|t| t.inner).collect();
     let val = core_export_mcp_tools(&core_tools);
     json_to_py(py, &val)

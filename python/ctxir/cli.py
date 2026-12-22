@@ -9,10 +9,14 @@ from pathlib import Path
 from typing import Sequence
 
 from ctxir import (
+    BpeTokenizer,
     CompileOptions,
     ContextFrame,
+    CtxirProxyServer,
     PrefixCacheSimulator,
     PricingModel,
+    ProxyConfig,
+    TraceRecorder,
     compare_workloads,
     lint_sequence,
 )
@@ -42,7 +46,7 @@ def _pricing_by_name(name: str) -> PricingModel:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="ctxir",
-        description="Prefix-cache-safe Context IR CLI (lint, diff, sim, compile, tokens)",
+        description="Prefix-cache-safe Context IR CLI (lint, diff, sim, compile, tokens, proxy)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -76,7 +80,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_comp.add_argument("--max-tokens", type=int, default=None)
     p_comp.add_argument("--headers", action="store_true", help="Include routing headers in output")
 
-    p_tok = sub.add_parser("tokens", help="Count tokens using a calibrated tokenizer profile")
+    p_tok = sub.add_parser(
+        "tokens", help="Count tokens using a calibrated profile or exact .tiktoken BPE table"
+    )
     p_tok.add_argument("frame", help="Frame JSON path")
     p_tok.add_argument(
         "--profile",
@@ -89,7 +95,51 @@ def main(argv: Sequence[str] | None = None) -> int:
         ],
         default="openai_cl100k",
     )
+    p_tok.add_argument(
+        "--tiktoken",
+        default=None,
+        help="Optional path to a .tiktoken BPE vocabulary rank file for exact token counting",
+    )
+    p_tok.add_argument(
+        "--per-block-overhead",
+        type=int,
+        default=4,
+        help="Per-block chat framing token overhead when using --tiktoken (default: 4)",
+    )
     p_tok.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+
+    p_proxy = sub.add_parser(
+        "proxy",
+        help="Run a local prefix-cache auto-healing HTTP reverse proxy (OpenAI/Anthropic)",
+    )
+    p_proxy.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    p_proxy.add_argument("--port", type=int, default=8787, help="Bind port (default: 8787)")
+    p_proxy.add_argument(
+        "--upstream",
+        default="http://127.0.0.1:11434",
+        help="Upstream provider base URL (default: http://127.0.0.1:11434)",
+    )
+    p_proxy.add_argument(
+        "--anthropic-ttl",
+        choices=["5m", "1h"],
+        default=None,
+        help="Optional Anthropic prompt-cache TTL (5m or 1h)",
+    )
+    p_proxy.add_argument(
+        "--strict-lint",
+        action="store_true",
+        help="Reject requests with lint errors (HTTP 422) instead of forwarding",
+    )
+    p_proxy.add_argument(
+        "--no-extract-volatile",
+        action="store_true",
+        help="Disable auto-extraction of volatile timestamps/request_ids from system prompts",
+    )
+    p_proxy.add_argument(
+        "--trace-jsonl",
+        default=None,
+        help="Optional JSONL path to record structured proxy telemetry events",
+    )
 
     args = parser.parse_args(argv)
 
@@ -248,7 +298,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "tokens":
         frame = _load_frame(args.frame)
-        rep = frame.count_tokens(args.profile)
+        if args.tiktoken:
+            bpe = BpeTokenizer.from_tiktoken_file(
+                args.tiktoken,
+                args.tiktoken,
+                per_block_overhead=args.per_block_overhead,
+            )
+            rep = bpe.count_frame(frame)
+        else:
+            rep = frame.count_tokens(args.profile)
         out = {
             "profile": rep.profile,
             "total_tokens": rep.total_tokens,
@@ -260,6 +318,31 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"Token count (profile={rep.profile}): {rep.total_tokens} total tokens")
             for bid, n in rep.block_tokens:
                 print(f"  {bid:<24} {n:>8}")
+        return 0
+
+    if args.command == "proxy":
+        recorder = TraceRecorder(jsonl_path=args.trace_jsonl) if args.trace_jsonl else None
+        cfg = ProxyConfig(
+            upstream_base_url=args.upstream,
+            host=args.host,
+            port=args.port,
+            extract_volatile_ephemerals=not args.no_extract_volatile,
+            strict_lint=args.strict_lint,
+            anthropic_cache_ttl=args.anthropic_ttl,
+            trace_recorder=recorder,
+        )
+        server = CtxirProxyServer(cfg)
+        print(
+            f"ctxir proxy listening on {server.base_url} -> upstream {cfg.upstream_base_url} "
+            f"(health: {server.base_url}/health, metrics: {server.base_url}/metrics)",
+            flush=True,
+        )
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.shutdown()
         return 0
 
     return 1

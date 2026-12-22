@@ -2,8 +2,8 @@ use std::fs;
 use std::process::ExitCode;
 
 use ctxir_core::{
-    compare_workloads, lint_sequence, CompileOptions, ContextFrame, PrefixCacheSimulator,
-    PricingModel, Provider, TokenizerProfile,
+    compare_workloads, lint_sequence, BpeTokenizer, CompileOptions, ContextFrame,
+    PrefixCacheSimulator, PricingModel, Provider, TokenizerProfile,
 };
 
 fn usage() -> &'static str {
@@ -13,8 +13,8 @@ USAGE:
   ctxir lint <frame_or_trace.json> [--fail-on-error] [--json]
   ctxir diff <left.json> <right.json> [--json]
   ctxir sim <trace.json> [--baseline <naive.json>] [--pricing vllm|anthropic|openai] [--capacity <tokens>] [--json]
-  ctxir compile <frame.json> --provider openai|anthropic|gemini|vllm --model <name> [--max-tokens <n>] [--headers]
-  ctxir tokens <frame.json> [--profile bytes_div4|openai_cl100k|anthropic_claude|gemini_sentencepiece|llama3_bpe] [--json]
+  ctxir compile <frame.json> --provider openai|openai_responses|anthropic|gemini|bedrock_converse|vllm --model <name> [--max-tokens <n>] [--headers]
+  ctxir tokens <frame.json> [--profile bytes_div4|openai_cl100k|anthropic_claude|gemini_sentencepiece|llama3_bpe] [--tiktoken <vocab.tiktoken>] [--per-block-overhead <n>] [--json]
 "
 }
 
@@ -306,24 +306,37 @@ fn cmd_tokens(args: &[String]) -> Result<ExitCode, String> {
     let frame_path = args
         .first()
         .ok_or_else(|| "tokens requires <frame.json>".to_owned())?;
+    let tiktoken_path = flag_value(args, "--tiktoken");
+    let per_block_overhead: usize = match flag_value(args, "--per-block-overhead") {
+        Some(v) => v
+            .parse()
+            .map_err(|_| format!("invalid --per-block-overhead value `{v}`"))?,
+        None => 4,
+    };
     let profile_name = flag_value(args, "--profile").unwrap_or("openai_cl100k");
     let as_json = args.iter().any(|a| a == "--json");
 
-    let profile = match profile_name {
-        "bytes_div4" => TokenizerProfile::BytesDiv4,
-        "openai_cl100k" => TokenizerProfile::OpenAiCl100k,
-        "anthropic_claude" => TokenizerProfile::AnthropicClaude,
-        "gemini_sentencepiece" => TokenizerProfile::GeminiSentencePiece,
-        "llama3_bpe" => TokenizerProfile::Llama3Bpe,
-        other => {
-            return Err(format!(
-                "invalid --profile `{other}`; expected bytes_div4, openai_cl100k, anthropic_claude, gemini_sentencepiece, or llama3_bpe"
-            ))
-        }
-    };
-
     let frame = load_frame(frame_path)?;
-    let rep = frame.count_tokens(&profile);
+    let rep = if let Some(vocab_path) = tiktoken_path {
+        let bpe = BpeTokenizer::from_tiktoken_file(vocab_path, vocab_path)
+            .map_err(|e| e.to_string())?
+            .with_per_block_overhead(per_block_overhead);
+        bpe.count_frame_report(&frame)
+    } else {
+        let profile = match profile_name {
+            "bytes_div4" => TokenizerProfile::BytesDiv4,
+            "openai_cl100k" => TokenizerProfile::OpenAiCl100k,
+            "anthropic_claude" => TokenizerProfile::AnthropicClaude,
+            "gemini_sentencepiece" => TokenizerProfile::GeminiSentencePiece,
+            "llama3_bpe" => TokenizerProfile::Llama3Bpe,
+            other => {
+                return Err(format!(
+                    "invalid --profile `{other}`; expected bytes_div4, openai_cl100k, anthropic_claude, gemini_sentencepiece, or llama3_bpe"
+                ))
+            }
+        };
+        frame.count_tokens(&profile)
+    };
     if as_json {
         println!(
             "{}",

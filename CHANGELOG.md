@@ -2,6 +2,22 @@
 
 All notable changes to `ctxir` are documented in this file.
 
+## [0.4.0] - 2026-12-22
+
+Language-agnostic local HTTP reverse-proxy sidecar (`ctxir proxy`), CLI exact BPE `--tiktoken` support, and hardened security-audited dependency floors.
+
+### Added
+- **Phase 15 — Local HTTP Reverse-Proxy Sidecar (`ctxir proxy`) & CLI Exact BPE**:
+  - Added zero-dependency `CtxirProxyServer`, `ProxyConfig`, `ProxyMetrics`, and `heal_proxy_payload` in `ctxir.proxy` plus `ctxir proxy` CLI subcommand (`http://127.0.0.1:8787`).
+  - Auto-heals `/v1/chat/completions`, `/v1/responses`, and `/v1/messages` (including SSE streaming pass-through, Anthropic `cache_control` + `anthropic-beta` header injection, `X-Ctxir-*` observability response headers, `/health`, and `/metrics`) so Node, Go, Java, Rust, Ruby, Python, or `curl` clients gain KV-cache protection via a single `BASE_URL` change.
+  - Added `--tiktoken <path>` and `--per-block-overhead <n>` flags to `ctxir tokens` in both the standalone Rust binary (`ctxir-cli`) and Python CLI (`ctxir`).
+
+### Security & Dependency Compatibility
+- Audited all Rust and Python dependencies against RUSTSEC advisories while preserving backward compatibility with non-vulnerable releases:
+  - Upgraded `pyo3` in `ctxir-py` from `0.23` to `>=0.29, <0.31` (resolving latest `0.30.1`, migrating `.downcast()` → `.cast()`, patching `RUSTSEC-2025-0020`, `RUSTSEC-2026-0176`, and `RUSTSEC-2026-0177`, while keeping `abi3-py310` universal wheel compatibility across Python 3.10–3.14+).
+  - Tightened `serde_json` floor in `Cargo.toml` to `>=1.0.157` (patching `RUSTSEC-2026-0650` and `RUSTSEC-2026-0659`).
+  - Verified `blake3` (`>=1.5`, locked `1.8.9`), `serde` (`>=1.0`, locked `1.0.230`), `thiserror` (`>=2.0`, locked `2.0.21`), and zero-dependency Python core (`>=3.10`, excluding EOL Python 3.9).
+
 ## [0.3.0] - 2026-12-22
 
 Universal Python `abi3-py310` wheels (Python 3.10–3.14+), automated GitHub Release publishing on version tags, and zero-dependency exact Rust BPE tokenization.

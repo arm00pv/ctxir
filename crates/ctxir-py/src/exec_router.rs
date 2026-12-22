@@ -473,7 +473,7 @@ impl PyExecutionTracker {
     }
 }
 
-#[pyclass(name = "ModelCandidate", frozen)]
+#[pyclass(name = "ModelCandidate", frozen, from_py_object)]
 #[derive(Clone)]
 pub struct PyModelCandidate {
     inner: CoreModelCandidate,

@@ -13,7 +13,7 @@ pub(crate) fn parse_tokenizer_profile(obj: &Bound<'_, PyAny>) -> PyResult<CoreTo
     if let Ok(p) = obj.extract::<PyTokenizerProfile>() {
         return Ok(p.inner);
     }
-    if let Ok(s) = obj.downcast::<PyString>() {
+    if let Ok(s) = obj.cast::<PyString>() {
         return match s.to_str()? {
             "bytes_div4" => Ok(CoreTokenizerProfile::BytesDiv4),
             "openai_cl100k" => Ok(CoreTokenizerProfile::OpenAiCl100k),
@@ -30,7 +30,7 @@ pub(crate) fn parse_tokenizer_profile(obj: &Bound<'_, PyAny>) -> PyResult<CoreTo
     ))
 }
 
-#[pyclass(name = "TokenizerProfile", frozen)]
+#[pyclass(name = "TokenizerProfile", frozen, from_py_object)]
 #[derive(Clone)]
 pub struct PyTokenizerProfile {
     pub(crate) inner: CoreTokenizerProfile,
@@ -178,7 +178,7 @@ impl PyBpeTokenizer {
         per_block_overhead: usize,
     ) -> PyResult<Self> {
         let mut parsed: Vec<(Vec<u8>, u32)> = Vec::new();
-        if let Ok(dict) = ranks.downcast::<PyDict>() {
+        if let Ok(dict) = ranks.cast::<PyDict>() {
             parsed.reserve(dict.len());
             for (k, v) in dict.iter() {
                 let bytes: Vec<u8> = k.extract().map_err(|_| {
