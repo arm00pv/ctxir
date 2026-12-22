@@ -1,6 +1,6 @@
 # `ctxir` Engineering & Research Notes
 
-> **Purpose:** Permanent architectural memory, step-by-step execution traces, empirical benchmarks, and a complete log of real bugs & environment pitfalls discovered while building `ctxir` (Phases 1–9). Read this file at the start of any new session before modifying the codebase.
+> **Purpose:** Permanent architectural memory, step-by-step execution traces, empirical benchmarks, and a complete log of real bugs & environment pitfalls discovered while building `ctxir` (Phases 1–10). Read this file at the start of any new session before modifying the codebase.
 
 ---
 
@@ -59,10 +59,11 @@ ctxir/
 │   ├── cli.py / __main__.py (Phase 6) Python CLI (`ctxir` console script & `python -m ctxir`)
 │   ├── runtime.py         (Phase 7-9) ProviderEndpoint, execute_compiled, execute_compiled_stream (OpenAI/Anthropic/Gemini SSE + tool_calls + reasoning), AdaptiveSession, AsyncAdaptiveSession
 │   ├── orchestrator.py    (Phase 8) Multi-agent parallel fan-out (`fan_out_subagents`, `async_fan_out_subagents`)
-│   ├── telemetry.py       (Phase 8-9) Structured JSONL trace recorder (`TraceRecorder`, `TraceEvent`) + OpenTelemetry OTLP/JSON export
-│   └── tools.py           (Phase 9) Canonical `ToolRegistry` & prefix-cache-safe multi-round `AgentToolLoop`
-├── python/tests/          test_phase1_ir.py .. test_phase9_tools_otlp.py (33 pytest tests)
-└── examples/              fleet_benchmark.py, phase3..phase9 runnable demos & live local/cloud benchmarks
+│   ├── telemetry.py       (Phase 8-10) Structured JSONL trace recorder + OTLP/JSON export & HTTP `push_otlp()`
+│   ├── tools.py           (Phase 9) Canonical `ToolRegistry` & prefix-cache-safe multi-round `AgentToolLoop`
+│   └── adapters.py        (Phase 10) Drop-in `messages_to_frame` auto-healing & `ContextMiddleware` for legacy SDKs
+├── python/tests/          test_phase1_ir.py .. test_phase10_adapters_otlp.py (36 pytest tests)
+└── examples/              fleet_benchmark.py, phase3..phase10 runnable demos & live local/cloud benchmarks
 ```
 
 ---
@@ -135,6 +136,12 @@ Below is the exact execution flow inside `AdaptiveSession.step()` verified live 
     - **Naive (volatile timestamp in system prompt, `lint_errors=True`)**: Turn 1 `cached=0` (`987 ms`), Turn 2 `cached=0` (`682 ms`), Turn 3 `cached=0` (`608 ms`) → **0.0% cloud cache hit**, steady-state avg TTFT **`645 ms`**.
     - **`ctxir` (immutable prefix + ephemeral tail, `lint_errors=False`)**: Turn 1 `cached=0` (`265 ms`), Turn 2 **`cached=2,560 / 2,651` (96.6% hit, `425 ms`)**, Turn 3 **`cached=2,560 / 2,649` (96.6% hit, `281 ms`)** → **96.6% real cloud-reported KV-cache hit rate**, steady-state avg TTFT **`353 ms` (-45.3% TTFT)**!
     - Note: `2,560 = 40 × 64` confirms exact paged-KV block alignment on the cloud serving cluster!
+- **Phase 10 Live Cloud Drop-In Auto-Heal Verification (`examples/phase10_dropin_autoheal_demo.py --live-cloud`, `deepseek-v4.1-flash:1214-cloud`)**:
+  - Wrapped a broken legacy OpenAI `messages` list (injecting `Current UTC time: ...` + `request_id=...` at the top of `system` AND reversing tool dicts every turn) in `ContextMiddleware(extract_volatile_ephemerals=True, strict_lint=True)`:
+    - Turn 1: extracted 2 volatile lines, `lint_errors=False`, `in=2,444 (cached=0)`, `TTFT=478 ms`
+    - Turn 2: extracted 2 volatile lines, `lint_errors=False`, **`cached=2,304 / 2,444` (94.3% hit)**, `TTFT=509 ms`
+    - Turn 3: extracted 2 volatile lines, `lint_errors=False`, **`cached=2,304 / 2,443` (94.3% hit)**, `TTFT=1,097 ms`
+    - Proves zero-rewrite drop-in auto-healing converts a 0% cache-busting legacy pipeline into **94.3% steady-state real cloud KV-cache reuse** (`2,304 = 36 × 64` paged KV blocks).
 
 ---
 
@@ -180,9 +187,7 @@ cmd /c "`"C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxili
 
 ---
 
-## 6. Future Roadmap Ideas (Post-Phase 9)
-- **Phase 10 candidates**:
-  - Exact optional BPE tokenizer feature flag (`tiktoken-rs`) in `ctxir-core`.
-  - Direct OTLP HTTP push (`TraceRecorder.push_otlp(endpoint_url)`) to live Jaeger/Tempo/Grafana collectors.
-  - Framework drop-in middleware adapters (LangGraph, PydanticAI, CrewAI, OpenAI Agents SDK).
-  - Tag & publish `v0.1.0` release wheels across Linux/macOS/Windows.
+## 6. Future Roadmap Ideas (Post-v0.1.0 / Phase 10)
+- Exact optional BPE tokenizer feature flag (`tiktoken-rs`) in `ctxir-core`.
+- Optional `PyPI` trusted publisher (`pypa/gh-action-pypi-publish`) & `crates.io` publish job in `release.yml`.
+- Multimodal block payloads (image/audio content-hashable references for vision/omni models).

@@ -47,6 +47,7 @@ from ctxir._core import (
     parse_mcp_tools,
     slice_for_subagent,
 )
+from ctxir.adapters import ContextMiddleware, MiddlewareAudit, messages_to_frame
 from ctxir.orchestrator import (
     FanOutReport,
     SubAgentResult,
@@ -91,6 +92,7 @@ __all__ = [
     "CompileOptions",
     "CompiledRequest",
     "ContextFrame",
+    "ContextMiddleware",
     "Divergence",
     "EscalationPolicy",
     "EscalationRouter",
@@ -102,6 +104,7 @@ __all__ = [
     "LintFinding",
     "LintReport",
     "McpImportOptions",
+    "MiddlewareAudit",
     "MockHttpTransport",
     "ModelCandidate",
     "PrefixCacheSimulator",
@@ -144,6 +147,7 @@ __all__ = [
     "export_mcp_tools",
     "fan_out_subagents",
     "lint_sequence",
+    "messages_to_frame",
     "parse_mcp_tools",
     "parse_provider_response",
     "slice_for_subagent",

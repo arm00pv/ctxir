@@ -29,6 +29,7 @@ Modern inference engines save 50–90% on GPU prefill compute and API costs by r
 - **Phase 7 (Done):** Live provider runtime adapters (`ProviderEndpoint`, `execute_compiled`, `StdlibHttpTransport`, `MockHttpTransport`), full-stack `AdaptiveSession` runner (auto-lint, auto-compact, forward warm-cache prediction, auto-escalation retry), release wheel workflow, and persistent engineering research notes ([docs/RESEARCH_NOTES.md](docs/RESEARCH_NOTES.md)).
 - **Phase 8 (Done):** Streaming SSE TTFT measurement (`execute_compiled_stream`), async runtime (`AsyncAdaptiveSession`, `async_execute_compiled`), multi-agent parallel fan-out (`fan_out_subagents`, `async_fan_out_subagents`), structured JSONL trace telemetry (`TraceRecorder`), and live head-to-head TTFT benchmark (measured **59.2% real TTFT reduction** on native Ollama `lfm3-omni`).
 - **Phase 9 (Done):** Multi-provider SSE + tool-call/reasoning parsing (OpenAI/Anthropic/Gemini/Ollama), prefix-cache-safe `ToolRegistry` & `AgentToolLoop`, OpenTelemetry OTLP/JSON span export, and live cloud verification on `deepseek-v4.1-flash:1214-cloud` (763B cloud model: **0.0% → 96.6% real cloud-reported KV-cache hit rate**, **-45.3% steady-state TTFT**, **-62.6% tool-loop round-2 TTFT**).
+- **Phase 10 (Done — `v0.1.0`):** Drop-in legacy pipeline middleware (`messages_to_frame`, `ContextMiddleware` auto-healing volatile system lines into `Ephemeral` — measured **94.3% real cloud KV-cache reuse** on `deepseek-v4.1-flash:1214-cloud` with zero app rewrite), direct OTLP HTTP push (`TraceRecorder.push_otlp()`), and [CHANGELOG.md](CHANGELOG.md).
 
 ## Quickstart
 
@@ -54,6 +55,7 @@ uv pip install maturin pytest
 .venv/bin/python examples/phase7_live_session_demo.py --live-ollama --force-first-retry
 .venv/bin/python examples/phase8_live_effectiveness_benchmark.py --live-ollama
 .venv/bin/python examples/phase9_cloud_tool_loop_demo.py --live-cloud
+.venv/bin/python examples/phase10_dropin_autoheal_demo.py --live-cloud
 # CLI (lint, diff, sim, compile, tokens)
 .venv/bin/ctxir --help
 ```

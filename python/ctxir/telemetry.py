@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
+import urllib.error
+import urllib.request
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -181,3 +183,31 @@ class TraceRecorder:
             encoding="utf-8",
         )
         return out_path
+
+    def push_otlp(
+        self,
+        endpoint_url: str,
+        *,
+        service_name: str = "ctxir",
+        headers: dict[str, str] | None = None,
+        timeout_secs: float = 15.0,
+        transport: Any | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """Push OTLP/JSON spans over HTTP POST to an OpenTelemetry collector (`/v1/traces`)."""
+        payload = self.to_otlp_payload(service_name=service_name)
+        body = json.dumps(payload).encode("utf-8")
+        req_headers = {"content-type": "application/json"}
+        if headers:
+            req_headers.update(headers)
+        if transport is not None:
+            return transport.post_json(endpoint_url, req_headers, body, timeout_secs)
+        req = urllib.request.Request(endpoint_url, data=body, headers=req_headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_secs) as resp:
+                status = int(getattr(resp, "status", 200))
+                raw_text = resp.read().decode("utf-8", errors="replace").strip()
+                parsed = json.loads(raw_text) if raw_text else {}
+                return status, parsed
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"OTLP push HTTP {exc.code} to {endpoint_url}: {detail}") from exc

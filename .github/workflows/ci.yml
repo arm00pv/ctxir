@@ -41,4 +41,5 @@ jobs:
           python examples/phase7_live_session_demo.py
           python examples/phase8_live_effectiveness_benchmark.py
           python examples/phase9_cloud_tool_loop_demo.py
+          python examples/phase10_dropin_autoheal_demo.py
           ctxir --help
