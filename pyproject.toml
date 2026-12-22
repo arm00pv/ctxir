@@ -4,18 +4,19 @@ build-backend = "maturin"
 
 [project]
 name = "ctxir"
-version = "0.1.0"
+version = "0.2.0"
 description = "Prefix-cache-safe Context IR and AI pipeline primitives (Rust core with Python bindings)"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 4 - Beta",
     "Programming Language :: Rust",
     "Programming Language :: Python :: Implementation :: CPython",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
 ]
 
 [project.scripts]

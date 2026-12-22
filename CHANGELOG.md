@@ -2,6 +2,24 @@
 
 All notable changes to `ctxir` are documented in this file.
 
+## [0.2.0] - 2026-12-22
+
+Universal multi-provider release with zero-dependency SDK & framework drop-in wrappers, AWS Bedrock Converse + SigV4, OpenAI Responses API, multimodal `Media` blocks, and hardened cross-OS CI/release workflows.
+
+### Added
+- **Phase 11 — Universal Protocols & Multimodal `Media`**: OpenAI Responses API (`/v1/responses`) compiler (`openai_responses`), content-hashed multimodal `Media` blocks (`with_media()`), and one-line `ProviderEndpoint` presets for DeepSeek, OpenRouter, Azure OpenAI, Groq, Together, xAI, and generic `openai_compatible` gateways.
+- **Phase 12 — AWS Bedrock Converse & Pure-Stdlib SigV4**: Native `bedrock_converse` compiler emitting `cachePoint` breakpoints across `system` and `toolConfig`, zero-dependency pure-stdlib `sign_aws_sigv4` signer, `ProviderEndpoint.bedrock()`, and Bedrock Converse response/usage/`toolUse`/`reasoningContent` parsing.
+- **Phase 13 — Drop-In SDK & Framework Integrations**: Zero-dependency duck-typed adapters in `ctxir.integrations`:
+  - `wrap_openai_client` / `CtxirOpenAIClient` (sync & async `OpenAI` / `AsyncOpenAI` for both `chat.completions.create` and `responses.create`)
+  - `wrap_anthropic_client` / `CtxirAnthropicClient` (sync & async `Anthropic` / `AsyncAnthropic` with automatic 4-breakpoint `cache_control` and `anthropic-beta` header merging)
+  - `CtxirLangChainRunnable` & `langchain_messages_to_dicts` (LCEL `|` pipe composition, `BaseMessage` duck-typing, `.invoke()`, `.ainvoke()`, `.batch()`)
+  - `CtxirAgentsHook` (OpenAI Agents SDK / Responses-style `(instructions, items, tools)` hook)
+
+### Fixed & Improved
+- Upgraded GitHub Actions CI & Release workflows to Node 24-native actions (`actions/checkout@v7`, `actions/setup-python@v7`, `actions/upload-artifact@v7`).
+- Fixed Python CI installation (`python -m pip install --no-build-isolation -e .`) and scoped Release Wheels to 1 runner per OS (`ubuntu-latest`, `windows-latest`, `macos-latest`) to prevent macOS arm64 queue quota timeouts.
+- Added per-call `model`, `provider`, `max_tokens`, `temperature`, and `anthropic_cache_ttl` overrides to `ContextMiddleware.prepare(...)`.
+
 ## [0.1.0] - 2026-12-22
 
 Initial public release of `ctxir` — Prefix-Cache-Safe Context IR (Rust core + PyO3 Python bindings + CLI + runtime adapters).

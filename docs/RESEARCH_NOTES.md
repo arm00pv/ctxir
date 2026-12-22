@@ -166,6 +166,7 @@ Below is the exact execution flow inside `AdaptiveSession.step()` verified live 
 | 10 | **Anthropic prompt-caching wire rules** | Anthropic enforces a hard limit of 4 `cache_control` breakpoints, strict `tools -> system -> messages` order, alternating `user`/`assistant` roles, and requires `anthropic-beta: extended-cache-ttl-2025-04-11` for `"1h"` TTL. | Enforced automatically in `crates/ctxir-core/src/compile.rs` (`take_breakpoint`, `push_anthropic_message` coalescing, beta header injection). |
 | 11 | **GitHub Actions `python` CI job failed on `maturin develop`** | `maturin develop` refuses to run outside an active virtualenv (`Couldn't find a virtualenv or conda environment`), while `actions/setup-python` installs into the runner's base Python. | Use `python -m pip install --no-build-isolation -e .` in `.github/workflows/ci.yml` — works identically on Ubuntu, macOS, and Windows with zero venv path differences. |
 | 12 | **GitHub Actions `macos-latest` runner capacity timeouts in `release.yml`** | Spawning 4 simultaneous `macos-latest` arm64 jobs exhausted runner acquisition quota (3 of 4 timed out at 15m while py3.10 succeeded in 53s). | Limit `release.yml` to 1 job per OS (`ubuntu-latest`, `windows-latest`, `macos-latest`) and keep push CI fast & reliable on `ubuntu-latest` + `windows-latest`. |
+| 13 | **Multi-stage LCEL pipe double-preparation risk (`CtxirLangChainRunnable`)** | Piping `CtxirLangChainRunnable() \| llm \| parser` would run `ContextMiddleware.prepare()` twice if the second `\|` wrapped another `CtxirLangChainRunnable` around the first. | Return a lightweight `_PipedRunnable` when `self.llm` is already bound so `ContextMiddleware.prepare()` executes exactly once per chain `.invoke()` / `.ainvoke()`. |
 
 ---
 
@@ -194,7 +195,7 @@ cmd /c "`"C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxili
 
 ---
 
-## 6. Future Roadmap Ideas (Post-Phase 12)
+## 6. Future Roadmap Ideas (Post-Phase 13 / `v0.2.0`)
 - Exact optional BPE tokenizer feature flag (`tiktoken-rs`) in `ctxir-core`.
 - Optional `PyPI` trusted publisher (`pypa/gh-action-pypi-publish`) & `crates.io` publish job in `release.yml`.
-- Tag `v0.2.0` once ready for next multi-OS wheel release.
+- Native Python `abi3` (`abi3-py310`) wheels so a single wheel per OS serves Python 3.10–3.14+ automatically.

@@ -179,6 +179,7 @@ class ContextMiddleware:
         *,
         max_tokens: int | None = None,
         temperature: float | None = None,
+        anthropic_cache_ttl: str | None = None,
         extract_volatile_ephemerals: bool = True,
         strict_lint: bool = False,
         budget_policy: BudgetPolicy | None = None,
@@ -191,6 +192,7 @@ class ContextMiddleware:
         self.model = model
         self.max_tokens = max_tokens
         self.temperature = temperature
+        self.anthropic_cache_ttl = anthropic_cache_ttl
         self.extract_volatile_ephemerals = extract_volatile_ephemerals
         self.strict_lint = strict_lint
         self.budget_policy = budget_policy
@@ -209,6 +211,11 @@ class ContextMiddleware:
         *,
         tools: Sequence[dict[str, Any] | ToolDef] | None = None,
         extra_ephemeral: str | None = None,
+        model: str | None = None,
+        provider: str | None = None,
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+        anthropic_cache_ttl: str | None = None,
     ) -> MiddlewareAudit:
         """Convert legacy `messages`/`tools` into a linted, compacted, compiled request."""
         frame, extracted = messages_to_frame(
@@ -235,12 +242,22 @@ class ContextMiddleware:
                 frame = compaction.frame
 
         sim_res = self._simulator.eval_request(frame)
-        opts = CompileOptions(
-            self.model,
-            max_tokens=self.max_tokens,
-            temperature=self.temperature,
+        eff_model = model or self.model
+        eff_provider = provider or self.provider
+        eff_max_tokens = max_tokens if max_tokens is not None else self.max_tokens
+        eff_temperature = temperature if temperature is not None else self.temperature
+        eff_ttl = (
+            anthropic_cache_ttl
+            if anthropic_cache_ttl is not None
+            else self.anthropic_cache_ttl
         )
-        compiled = frame.compile(self.provider, opts)  # type: ignore[arg-type]
+        opts = CompileOptions(
+            eff_model,
+            max_tokens=eff_max_tokens,
+            temperature=eff_temperature,
+            anthropic_cache_ttl=eff_ttl,
+        )
+        compiled = frame.compile(eff_provider, opts)  # type: ignore[arg-type]
 
         return MiddlewareAudit(
             frame=frame,

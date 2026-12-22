@@ -48,6 +48,15 @@ from ctxir._core import (
     slice_for_subagent,
 )
 from ctxir.adapters import ContextMiddleware, MiddlewareAudit, messages_to_frame
+from ctxir.integrations import (
+    CtxirAgentsHook,
+    CtxirAnthropicClient,
+    CtxirLangChainRunnable,
+    CtxirOpenAIClient,
+    langchain_messages_to_dicts,
+    wrap_anthropic_client,
+    wrap_openai_client,
+)
 from ctxir.orchestrator import (
     FanOutReport,
     SubAgentResult,
@@ -94,6 +103,10 @@ __all__ = [
     "CompiledRequest",
     "ContextFrame",
     "ContextMiddleware",
+    "CtxirAgentsHook",
+    "CtxirAnthropicClient",
+    "CtxirLangChainRunnable",
+    "CtxirOpenAIClient",
     "Divergence",
     "EscalationPolicy",
     "EscalationRouter",
@@ -147,12 +160,15 @@ __all__ = [
     "execute_compiled_stream",
     "export_mcp_tools",
     "fan_out_subagents",
+    "langchain_messages_to_dicts",
     "lint_sequence",
     "messages_to_frame",
     "parse_mcp_tools",
     "parse_provider_response",
     "sign_aws_sigv4",
     "slice_for_subagent",
+    "wrap_anthropic_client",
+    "wrap_openai_client",
 ]
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

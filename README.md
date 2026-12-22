@@ -32,6 +32,7 @@ Modern inference engines save 50–90% on GPU prefill compute and API costs by r
 - **Phase 10 (Done — `v0.1.0`):** Drop-in legacy pipeline middleware (`messages_to_frame`, `ContextMiddleware` auto-healing volatile system lines into `Ephemeral` — measured **94.3% real cloud KV-cache reuse** on `deepseek-v4.1-flash:1214-cloud` with zero app rewrite), direct OTLP HTTP push (`TraceRecorder.push_otlp()`), and [CHANGELOG.md](CHANGELOG.md).
 - **Phase 11 (Done):** Universal protocol coverage (OpenAI Chat, OpenAI Responses `/v1/responses`, Anthropic Claude, Google Gemini, DeepSeek, OpenRouter, Azure OpenAI, Groq, Together, xAI, Ollama/vLLM, and `openai_compatible`), content-hashed multimodal `Media` blocks (`with_media()`), and cross-OS CI matrix (Linux, macOS, Windows).
 - **Phase 12 (Done):** Native AWS Bedrock Converse compiler (`bedrock_converse` with `cachePoint` breakpoints), zero-dependency pure-stdlib AWS SigV4 request signer (`sign_aws_sigv4`, `ProviderEndpoint.bedrock()`), and hardened cross-OS CI & release workflows.
+- **Phase 13 (Done — `v0.2.0`):** Zero-dependency drop-in SDK & framework adapters (`wrap_openai_client`, `wrap_anthropic_client`, `CtxirLangChainRunnable`, `CtxirAgentsHook`), Node 24 CI/Release upgrades, and `v0.2.0` multi-OS wheel release.
 
 ## Quickstart
 
@@ -60,6 +61,7 @@ uv pip install maturin pytest
 .venv/bin/python examples/phase10_dropin_autoheal_demo.py --live-cloud
 .venv/bin/python examples/phase11_universal_protocols_demo.py --live-cloud
 .venv/bin/python examples/phase12_bedrock_converse_demo.py
+.venv/bin/python examples/phase13_framework_integrations_demo.py
 # CLI (lint, diff, sim, compile, tokens)
 .venv/bin/ctxir --help
 ```
