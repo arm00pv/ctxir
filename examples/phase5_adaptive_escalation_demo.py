@@ -1,14 +1,14 @@
 """Phase 5 Demo: Typed Execution Budgets & Adaptive Decision-Model Escalation.
 
-Routes a multi-step agent loop across local Ollama tiers (`qwen2.5-coder:3b` ->
-`qwen2.5-coder:7b`) and a cloud frontier fallback (`claude-sonnet-4-20250514`),
+Routes a multi-step agent loop across local Ollama tiers (`lfm3-omni:latest` ->
+`lfm3-omni:32k`) and a cloud frontier fallback (`claude-sonnet-4-20250514`),
 enforcing typed execution budgets (steps, tokens, USD, wall-clock latency,
 consecutive errors) while bridging directly into Phase 4 provider compilation.
 
 Run (deterministic offline mode for CI):
     python examples/phase5_adaptive_escalation_demo.py
 
-Run live against local Ollama (`http://localhost:11434/v1/chat/completions`):
+Run live against local Ollama (`http://127.0.0.1:11434/v1/chat/completions`):
     python examples/phase5_adaptive_escalation_demo.py --live-ollama
 """
 
@@ -52,11 +52,15 @@ def call_ollama(compiled_request, base_url: str, timeout_secs: int = 180) -> tup
     return text, prompt_toks, completion_toks, latency_ms
 
 
-def build_router() -> EscalationRouter:
+def build_router(
+    fast_model: str = "lfm3-omni:latest",
+    balanced_model: str = "lfm3-omni:32k",
+    frontier_model: str = "claude-sonnet-4-20250514",
+) -> EscalationRouter:
     return EscalationRouter(
         [
             ModelCandidate(
-                "qwen2.5-coder:3b",
+                fast_model,
                 "vllm",
                 "fast",
                 PricingModel(0.05, 0.005, 0.05, 16),
@@ -65,16 +69,16 @@ def build_router() -> EscalationRouter:
                 supports_tools=True,
             ),
             ModelCandidate(
-                "qwen2.5-coder:7b",
+                balanced_model,
                 "vllm",
                 "balanced",
                 PricingModel(0.15, 0.015, 0.15, 16),
-                max_context_tokens=32_768,
+                max_context_tokens=128_000,
                 expected_latency_ms=1200,
                 supports_tools=True,
             ),
             ModelCandidate(
-                "claude-sonnet-4-20250514",
+                frontier_model,
                 "anthropic",
                 "frontier",
                 PricingModel.anthropic_like(),
@@ -96,18 +100,28 @@ def main() -> None:
     )
     parser.add_argument(
         "--ollama-url",
-        default="http://localhost:11434",
-        help="Ollama base URL (default: http://localhost:11434)",
+        default="http://127.0.0.1:11434",
+        help="Ollama base URL (default: http://127.0.0.1:11434)",
+    )
+    parser.add_argument(
+        "--fast-model",
+        default="lfm3-omni:latest",
+        help="Fast-tier local model name (default: lfm3-omni:latest)",
+    )
+    parser.add_argument(
+        "--balanced-model",
+        default="lfm3-omni:32k",
+        help="Balanced-tier local model name (default: lfm3-omni:32k)",
     )
     parser.add_argument(
         "--timeout",
         type=int,
-        default=180,
-        help="HTTP timeout in seconds for --live-ollama (default: 180)",
+        default=120,
+        help="HTTP timeout in seconds for --live-ollama (default: 120)",
     )
     args = parser.parse_args()
 
-    router = build_router()
+    router = build_router(fast_model=args.fast_model, balanced_model=args.balanced_model)
     budget = ExecutionBudget(
         max_steps=6,
         max_tokens=40_000,

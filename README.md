@@ -44,6 +44,6 @@ uv pip install maturin pytest
 .venv/bin/python examples/phase3_budget_slice_demo.py
 .venv/bin/python examples/phase4_provider_compilers.py
 .venv/bin/python examples/phase5_adaptive_escalation_demo.py
-# Optional: run Phase 5 live against local Ollama (http://localhost:11434)
+# Optional: run Phase 5 live against local Ollama (http://127.0.0.1:11434)
 .venv/bin/python examples/phase5_adaptive_escalation_demo.py --live-ollama
 ```
