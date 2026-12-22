@@ -19,6 +19,7 @@ ENDPOINTS:
   POST /v1/chat/completions   OpenAI / DeepSeek / Ollama / vLLM auto-healing proxy
   POST /v1/responses          OpenAI Responses API auto-healing proxy
   POST /v1/messages           Anthropic Messages API auto-healing proxy
+  GET  /ui                    Built-in live Web UI & prefix-heal playground
   GET  /health                JSON liveness/readiness check
   GET  /metrics               JSON live metrics snapshot
   GET  /metrics/prometheus    Prometheus 0.0.4 exposition metrics
@@ -86,10 +87,11 @@ fn main() -> ExitCode {
     match ProxyServer::start(cfg.clone()) {
         Ok(server) => {
             println!(
-                "ctxir-proxy (rust-native {}) listening on {} -> upstream {} (health: {}/health, prometheus: {}/metrics/prometheus)",
+                "ctxir-proxy (rust-native {}) listening on {} -> upstream {} (ui: {}/ui, health: {}/health, prometheus: {}/metrics/prometheus)",
                 env!("CARGO_PKG_VERSION"),
                 server.base_url(),
                 cfg.upstream_base_url,
+                server.base_url(),
                 server.base_url(),
                 server.base_url(),
             );

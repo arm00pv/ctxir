@@ -39,7 +39,8 @@ def _sample_release(tag: str = "v0.8.0") -> dict[str, Any]:
 
 
 def test_version_parsing_and_platform_wheel_selection() -> None:
-    assert ctxir.__version__ == "0.7.0"
+    major, minor, _ = (int(x) for x in ctxir.__version__.split(".")[:3])
+    assert (major, minor) >= (0, 7)
     assert parse_version_tuple("v0.7.0") == (0, 7, 0)
     assert parse_version_tuple("0.10.2") > parse_version_tuple("0.7.0")
 

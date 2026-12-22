@@ -20,6 +20,8 @@ use ctxir_core::{
 use serde_json::{json, Map, Value};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
+const DASHBOARD_HTML: &str = include_str!("dashboard.html");
+const DASHBOARD_CSP: &str = "default-src 'self' 'unsafe-inline'; connect-src 'self' https://api.github.com; frame-ancestors 'none'";
 
 #[derive(Debug, Clone)]
 pub struct ProxyConfig {
@@ -100,6 +102,7 @@ pub struct ProxyMetrics {
     sim_hit_count: u64,
     unique_prefixes: HashSet<String>,
     protocol_counts: BTreeMap<String, u64>,
+    recent_events: Vec<Value>,
     pub last_stable_prefix_hash: Option<String>,
 }
 
@@ -107,6 +110,7 @@ impl ProxyMetrics {
     pub fn record_healed(
         &mut self,
         protocol: &str,
+        path: &str,
         extracted_count: usize,
         sim_hit_ratio: f64,
         stable_prefix_hash: Option<String>,
@@ -119,9 +123,22 @@ impl ProxyMetrics {
         self.sim_hit_sum += sim_hit_ratio;
         self.sim_hit_count += 1;
         *self.protocol_counts.entry(protocol.to_owned()).or_insert(0) += 1;
-        if let Some(h) = stable_prefix_hash {
+        if let Some(ref h) = stable_prefix_hash {
             self.unique_prefixes.insert(h.clone());
-            self.last_stable_prefix_hash = Some(h);
+            self.last_stable_prefix_hash = Some(h.clone());
+        }
+        let clean_path = path.split('?').next().unwrap_or(path);
+        self.recent_events.push(json!({
+            "protocol": protocol,
+            "path": clean_path,
+            "auto_healed": extracted_count > 0,
+            "extracted_count": extracted_count,
+            "stable_prefix_hash": stable_prefix_hash,
+            "simulated_cache_hit_ratio": (sim_hit_ratio * 10_000.0).round() / 10_000.0,
+        }));
+        if self.recent_events.len() > 25 {
+            let drain_count = self.recent_events.len() - 25;
+            self.recent_events.drain(..drain_count);
         }
     }
 
@@ -154,6 +171,7 @@ impl ProxyMetrics {
             "unique_stable_prefixes": self.unique_prefixes.len(),
             "requests_by_protocol": self.protocol_counts,
             "last_stable_prefix_hash": self.last_stable_prefix_hash,
+            "recent_events": self.recent_events,
         })
     }
 
@@ -199,6 +217,7 @@ pub struct HealOutcome {
     pub protocol: &'static str,
     pub body: Value,
     pub extra_upstream_headers: Vec<(String, String)>,
+    pub extracted_volatile_lines: Vec<String>,
     pub extracted_volatile_count: usize,
     pub stable_prefix_hash: Option<String>,
     pub simulated_cache_hit_ratio: f64,
@@ -525,11 +544,13 @@ pub fn heal_proxy_payload(
     }
 
     let extra_upstream_headers = compiled.headers.into_iter().collect();
+    let extracted_count = extracted.len();
     Ok(Some(HealOutcome {
         protocol,
         body: Value::Object(out),
         extra_upstream_headers,
-        extracted_volatile_count: extracted.len(),
+        extracted_volatile_lines: extracted,
+        extracted_volatile_count: extracted_count,
         stable_prefix_hash: frame.stable_prefix_hash(),
         simulated_cache_hit_ratio: sim_res.cache_hit_ratio,
     }))
@@ -770,6 +791,110 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
         };
 
     let clean_path = path.split('?').next().unwrap_or(&path);
+    if method == "GET" && (clean_path == "/" || clean_path == "/ui") {
+        let ui_headers = vec![
+            ("Content-Security-Policy".to_owned(), DASHBOARD_CSP.to_owned()),
+            ("X-Content-Type-Options".to_owned(), "nosniff".to_owned()),
+            ("X-Frame-Options".to_owned(), "DENY".to_owned()),
+        ];
+        let _ = write_simple_response(
+            &mut client,
+            200,
+            "OK",
+            "text/html; charset=utf-8",
+            &ui_headers,
+            DASHBOARD_HTML.as_bytes(),
+        );
+        return;
+    }
+
+    if method == "POST" && clean_path == "/ui/inspect" {
+        let envelope: Value = match serde_json::from_slice(&raw_body) {
+            Ok(v) => v,
+            Err(e) => {
+                let err = json!({"error": format!("invalid inspect payload: {e}")}).to_string();
+                let _ = write_simple_response(
+                    &mut client,
+                    400,
+                    "Bad Request",
+                    "application/json",
+                    &[],
+                    err.as_bytes(),
+                );
+                return;
+            }
+        };
+        let target_path = envelope
+            .get("path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("/v1/chat/completions");
+        let Some(body_val) = envelope.get("body").filter(|v| v.is_object()) else {
+            let err = json!({"error": "`body` must be a JSON object"}).to_string();
+            let _ = write_simple_response(
+                &mut client,
+                400,
+                "Bad Request",
+                "application/json",
+                &[],
+                err.as_bytes(),
+            );
+            return;
+        };
+        let mut inspect_cfg = state.config.clone();
+        inspect_cfg.strict_lint = false;
+        let mut temp_sim = PrefixCacheSimulator::new(500_000, PricingModel::vllm_cluster());
+        match heal_proxy_payload(target_path, body_val, &mut temp_sim, &inspect_cfg) {
+            Ok(Some(outcome)) => {
+                let extra_map: Map<String, Value> = outcome
+                    .extra_upstream_headers
+                    .into_iter()
+                    .map(|(k, v)| (k, Value::String(v)))
+                    .collect();
+                let resp = json!({
+                    "path": target_path,
+                    "provider": outcome.protocol,
+                    "auto_healed": outcome.extracted_volatile_count > 0,
+                    "extracted_volatile_lines": outcome.extracted_volatile_lines,
+                    "stable_prefix_hash": outcome.stable_prefix_hash,
+                    "extra_upstream_headers": extra_map,
+                    "healed_payload": outcome.body,
+                })
+                .to_string();
+                let _ = write_simple_response(
+                    &mut client,
+                    200,
+                    "OK",
+                    "application/json",
+                    &[],
+                    resp.as_bytes(),
+                );
+            }
+            Ok(None) => {
+                let err = json!({"error": format!("unsupported inspect route or payload for `{target_path}`")}).to_string();
+                let _ = write_simple_response(
+                    &mut client,
+                    400,
+                    "Bad Request",
+                    "application/json",
+                    &[],
+                    err.as_bytes(),
+                );
+            }
+            Err(msg) => {
+                let err = json!({"error": msg}).to_string();
+                let _ = write_simple_response(
+                    &mut client,
+                    400,
+                    "Bad Request",
+                    "application/json",
+                    &[],
+                    err.as_bytes(),
+                );
+            }
+        }
+        return;
+    }
+
     if method == "GET" && clean_path == "/health" {
         let body = json!({
             "status": "ok",
@@ -903,6 +1028,7 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
                 if let Ok(mut m) = state.metrics.lock() {
                     m.record_healed(
                         outcome.protocol,
+                        &path,
                         outcome.extracted_volatile_count,
                         outcome.simulated_cache_hit_ratio,
                         outcome.stable_prefix_hash,
@@ -1283,6 +1409,34 @@ mod tests {
         assert!(prom.contains("ctxir_proxy_requests_total 2"));
         assert!(prom.contains("ctxir_proxy_healed_requests_total 2"));
         assert!(prom.contains("ctxir_proxy_requests_by_protocol_total{protocol=\"openai\"} 2"));
+
+        // 5. Built-in Web UI (/ui) & interactive playground (POST /ui/inspect)
+        let ui_resp = http_request(addr, "GET /ui HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(ui_resp.contains("200 OK"));
+        assert!(ui_resp.contains("text/html; charset=utf-8"));
+        assert!(ui_resp.contains("Content-Security-Policy:"));
+        assert!(ui_resp.contains("ctxir proxy"));
+
+        let inspect_body = json!({
+            "path": "/v1/chat/completions",
+            "body": {
+                "model": "gpt-4o",
+                "messages": [
+                    {"role": "system", "content": "Policy.\nrequest_id: req-inspect"},
+                    {"role": "user", "content": "Check"}
+                ]
+            }
+        })
+        .to_string();
+        let inspect_req = format!(
+            "POST /ui/inspect HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            inspect_body.len(),
+            inspect_body
+        );
+        let inspect_resp = http_request(addr, &inspect_req);
+        assert!(inspect_resp.contains("200 OK"));
+        assert!(inspect_resp.contains("\"auto_healed\":true"));
+        assert!(inspect_resp.contains("request_id: req-inspect"));
 
         server.shutdown();
     }

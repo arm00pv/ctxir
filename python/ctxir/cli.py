@@ -372,7 +372,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         server = CtxirProxyServer(cfg)
         print(
             f"ctxir proxy listening on {server.base_url} -> upstream {cfg.upstream_base_url} "
-            f"(health: {server.base_url}/health, metrics: {server.base_url}/metrics, "
+            f"(ui: {server.base_url}/ui, health: {server.base_url}/health, "
             f"prometheus: {server.base_url}/metrics/prometheus)",
             flush=True,
         )

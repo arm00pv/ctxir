@@ -2,6 +2,15 @@
 
 All notable changes to `ctxir` are documented in this file.
 
+## [0.8.0] - 2026-12-22
+
+Built-in zero-dependency Web UI (`/ui`) and interactive Prefix-Heal Playground (`/ui/inspect`) across both Python `ctxir proxy` and native Rust `ctxir-proxy`, plus verified public anonymous installation & self-update.
+
+### Added
+- **Phase 19 — Built-In Zero-Dependency Web UI (`/ui`) & Playground (`/ui/inspect`)**:
+  - Added self-contained HTML/SVG/JS live observability dashboard served at `GET /` and `GET /ui` by both `ctxir proxy` (Python) and `ctxir-proxy` (native Rust `include_str!`), with strict `Content-Security-Policy`, `X-Frame-Options: DENY`, and `X-Content-Type-Options: nosniff`.
+  - Features a live KV-cache hit-ratio gauge, KPI counters, per-protocol traffic bars, sanitized recent auto-healed request feed (`recent_events`, bounded to 25 entries, zero prompt/secret leakage), one-click GitHub Release update check, and an interactive `POST /ui/inspect` Prefix-Heal Playground supporting OpenAI Chat, OpenAI Responses, and Anthropic Messages.
+
 ## [0.7.0] - 2026-12-22
 
 Standalone native Rust `ctxir-proxy` binary (zero external HTTP dependencies), built-in `ctxir update` CLI self-updater, one-command install/update scripts, and precompiled Linux/Windows CLI + proxy release binaries.

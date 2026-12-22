@@ -25,6 +25,7 @@ from ctxir.integrations import (
     _normalize_responses_input,
 )
 from ctxir.telemetry import TraceRecorder
+from ctxir.ui import DASHBOARD_CSP, get_dashboard_html
 
 # RFC 9110 hop-by-hop headers that must not be forwarded verbatim by a proxy.
 _HOP_BY_HOP_HEADERS: frozenset[str] = frozenset(
@@ -100,15 +101,23 @@ class ProxyMetrics:
     _sim_hit_count: int = 0
     _unique_prefixes: set[str] = field(default_factory=set)
     _protocol_counts: dict[str, int] = field(default_factory=dict)
+    _recent_events: list[dict[str, Any]] = field(default_factory=list)
     last_stable_prefix_hash: str | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
-    def record_healed(self, audit: MiddlewareAudit, *, protocol: str | None = None) -> None:
+    def record_healed(
+        self,
+        audit: MiddlewareAudit,
+        *,
+        protocol: str | None = None,
+        path: str = "",
+    ) -> None:
         with self._lock:
             self.requests_total += 1
-            if audit.extracted_volatile_lines:
+            extracted_count = len(audit.extracted_volatile_lines)
+            if extracted_count > 0:
                 self.healed_requests += 1
-                self.volatile_lines_extracted += len(audit.extracted_volatile_lines)
+                self.volatile_lines_extracted += extracted_count
             self._sim_hit_sum += audit.simulated_cache_hit_ratio
             self._sim_hit_count += 1
             proto = protocol or audit.compiled.provider
@@ -117,6 +126,18 @@ class ProxyMetrics:
             if sp:
                 self._unique_prefixes.add(sp)
                 self.last_stable_prefix_hash = sp
+            self._recent_events.append(
+                {
+                    "protocol": proto,
+                    "path": path.split("?", 1)[0] if path else "",
+                    "auto_healed": extracted_count > 0,
+                    "extracted_count": extracted_count,
+                    "stable_prefix_hash": sp,
+                    "simulated_cache_hit_ratio": round(audit.simulated_cache_hit_ratio, 4),
+                }
+            )
+            if len(self._recent_events) > 25:
+                del self._recent_events[:-25]
 
     def record_passthrough(self) -> None:
         with self._lock:
@@ -143,6 +164,7 @@ class ProxyMetrics:
                 "unique_stable_prefixes": len(self._unique_prefixes),
                 "requests_by_protocol": dict(sorted(self._protocol_counts.items())),
                 "last_stable_prefix_hash": self.last_stable_prefix_hash,
+                "recent_events": list(self._recent_events),
             }
 
     def to_prometheus(self) -> str:
@@ -323,7 +345,71 @@ def _build_handler_class(
             self.wfile.write(raw)
 
         def _forward_request(self, method: str) -> None:
-            if method == "GET" and self.path.split("?", 1)[0] == "/health":
+            clean_path = self.path.split("?", 1)[0]
+            if method == "GET" and clean_path in ("/", "/ui"):
+                raw = get_dashboard_html().encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Security-Policy", DASHBOARD_CSP)
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+
+            if method == "POST" and clean_path == "/ui/inspect":
+                content_length = int(self.headers.get("Content-Length") or "0")
+                if content_length > config.max_body_bytes:
+                    self._send_json(413, {"error": "request body exceeds max_body_bytes limit"})
+                    return
+                try:
+                    raw_in = self.rfile.read(content_length) if content_length > 0 else b"{}"
+                    envelope = json.loads(raw_in.decode("utf-8"))
+                    target_path = str(envelope.get("path") or "/v1/chat/completions")
+                    body = envelope.get("body")
+                    if not isinstance(body, dict):
+                        raise ValueError("`body` must be a JSON object")
+                except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                    self._send_json(400, {"error": f"invalid inspect payload: {exc}"})
+                    return
+                inspect_mw = ContextMiddleware(
+                    "openai",
+                    "default",
+                    anthropic_cache_ttl=config.anthropic_cache_ttl,
+                    extract_volatile_ephemerals=config.extract_volatile_ephemerals,
+                    strict_lint=False,
+                )
+                healed, extra_hdrs, audit = heal_proxy_payload(
+                    target_path, body, inspect_mw, config
+                )
+                if audit is None:
+                    self._send_json(
+                        400,
+                        {"error": f"unsupported inspect route or payload for `{target_path}`"},
+                    )
+                    return
+                self._send_json(
+                    200,
+                    {
+                        "path": target_path,
+                        "provider": audit.compiled.provider,
+                        "auto_healed": bool(audit.extracted_volatile_lines),
+                        "extracted_volatile_lines": audit.extracted_volatile_lines,
+                        "stable_prefix_hash": audit.frame.stable_prefix_hash(),
+                        "lint_clean": audit.lint_report.is_clean,
+                        "lint_findings": [
+                            {"code": f.code, "severity": f.severity, "message": f.message}
+                            for f in audit.lint_report.findings
+                        ],
+                        "extra_upstream_headers": extra_hdrs,
+                        "healed_payload": healed,
+                    },
+                )
+                return
+
+            if method == "GET" and clean_path == "/health":
                 from ctxir import __version__
 
                 self._send_json(
@@ -331,16 +417,17 @@ def _build_handler_class(
                     {
                         "status": "ok",
                         "version": __version__,
+                        "engine": "python-stdlib",
                         "upstream": config.upstream_base_url,
                     },
                 )
                 return
 
-            if method == "GET" and self.path.split("?", 1)[0] == "/metrics":
+            if method == "GET" and clean_path == "/metrics":
                 self._send_json(200, metrics.snapshot())
                 return
 
-            if method == "GET" and self.path.split("?", 1)[0] == "/metrics/prometheus":
+            if method == "GET" and clean_path == "/metrics/prometheus":
                 raw = metrics.to_prometheus().encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
@@ -393,7 +480,11 @@ def _build_handler_class(
                             # Preserve client-supplied header if already present
                             if not any(existing.lower() == hk.lower() for existing in forward_headers):
                                 forward_headers[hk] = hv
-                        metrics.record_healed(audit, protocol=_detect_route_protocol(self.path))
+                        metrics.record_healed(
+                            audit,
+                            protocol=_detect_route_protocol(self.path),
+                            path=self.path,
+                        )
                         if config.trace_recorder is not None:
                             config.trace_recorder.record(
                                 "proxy_request",

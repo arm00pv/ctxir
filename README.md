@@ -38,8 +38,25 @@ Modern inference engines save 50–90% on GPU prefill compute and API costs by r
 - **Phase 16 (Done — `v0.5.0`):** Prometheus `/metrics/prometheus` exposition with per-protocol counters, container-ready `ProxyConfig.from_env()`, multi-stage non-root sidecar `Dockerfile` + `deploy/docker-compose.yml`, and automated `cargo audit --deny warnings` CI security gate.
 - **Phase 17 (Done — `v0.6.0`):** Pre-built Grafana dashboard ([deploy/grafana-dashboard.json](deploy/grafana-dashboard.json)), hardened Kubernetes sidecar manifest ([deploy/k8s-sidecar.yaml](deploy/k8s-sidecar.yaml)), and opt-in PyPI Trusted Publisher & GHCR sidecar image workflows.
 - **Phase 18 (Done — `v0.7.0`):** Standalone zero-dependency native Rust `ctxir-proxy` sidecar binary (`crates/ctxir-proxy`), built-in `ctxir update` CLI self-updater, one-command install/update scripts ([scripts/install.sh](scripts/install.sh), [scripts/install.ps1](scripts/install.ps1)), and standalone Linux/Windows binary release archives.
+- **Phase 19 (Done — `v0.8.0`):** Built-in zero-dependency Web UI (`GET /ui`) and interactive Prefix-Heal Playground (`POST /ui/inspect`) served directly by both Python `ctxir proxy` and native Rust `ctxir-proxy`, with live hit-ratio gauge, sanitized `recent_events` feed, and one-click public release update checks.
 
 ## Quickstart
+
+### One-Command Install & Self-Update (Public GitHub Releases)
+```bash
+# Linux / macOS
+curl -fsSL https://raw.githubusercontent.com/arm00pv/ctxir/main/scripts/install.sh | sh
+
+# Windows PowerShell
+irm https://raw.githubusercontent.com/arm00pv/ctxir/main/scripts/install.ps1 | iex
+
+# Upgrade anytime via built-in CLI (no manual re-download):
+ctxir update --check
+ctxir update
+
+# Start the prefix-cache reverse proxy with built-in Web UI at http://127.0.0.1:8787/ui
+ctxir proxy --port 8787 --upstream http://127.0.0.1:11434
+```
 
 ### Rust
 ```bash
