@@ -1,0 +1,15 @@
+[package]
+name = "ctxir-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CLI for linting, diffing, simulating, token-counting, and compiling ctxir ContextFrames"
+
+[[bin]]
+name = "ctxir"
+path = "src/main.rs"
+
+[dependencies]
+ctxir-core = { path = "../ctxir-core" }
+serde_json.workspace = true

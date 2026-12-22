@@ -14,6 +14,7 @@ use crate::hash::{compare_prefix_chains, compute_prefix_chain, PrefixEntry, Pref
 use crate::mcp::{parse_mcp_tools, McpImportOptions};
 use crate::sim::PricingModel;
 use crate::slice::{slice_for_subagent, SlicePolicy, SliceReport};
+use crate::tokenizer::{count_frame_tokens, TokenCountReport, TokenCounter, TokenizerProfile};
 
 /// Controls ordering of [`Stratum::MemorySlice`] blocks within a [`ContextFrame`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -316,6 +317,34 @@ impl ContextFrame {
     /// Compile this frame into a deterministic, prefix-cache-safe provider wire request.
     pub fn compile(&self, provider: Provider, options: &CompileOptions) -> CompiledRequest {
         compile_frame(self, provider, options)
+    }
+
+    /// Count tokens using any custom [`TokenCounter`] implementation (e.g. exact BPE/SentencePiece).
+    pub fn count_tokens_with(&self, counter: &dyn TokenCounter) -> usize {
+        counter.count_frame(self)
+    }
+
+    /// Count tokens using a built-in calibrated [`TokenizerProfile`] with per-block breakdown.
+    pub fn count_tokens(&self, profile: &TokenizerProfile) -> TokenCountReport {
+        count_frame_tokens(self, profile)
+    }
+
+    /// Serialize this frame to a lossless JSON snapshot string suitable for persistence or CLI tools.
+    pub fn to_json(&self) -> Result<String, CtxError> {
+        serde_json::to_string(self).map_err(|e| CtxError::InvalidJson(e.to_string()))
+    }
+
+    /// Serialize this frame to a pretty-printed JSON snapshot string.
+    pub fn to_json_pretty(&self) -> Result<String, CtxError> {
+        serde_json::to_string_pretty(self).map_err(|e| CtxError::InvalidJson(e.to_string()))
+    }
+
+    /// Deserialize and validate a [`ContextFrame`] from a JSON snapshot string.
+    pub fn from_json(json_str: &str) -> Result<Self, CtxError> {
+        let frame: Self =
+            serde_json::from_str(json_str).map_err(|e| CtxError::InvalidJson(e.to_string()))?;
+        frame.validate()?;
+        Ok(frame)
     }
 
     /// Validate internal invariants (for deserialized frames).

@@ -18,6 +18,9 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
 ]
 
+[project.scripts]
+ctxir = "ctxir.cli:main"
+
 [tool.maturin]
 manifest-path = "crates/ctxir-py/Cargo.toml"
 python-source = "python"

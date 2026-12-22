@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/ctxir-core",
     "crates/ctxir-py",
+    "crates/ctxir-cli",
 ]
 
 [workspace.package]

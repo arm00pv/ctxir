@@ -10,6 +10,7 @@ pub mod lint;
 pub mod mcp;
 pub mod sim;
 pub mod slice;
+pub mod tokenizer;
 
 pub use block::{BlockPayload, ContextBlock, Provenance, Role, Stratum, ToolDef};
 pub use budget::{
@@ -38,6 +39,9 @@ pub use sim::{
     WorkloadComparison,
 };
 pub use slice::{slice_for_subagent, SlicePolicy, SliceReport};
+pub use tokenizer::{
+    block_tokenizable_text, count_frame_tokens, TokenCountReport, TokenCounter, TokenizerProfile,
+};
 
 #[cfg(test)]
 mod tests {
@@ -251,5 +255,20 @@ mod tests {
         let t2 = ToolDef::new("run", "second", json!({})).unwrap();
         let err = ContextBlock::tool_set("tools", vec![t1, t2]).unwrap_err();
         assert_eq!(err, CtxError::DuplicateToolName("run".into()));
+    }
+
+    #[test]
+    fn json_snapshot_roundtrip_preserves_prefix_hash_and_validates() {
+        let frame = ContextFrame::new()
+            .with_memory_ordering(MemoryOrdering::SortById)
+            .with_pinned_prefix("sys", "Snapshot test prompt")
+            .unwrap()
+            .with_turn("u1", Role::User, "Hello snapshot", None, None)
+            .unwrap();
+
+        let serialized = frame.to_json().unwrap();
+        let restored = ContextFrame::from_json(&serialized).unwrap();
+        assert_eq!(frame, restored);
+        assert_eq!(frame.root_prefix_hash(), restored.root_prefix_hash());
     }
 }

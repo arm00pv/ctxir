@@ -25,6 +25,7 @@ Modern inference engines save 50–90% on GPU prefill compute and API costs by r
 - **Phase 3 (Done):** Token/dollar budget enforcement (`BudgetPolicy`, `BudgetLedger`), prefix-cache-aware compaction policies (`CheckpointBatch`, `SummarizeOldestTurns`, `TruncateToolOutputs`, `PruneMemoryThenTurns`), and sub-agent context slicing (`SlicePolicy`, `slice_for_subagent()`).
 - **Phase 4 (Done):** Provider & MCP compilers (`parse_mcp_tools()`, `with_mcp_tools()`, `compile()`, `CompileOptions`) targeting OpenAI, Anthropic (with explicit `cache_control` breakpoints), Gemini, and vLLM/`llm-d` (with KV-cache affinity routing headers).
 - **Phase 5 (Done):** Typed execution budgets (`ExecutionBudget`, `ExecutionTracker`, `ExecutionState`, `StepOutcome`) and adaptive decision-model escalation (`EscalationRouter`, `ModelCandidate`, `TaskSignals`, `EscalationPolicy`, `RoutingDecision`) with warm-cache hysteresis, budget-pressure de-escalation, and live local Ollama support.
+- **Phase 6 (Done):** Serializable IR snapshots (`to_json()`, `from_json()`), calibrated & pluggable tokenizers (`TokenizerProfile`, `TokenCounter`, Python `tiktoken`/callable hook), and CI-ready CLI (`ctxir-cli` Rust binary & `ctxir` / `python -m ctxir` Python CLI).
 
 ## Quickstart
 
@@ -32,6 +33,7 @@ Modern inference engines save 50–90% on GPU prefill compute and API costs by r
 ```bash
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test -p ctxir-core
+cargo run -p ctxir-cli -- --help
 ```
 
 ### Python (via `uv` + `maturin`)
@@ -46,4 +48,6 @@ uv pip install maturin pytest
 .venv/bin/python examples/phase5_adaptive_escalation_demo.py
 # Optional: run Phase 5 live against local Ollama (http://127.0.0.1:11434)
 .venv/bin/python examples/phase5_adaptive_escalation_demo.py --live-ollama
+# CLI (lint, diff, sim, compile, tokens)
+.venv/bin/ctxir --help
 ```

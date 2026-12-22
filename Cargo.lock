@@ -62,6 +62,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ctxir-cli"
+version = "0.1.0"
+dependencies = [
+ "ctxir-core",
+ "serde_json",
+]
+
+[[package]]
 name = "ctxir-core"
 version = "0.1.0"
 dependencies = [

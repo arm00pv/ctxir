@@ -1,6 +1,7 @@
 mod budget_slice;
 mod compile_mcp;
 mod exec_router;
+mod tokenizer_io;
 
 use budget_slice::{
     PyBudgetCheck, PyBudgetPolicy, PyCompactionResult, PyCompactionStrategy, PySlicePolicy,
@@ -10,6 +11,7 @@ use compile_mcp::{
     extract_compile_options, parse_provider, py_payload_to_json, PyCompiledRequest,
     PyMcpImportOptions,
 };
+use tokenizer_io::{count_tokens_py, PyTokenCountReport};
 use ctxir_core::{
     compare_workloads as core_compare_workloads, lint_sequence as core_lint_sequence,
     ContextFrame as CoreContextFrame, CtxError, Divergence as CoreDivergence,
@@ -619,6 +621,31 @@ impl PyContextFrame {
         })
     }
 
+    #[pyo3(signature = (profile=None, counter=None, per_block_overhead=4))]
+    fn count_tokens(
+        &self,
+        profile: Option<&Bound<'_, PyAny>>,
+        counter: Option<&Bound<'_, PyAny>>,
+        per_block_overhead: usize,
+    ) -> PyResult<PyTokenCountReport> {
+        count_tokens_py(self, profile, counter, per_block_overhead)
+    }
+
+    #[pyo3(signature = (pretty=false))]
+    fn to_json(&self, pretty: bool) -> PyResult<String> {
+        if pretty {
+            self.inner.to_json_pretty().map_err(map_err)
+        } else {
+            self.inner.to_json().map_err(map_err)
+        }
+    }
+
+    #[staticmethod]
+    fn from_json(json_str: &str) -> PyResult<Self> {
+        let inner = CoreContextFrame::from_json(json_str).map_err(map_err)?;
+        Ok(Self { inner })
+    }
+
     fn __len__(&self) -> usize {
         self.inner.len()
     }
@@ -1157,5 +1184,6 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     budget_slice::register_phase3(m)?;
     compile_mcp::register_phase4(m)?;
     exec_router::register_phase5(m)?;
+    tokenizer_io::register_phase6(m)?;
     Ok(())
 }

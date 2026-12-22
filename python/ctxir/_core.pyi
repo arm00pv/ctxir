@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Any, Callable, Literal, Sequence
 
 StratumName = Literal["pinned_prefix", "tool_set", "memory_slice", "turn", "ephemeral"]
 RoleName = Literal["system", "user", "assistant", "tool"]
@@ -8,6 +8,13 @@ MemoryOrderingName = Literal["preserve_order", "sort_by_id"]
 LintSeverityName = Literal["info", "warning", "error"]
 ProviderName = Literal["openai", "anthropic", "gemini", "vllm"]
 ModelTierName = Literal["fast", "balanced", "frontier"]
+TokenizerProfileName = Literal[
+    "bytes_div4",
+    "openai_cl100k",
+    "anthropic_claude",
+    "gemini_sentencepiece",
+    "llama3_bpe",
+]
 DecisionActionName = Literal[
     "use_initial_tier",
     "escalate",
@@ -554,6 +561,15 @@ class ContextFrame:
     def compile(
         self, provider: ProviderName, options: CompileOptions | str
     ) -> CompiledRequest: ...
+    def count_tokens(
+        self,
+        profile: TokenizerProfile | TokenizerProfileName | None = None,
+        counter: Callable[[str], int | Sequence[Any]] | None = None,
+        per_block_overhead: int = 4,
+    ) -> TokenCountReport: ...
+    def to_json(self, pretty: bool = False) -> str: ...
+    @staticmethod
+    def from_json(json_str: str) -> ContextFrame: ...
     def __len__(self) -> int: ...
     def __eq__(self, other: object) -> bool: ...
 
@@ -820,3 +836,30 @@ class EscalationRouter:
     ) -> RoutingDecision: ...
     @property
     def candidates(self) -> list[ModelCandidate]: ...
+
+class TokenizerProfile:
+    @staticmethod
+    def bytes_div4() -> TokenizerProfile: ...
+    @staticmethod
+    def openai_cl100k() -> TokenizerProfile: ...
+    @staticmethod
+    def anthropic_claude() -> TokenizerProfile: ...
+    @staticmethod
+    def gemini_sentencepiece() -> TokenizerProfile: ...
+    @staticmethod
+    def llama3_bpe() -> TokenizerProfile: ...
+    @staticmethod
+    def custom(
+        chars_per_token: float = 4.0, per_block_overhead: int = 4
+    ) -> TokenizerProfile: ...
+    @property
+    def name(self) -> str: ...
+    def count_text(self, text: str) -> int: ...
+
+class TokenCountReport:
+    @property
+    def profile(self) -> str: ...
+    @property
+    def total_tokens(self) -> int: ...
+    @property
+    def block_tokens(self) -> list[tuple[str, int]]: ...
