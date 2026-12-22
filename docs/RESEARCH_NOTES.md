@@ -1,0 +1,162 @@
+# `ctxir` Engineering & Research Notes
+
+> **Purpose:** Permanent architectural memory, step-by-step execution traces, empirical benchmarks, and a complete log of real bugs & environment pitfalls discovered while building `ctxir` (Phases 1–7). Read this file at the start of any new session before modifying the codebase.
+
+---
+
+## 1. Project Goals & Core Invariants
+
+`ctxir` is a lightweight, framework-agnostic **Context Intermediate Representation (IR)** written in Rust (`ctxir-core`) with PyO3 Python bindings (`ctxir-py` / `ctxir`) and a standalone CLI (`ctxir-cli`).
+
+Its core design thesis is that **KV-cache stability must be enforced at the data-structure level**, not patched ad hoc in prompt strings:
+
+1. **Five Strictly Ordered Cache Strata** (most-immutable → most-volatile):
+   - `0: PinnedPrefix` — fleet/tenant system instructions & static specs (`cache_breakpoint=true` by default)
+   - `1: ToolSet` — deterministically name-sorted tool / MCP definitions with recursively key-sorted JSON schemas (`cache_breakpoint=true` by default)
+   - `2: MemorySlice` — provenance-tagged RAG/shared-memory slices (`MemoryOrdering::SortById` eliminates async fetch ordering jitter; mutable `ttl_secs` is intentionally excluded from canonical hashing)
+   - `3: Turn` — append-only conversation & tool-call history (`Role::User`, `Role::Assistant`, `Role::Tool`; avoid `Role::System` here)
+   - `4: Ephemeral` — volatile per-request metadata (timestamps, UUIDs, request IDs), **always emitted last** via `upsert_ephemeral()`
+2. **Deterministic Canonicalization**:
+   - Line endings normalized `\r\n` / `\r` → `\n` everywhere (`normalize_text`).
+   - All nested JSON object keys recursively sorted (`to_canonical_json_string`, `canonicalize_json_value`).
+   - Cumulative BLAKE3 prefix-hash chain (`compute_prefix_chain`): two frames share KV-cache state through block `i` iff `prefix_hash[i]` matches.
+3. **Zero Heavy Rust Core Dependencies**:
+   - `ctxir-core` depends only on `blake3`, `serde`, `serde_json`, `thiserror`.
+   - `ctxir-cli` depends only on `ctxir-core` + `serde_json`.
+   - `python/ctxir/runtime.py` uses Python stdlib `urllib.request` by default with a pluggable `HttpTransport` protocol.
+
+---
+
+## 2. Architecture & Module Map (Phases 1–7)
+
+```text
+ctxir/
+├── crates/
+│   ├── ctxir-core/src/
+│   │   ├── block.rs       (Phase 1) Stratum, Role, ToolDef, Provenance, ContextBlock
+│   │   ├── canonical.rs   (Phase 1) normalize_text, to_canonical_json_string, estimate_tokens
+│   │   ├── context.rs     (Phase 1-6) ContextFrame, MemoryOrdering, fork/fork_through, JSON snapshots
+│   │   ├── error.rs       (Phase 1-3) CtxError (validation, InvalidJson, BudgetExceeded, InvalidPolicy)
+│   │   ├── hash.rs        (Phase 1) BLAKE3 prefix chain, PrefixMatch, Divergence diagnostics
+│   │   ├── lint.rs        (Phase 2) Static & sequence cache-bust linter (timestamps/UUIDs/mutations)
+│   │   ├── sim.rs         (Phase 2) Multi-agent LRU PrefixCacheSimulator, PricingModel, compare_workloads
+│   │   ├── budget.rs      (Phase 3) BudgetPolicy, BudgetCheck, CompactionStrategy, BudgetLedger
+│   │   ├── slice.rs       (Phase 3) SlicePolicy, slice_for_subagent (KV-preserving sub-agent slicing)
+│   │   ├── mcp.rs         (Phase 4) MCP tools/list ingestion, server_prefix, export_mcp_tools
+│   │   ├── compile.rs     (Phase 4) OpenAI, Anthropic (cache_control<=4), Gemini, vLLM/llm-d compilers
+│   │   ├── exec.rs        (Phase 5) Typed ExecutionBudget/Tracker & adaptive EscalationRouter
+│   │   └── tokenizer.rs   (Phase 6) Calibrated TokenizerProfile presets & pluggable TokenCounter trait
+│   ├── ctxir-py/src/
+│   │   ├── lib.rs         (Phase 1-2) PyO3 _core module root + Phase 1/2 bindings
+│   │   ├── budget_slice.rs(Phase 3) PyO3 bindings for budgets, compaction, slicing
+│   │   ├── compile_mcp.rs (Phase 4) PyO3 bindings for MCP + provider compilers
+│   │   ├── exec_router.rs (Phase 5) PyO3 bindings for ExecutionTracker + EscalationRouter
+│   │   └── tokenizer_io.rs(Phase 6) PyO3 bindings for TokenizerProfile + callable tokenizers + JSON IO
+│   └── ctxir-cli/src/main.rs (Phase 6) Standalone `ctxir` CLI (lint, diff, sim, compile, tokens)
+├── python/ctxir/
+│   ├── __init__.py        Public Python exports (all 7 phases)
+│   ├── _core.pyi          Complete PEP 561 type stubs for Rust extension
+│   ├── cli.py / __main__.py (Phase 6) Python CLI (`ctxir` console script & `python -m ctxir`)
+│   └── runtime.py         (Phase 7) ProviderEndpoint, execute_compiled, AdaptiveSession, transports
+├── python/tests/          test_phase1_ir.py .. test_phase7_runtime.py (29 pytest tests)
+└── examples/              fleet_benchmark.py, phase3..phase7 runnable demos
+```
+
+---
+
+## 3. Step-by-Step How the Full Pipeline Works (Observed Live Trace)
+
+Below is the exact execution flow inside `AdaptiveSession.step()` verified live against native Windows Ollama (`http://127.0.0.1:11434/v1/chat/completions`) using `lfm3-omni:latest` (fast tier, 1.7B Q4_K_M) and `lfm3-omni:32k` (balanced tier, 1.7B 32k context):
+
+### Step-by-Step Mechanics
+1. **Frame Assembly (Phase 1 & 4)**:
+   - Static instructions enter `PinnedPrefix`; MCP `tools/list` JSON-RPC payloads are ingested via `with_mcp_tools(..., server_prefix="k8s__")` and deterministically sorted (`k8s__kubectl_get`, `k8s__prom_query`); runbooks enter `MemorySlice` with `memory_ordering="sort_by_id"`.
+   - On each turn, `frame.with_turn(turn_id, "user", msg)` appends to `Turn`, and `upsert_ephemeral("clock", ts)` updates the tail without touching `stable_prefix_hash()`.
+2. **Static Cache-Bust Lint Gate (Phase 2)**:
+   - `working.lint()` checks that no timestamps, UUIDs, or request markers leaked into `PinnedPrefix`/`ToolSet`/`MemorySlice`. With `strict_lint=True`, any error blocks dispatch before spending GPU/API tokens.
+3. **Budget Check & Auto-Compaction (Phase 3)**:
+   - If `budget_policy` is exceeded, `working.compact(policy, strategy, pricing)` trims old turns/tool outputs while keeping `PinnedPrefix + ToolSet + MemorySlice` prefix hashes intact (`preserved_prefix_blocks`).
+4. **Warm-Cache Prediction & Adaptive Routing (Phase 5 & 7)**:
+   - `AdaptiveSession._predict_warm_hit_ratio(last_warm_tier, working)` compares the previously sent frame on `last_warm_tier` against the new `working` frame via `prev.compare_prefix(working).prefix_hit_ratio`.
+   - `EscalationRouter.decide(working, signals, tracker)` checks:
+     - Hard execution budget headroom (`ExecutionTracker.state().can_continue`)
+     - Complexity thresholds (`balanced=0.45`, `frontier=0.80`)
+     - Escalation triggers (`verification_failed`, `consecutive_errors >= 1`, `prior_confidence < 0.70`)
+     - Warm-cache hysteresis (`prefer_warm_cache_margin=0.10`, holding the warm tier when complexity is barely above threshold and predicted hit ratio >= 50%)
+     - Budget-pressure downgrade (`budget_pressure >= 0.85`)
+5. **Wire Compilation (Phase 4)**:
+   - `decision.compile_for_frame(working, max_tokens=96)` emits canonical wire JSON + `x-ctxir-stable-prefix-hash`, `x-ctxir-breakpoint-hash`, and `x-request-affinity-key` headers.
+6. **HTTP Execution & Verification Retry (Phase 7)**:
+   - `execute_compiled()` posts to `http://127.0.0.1:11434/v1/chat/completions`, measures wall-clock latency, and normalizes token usage.
+   - If `verifier(reply)` fails, `StepOutcome(succeeded=False, error_kind="verification_failed")` is recorded in `ExecutionTracker`, and the loop automatically re-routes (escalating `fast → balanced`) and retries once.
+
+### Verified Live Measurements (`examples/phase7_live_session_demo.py --live-ollama --force-first-retry`)
+- **Initial calibrated token count** (`openai_cl100k`): `187` tokens across 3 stable blocks (`fleet-sys`, `k8s-mcp`, `rb-kv`).
+- **Step 1 (`complexity=0.20`)**:
+  - Routed: `use_initial_tier -> lfm3-omni:latest (fast)`
+  - Executed: **`24,766 ms`** (cold model load), `in=248 (cached~0)`, `out=44`, `verified=True`
+  - Reply: `{"severity": "high", "component": "vllm-worker-3", "action": "Investigate OOMKilled pods and KV cache utilization; consider scaling or pod restarts"}`
+- **Step 2, Attempt 1 (`complexity=0.50`, 0.05 above balanced threshold)**:
+  - Predicted warm prefix hit on `fast`: **64%** → Routed: **`hold_warm_cache -> lfm3-omni:latest (fast)`**
+  - Executed: **`9,391 ms`** (**2.6× faster** than cold load despite 32% longer input `in=327`!), `cached~208`, `verified=False` (forced retry to test escalation)
+- **Step 2, Attempt 2 (auto-retry after verification failure)**:
+  - Routed: **`escalate -> lfm3-omni:32k (balanced)`** (`verification_failed, consecutive_errors=1`)
+  - Executed: **`22,026 ms`** (cold load of `32k` variant), `in=327`, `out=41`, `verified=True`
+- **Separate warm-repeat benchmark (`examples/phase5_adaptive_escalation_demo.py --live-ollama`)**:
+  - Step 1 (`lfm3-omni:latest` cold): `34,827 ms`
+  - Step 2 (`lfm3-omni:latest` warm `hold_warm_cache`): **`4,463 ms`** (**7.8× speedup**)
+  - Step 3 (`lfm3-omni:32k` escalated): `19,818 ms`
+- **Multi-agent KV-cache simulator (`examples/fleet_benchmark.py`, 20 agents × 5 turns = 100 calls)**:
+  - Hit ratio: `0.0% → 96.9%` (`274,423` prefill tokens saved)
+  - Cost reduction: **92.0%** (vLLM), **89.1%** (Anthropic-like), **87.1%** (OpenAI-like).
+
+---
+
+## 4. Mistakes Caught, Pitfalls & Lessons Learned (Do Not Repeat!)
+
+| # | Issue / Error Encountered | Root Cause | Permanent Fix / Rule |
+|---|---|---|---|
+| 1 | **Local `main` diverged from `origin/main` on Phase 2** | Prior session pushed Phase 2 (`b5817ef`) from another context; local checkout was still at Phase 1 (`0a615a4`). | **Always run `git fetch origin` and check `git log --all --oneline -n 5` before writing new code** in a fresh session. |
+| 2 | **`http://localhost:11434/v1/chat/completions` timed out (60s & 180s)** | On Windows + WSL2, `localhost` resolved to IPv6 `[::1]:11434` (WSL2 Fedora Ollama running slow CPU models), whereas native Windows Ollama (with GPU + `lfm3-omni`) listens on IPv4 `127.0.0.1:11434`. | **Always default local Ollama URLs to `http://127.0.0.1:11434`** (`ProviderEndpoint.ollama()`), never `localhost`. |
+| 3 | **`error: linker link.exe not found` during `cargo test`** | Visual Studio 18 (2026) BuildTools wasn't on default shell `PATH` and wasn't auto-discovered by `rustc` inside restricted shells. | Wrap Cargo/maturin commands in `cmd /c "\"C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat\" >nul && ..."`. |
+| 4 | **`maturin failed: ...\.venv \python.exe is not a valid python interpreter`** | In Windows `cmd`, `set VIRTUAL_ENV=%CD%\.venv &&` appends a literal trailing space before `&&`! | **Always quote `set` assignments in `cmd`**: `set "VIRTUAL_ENV=%CD%\.venv" &&`. |
+| 5 | **PyO3 0.23 vs system Python 3.14** | System default `python` is `3.14.7`, while `pyo3 = "0.23"` natively targets Python `<= 3.13`. | Keep `.venv` pinned to `C:\Python313\python.exe` (`Python 3.13.1`) and set `PYO3_PYTHON=%CD%\.venv\Scripts\python.exe`. |
+| 6 | **Untracked `python/ctxir/_core.pdb` after `maturin develop`** | Windows MSVC builds emit `.pdb` symbol files next to `.pyd` extensions. | Added `*.pdb` to `.gitignore`. |
+| 7 | **Compaction summary blocks triggering Phase 2 linter warnings** | Emitting a compacted turn digest as `Role::System` in `Stratum::Turn` triggers `UnpinnedSystemTurn` / system-role warnings. | Always emit compaction/handoff digests as `Role::Assistant` (`name="ctxir_compactor"` or `"ctxir_handoff"`) so compacted frames remain 100% lint-clean. |
+| 8 | **Warm-cache prediction bug in `AdaptiveSession` (Phase 7)** | Storing Step 1's *historical* cold-start hit ratio (`0.0`) caused Step 2 to think the fast tier had `0%` warm cache and prematurely escalate to `balanced` instead of `hold_warm_cache`. | Predict warm hit ratio **forward** via `last_frame_by_tier[tier].compare_prefix(working).prefix_hit_ratio` *before* calling `router.decide()`. |
+| 9 | **False `deescalate_for_budget` label when no higher tier is registered** | In `EscalationRouter::decide`, checking `cand.tier < desired_tier` mislabeled "no `Frontier` candidate registered" as `"deescalate_for_budget"` even at 33% budget pressure. | Track `budget_blocked_higher_tier` explicitly and only emit `DeescalateForBudget` when budget pressure or `can_afford()` actually rejected a higher candidate. |
+| 10 | **Anthropic prompt-caching wire rules** | Anthropic enforces a hard limit of 4 `cache_control` breakpoints, strict `tools -> system -> messages` order, alternating `user`/`assistant` roles, and requires `anthropic-beta: extended-cache-ttl-2025-04-11` for `"1h"` TTL. | Enforced automatically in `crates/ctxir-core/src/compile.rs` (`take_breakpoint`, `push_anthropic_message` coalescing, beta header injection). |
+
+---
+
+## 5. Local Development & Verification Cheatsheet (Windows)
+
+```powershell
+# 1. Full Rust clippy + unit tests + CLI help (with VS 18 MSVC BuildTools)
+cmd /c "`"C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat`" >nul && set `"PYO3_PYTHON=%CD%\.venv\Scripts\python.exe`" && cargo clippy -p ctxir-core -p ctxir-cli --all-targets --offline -- -D warnings && cargo clippy -p ctxir-py --offline -- -D warnings && cargo test -p ctxir-core --offline"
+
+# 2. Rebuild Python extension + run full pytest suite (Phases 1-7)
+cmd /c "`"C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat`" >nul && set `"VIRTUAL_ENV=%CD%\.venv`" && .venv\Scripts\maturin.exe develop --offline && .venv\Scripts\pytest.exe -v"
+
+# 3. Run all offline examples & CLI checks
+.venv\Scripts\python.exe examples\fleet_benchmark.py
+.venv\Scripts\python.exe examples\phase3_budget_slice_demo.py
+.venv\Scripts\python.exe examples\phase4_provider_compilers.py
+.venv\Scripts\python.exe examples\phase5_adaptive_escalation_demo.py
+.venv\Scripts\python.exe examples\phase7_live_session_demo.py
+.venv\Scripts\ctxir.exe --help
+
+# 4. Run live against native Windows Ollama (127.0.0.1:11434, lfm3-omni tiers)
+.venv\Scripts\python.exe examples\phase7_live_session_demo.py --live-ollama --force-first-retry
+```
+
+*(Note: OneDrive may emit a harmless `hard linking files in the incremental compilation cache failed` warning during incremental Rust builds; it does not affect compilation or clippy `-D warnings`.)*
+
+---
+
+## 6. Future Roadmap Ideas (Post-Phase 7)
+- **Phase 8 candidates**:
+  - Async Python runtime (`AsyncAdaptiveSession` / `asyncio` transport) & streaming SSE response aggregation (`stream=True`) while preserving exact usage/cached-token accounting.
+  - Exact optional BPE tokenizer feature flag (`tiktoken-rs`) in `ctxir-core`.
+  - Multi-agent parallel fan-out orchestrator (`fan_out_subagents()`) combining `slice_for_subagent` + shared `ExecutionTracker` + concurrent `AdaptiveSession` workers.
+  - OpenTelemetry / structured JSONL trace exporter for production observability dashboards.

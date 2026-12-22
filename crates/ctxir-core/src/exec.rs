@@ -791,11 +791,12 @@ impl EscalationRouter {
             }
         }
 
+        let mut budget_blocked_higher_tier = false;
         for tier in search_order {
             for cand in eligible.iter().copied().filter(|c| c.tier == tier) {
                 let est_cost = estimate_cost(cand);
                 if tracker.can_afford(context_tokens, est_cost, cand.expected_latency_ms) {
-                    let (action, reason) = if downgraded_for_budget || cand.tier < desired_tier {
+                    let (action, reason) = if downgraded_for_budget || budget_blocked_higher_tier {
                         (
                             DecisionAction::DeescalateForBudget,
                             format!(
@@ -853,6 +854,8 @@ impl EscalationRouter {
                         estimated_cost_usd: est_cost,
                         reason,
                     };
+                } else if cand.tier >= desired_tier {
+                    budget_blocked_higher_tier = true;
                 }
             }
         }

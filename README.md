@@ -26,6 +26,7 @@ Modern inference engines save 50–90% on GPU prefill compute and API costs by r
 - **Phase 4 (Done):** Provider & MCP compilers (`parse_mcp_tools()`, `with_mcp_tools()`, `compile()`, `CompileOptions`) targeting OpenAI, Anthropic (with explicit `cache_control` breakpoints), Gemini, and vLLM/`llm-d` (with KV-cache affinity routing headers).
 - **Phase 5 (Done):** Typed execution budgets (`ExecutionBudget`, `ExecutionTracker`, `ExecutionState`, `StepOutcome`) and adaptive decision-model escalation (`EscalationRouter`, `ModelCandidate`, `TaskSignals`, `EscalationPolicy`, `RoutingDecision`) with warm-cache hysteresis, budget-pressure de-escalation, and live local Ollama support.
 - **Phase 6 (Done):** Serializable IR snapshots (`to_json()`, `from_json()`), calibrated & pluggable tokenizers (`TokenizerProfile`, `TokenCounter`, Python `tiktoken`/callable hook), and CI-ready CLI (`ctxir-cli` Rust binary & `ctxir` / `python -m ctxir` Python CLI).
+- **Phase 7 (Done):** Live provider runtime adapters (`ProviderEndpoint`, `execute_compiled`, `StdlibHttpTransport`, `MockHttpTransport`), full-stack `AdaptiveSession` runner (auto-lint, auto-compact, forward warm-cache prediction, auto-escalation retry), release wheel workflow, and persistent engineering research notes ([docs/RESEARCH_NOTES.md](docs/RESEARCH_NOTES.md)).
 
 ## Quickstart
 
@@ -46,8 +47,11 @@ uv pip install maturin pytest
 .venv/bin/python examples/phase3_budget_slice_demo.py
 .venv/bin/python examples/phase4_provider_compilers.py
 .venv/bin/python examples/phase5_adaptive_escalation_demo.py
-# Optional: run Phase 5 live against local Ollama (http://127.0.0.1:11434)
+# Optional: run Phase 5 or Phase 7 live against native local Ollama (http://127.0.0.1:11434)
 .venv/bin/python examples/phase5_adaptive_escalation_demo.py --live-ollama
+.venv/bin/python examples/phase7_live_session_demo.py --live-ollama --force-first-retry
 # CLI (lint, diff, sim, compile, tokens)
 .venv/bin/ctxir --help
 ```
+
+See [docs/RESEARCH_NOTES.md](docs/RESEARCH_NOTES.md) for architecture internals, live benchmark traces, and local build/troubleshooting notes.
