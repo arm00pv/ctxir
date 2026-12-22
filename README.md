@@ -1,0 +1,42 @@
+# `ctxir` — Prefix-Cache-Safe Context IR (Rust Core + Python Bindings)
+
+`ctxir` is a lightweight, framework-agnostic **Context Intermediate Representation (IR)** built in Rust with Python bindings (via PyO3), designed to make multi-agent AI pipelines **prefix-cache-safe, deterministic, and cost-efficient** across shared inference clusters (`vLLM`, `SGLang`, `llm-d`, Anthropic, OpenAI, Gemini).
+
+## Why `ctxir`?
+
+Modern inference engines save 50–90% on GPU prefill compute and API costs by reusing KV caches across turns and forked sub-agents. Yet application code routinely destroys cache hit rates by:
+- Injecting volatile timestamps or request IDs above system prompts
+- Serializing MCP / tool schemas in non-deterministic dict or discovery order
+- Mutating early context blocks or fetching RAG slices in non-deterministic order
+- Passing uncompacted 100k-token transcripts into lightweight sub-agents
+
+`ctxir` fixes this at the **data-structure level** by modeling context as five strictly ordered **Cache Strata** (from most-immutable to most-volatile):
+
+1. `pinned_prefix` — fleet/tenant system instructions & static specs
+2. `tool_set` — deterministically sorted tool / MCP definitions & canonical JSON schemas
+3. `memory_slice` — shared RAG / provenance-tagged memory slices
+4. `turn` — append-only conversation & tool-call history
+5. `ephemeral` — volatile per-request metadata (timestamps, request IDs), **always emitted last**
+
+## Roadmap
+
+- **Phase 1 (Current):** Core Rust Context IR (`ctxir-core`), canonical JSON/tool serialization, BLAKE3 cumulative prefix-hash chains, divergence diagnostics, and PyO3 Python bindings (`ctxir`).
+- **Phase 2:** Prefix-cache simulator & cache-bust linter with measurable before/after cost benchmarks.
+- **Phase 3:** Token/dollar budget enforcement, compaction policies, and sub-agent context slicing.
+- **Phase 4:** Provider & MCP compilers (OpenAI, Anthropic, Gemini, vLLM/OpenAI-compatible).
+- **Phase 5:** Typed execution budgets & adaptive decision-model escalation.
+
+## Quickstart
+
+### Rust
+```bash
+cargo test -p ctxir-core
+```
+
+### Python (via `uv` + `maturin`)
+```bash
+uv venv
+uv pip install maturin pytest
+.venv/bin/maturin develop
+.venv/bin/pytest
+```

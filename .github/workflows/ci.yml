@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Clippy (ctxir-core)
+        run: cargo clippy -p ctxir-core --all-targets -- -D warnings
+      - name: Test (ctxir-core)
+        run: cargo test -p ctxir-core
+
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install build & test dependencies
+        run: pip install maturin pytest
+      - name: Build extension & run pytest
+        run: |
+          maturin develop
+          pytest -v
