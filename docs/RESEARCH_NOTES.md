@@ -198,7 +198,7 @@ cmd /c "`"C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxili
 
 ---
 
-## 6. Future Roadmap Ideas (Post-Phase 16 / `v0.5.0`)
-- Optional `PyPI` trusted publisher (`pypa/gh-action-pypi-publish`) & `crates.io` publish job in `release.yml`.
-- Native Rust `ctxir-proxy` binary (for ultra-low-overhead Kubernetes/Docker sidecar deployments without Python).
-- Pre-built Grafana JSON dashboard & Kubernetes Helm chart for fleet KV-cache observability.
+## 6. Future Roadmap Ideas (Post-Phase 17 / `v0.6.0`)
+- Native Rust `ctxir-proxy` binary (ultra-low-overhead standalone sidecar with zero Python runtime needed).
+- OpenAI/Anthropic/vLLM distributed KV-cache affinity routing integration (forwarding `X-Ctxir-Stable-Prefix-Hash` directly to `llm-d` / SGLang Router / vLLM Production Stack).
+- Official `crates.io` publication for `ctxir-core` and `ctxir-cli`.

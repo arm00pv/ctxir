@@ -2,6 +2,16 @@
 
 All notable changes to `ctxir` are documented in this file.
 
+## [0.6.0] - 2026-12-22
+
+Deployment & distribution readiness release: pre-built Grafana dashboard, hardened Kubernetes sidecar manifests, and opt-in PyPI / GHCR publishing workflows.
+
+### Added
+- **Phase 17 — Grafana Dashboard, Kubernetes Sidecar & Opt-In PyPI/GHCR Publishing**:
+  - Added ready-to-import Grafana dashboard ([deploy/grafana-dashboard.json](deploy/grafana-dashboard.json)) wired directly to every `ctxir_proxy_*` Prometheus metric (hit ratio gauge, auto-healed request counters, volatile lines extracted, protocol breakdown, and unique stable prefixes).
+  - Added hardened Kubernetes sidecar manifest ([deploy/k8s-sidecar.yaml](deploy/k8s-sidecar.yaml)) with non-root UID `10001`, `readOnlyRootFilesystem: true`, dropped capabilities, `/health` liveness/readiness probes, and Prometheus scrape annotations.
+  - Added opt-in OIDC PyPI Trusted Publisher job (`vars.ENABLE_PYPI_PUBLISH == 'true'`) in `.github/workflows/release.yml` and opt-in GHCR container build/push workflow (`.github/workflows/publish-ghcr.yml`, gated by `workflow_dispatch` or `vars.ENABLE_GHCR_PUBLISH == 'true'`).
+
 ## [0.5.0] - 2026-12-22
 
 Production observability & sidecar packaging release: Prometheus `/metrics/prometheus` exposition, automated `cargo audit` CI security gate, and hardened multi-stage `Dockerfile` + Compose stack.

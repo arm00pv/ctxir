@@ -1,0 +1,99 @@
+# Production-hardened Kubernetes sidecar pattern for `ctxir proxy`.
+# Application containers in the same Pod talk to http://127.0.0.1:8787 (loopback)
+# and receive automatic prefix-cache healing, canonical tool sorting, and Prometheus metrics.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ai-agent-with-ctxir-sidecar
+  labels:
+    app: ai-agent
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: ai-agent
+  template:
+    metadata:
+      labels:
+        app: ai-agent
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8787"
+        prometheus.io/path: "/metrics/prometheus"
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: ctxir-proxy
+          image: ghcr.io/arm00pv/ctxir:0.6.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: proxy
+              containerPort: 8787
+              protocol: TCP
+          env:
+            - name: CTXIR_HOST
+              value: "0.0.0.0"
+            - name: CTXIR_PORT
+              value: "8787"
+            - name: CTXIR_UPSTREAM
+              value: "https://api.openai.com"
+            - name: CTXIR_ANTHROPIC_TTL
+              value: "1h"
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "64Mi"
+            limits:
+              cpu: "500m"
+              memory: "256Mi"
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: proxy
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: proxy
+            initialDelaySeconds: 5
+            periodSeconds: 20
+
+        - name: agent-app
+          image: your-org/your-agent-app:latest
+          env:
+            - name: OPENAI_BASE_URL
+              value: "http://127.0.0.1:8787/v1"
+            - name: ANTHROPIC_BASE_URL
+              value: "http://127.0.0.1:8787"
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ctxir-proxy-metrics
+  labels:
+    app: ai-agent
+spec:
+  selector:
+    app: ai-agent
+  ports:
+    - name: proxy
+      port: 8787
+      targetPort: proxy

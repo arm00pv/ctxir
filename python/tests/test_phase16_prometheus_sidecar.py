@@ -52,7 +52,8 @@ def _post_json(url: str, body: dict[str, Any]) -> None:
 
 
 def test_prometheus_metrics_endpoint_and_protocol_labels() -> None:
-    assert ctxir.__version__ == "0.5.0"
+    major, minor, _ = (int(x) for x in ctxir.__version__.split(".")[:3])
+    assert (major, minor) >= (0, 5)
 
     stub, upstream_url = _start_stub()
     try:

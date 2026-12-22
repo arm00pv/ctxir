@@ -36,6 +36,7 @@ Modern inference engines save 50–90% on GPU prefill compute and API costs by r
 - **Phase 14 (Done — `v0.3.0`):** Universal Python `abi3-py310` wheels (Python 3.10–3.14+), automated GitHub Release asset publishing on `v*` tags, and zero-dependency pure-Rust `BpeTokenizer` (`.tiktoken` & mergeable-rank tables integrated directly with `ContextFrame.count_tokens()`).
 - **Phase 15 (Done — `v0.4.0`):** Zero-dependency HTTP reverse-proxy sidecar (`ctxir proxy` / `CtxirProxyServer` supporting OpenAI Chat, OpenAI Responses, Anthropic Messages, SSE streaming, `/health`, and `/metrics`), CLI `--tiktoken` BPE counting in both Rust and Python CLIs, and security-audited dependency floors (`pyo3 >=0.29,<0.31` / `0.30.1`, `serde_json >=1.0.157`, Python `>=3.10` `abi3-py310`).
 - **Phase 16 (Done — `v0.5.0`):** Prometheus `/metrics/prometheus` exposition with per-protocol counters, container-ready `ProxyConfig.from_env()`, multi-stage non-root sidecar `Dockerfile` + `deploy/docker-compose.yml`, and automated `cargo audit --deny warnings` CI security gate.
+- **Phase 17 (Done — `v0.6.0`):** Pre-built Grafana dashboard ([deploy/grafana-dashboard.json](deploy/grafana-dashboard.json)), hardened Kubernetes sidecar manifest ([deploy/k8s-sidecar.yaml](deploy/k8s-sidecar.yaml)), and opt-in PyPI Trusted Publisher & GHCR sidecar image workflows.
 
 ## Quickstart
 
