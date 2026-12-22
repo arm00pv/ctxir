@@ -15,7 +15,8 @@ use tokenizer_io::{count_tokens_py, PyTokenCountReport};
 use ctxir_core::{
     compare_workloads as core_compare_workloads, lint_sequence as core_lint_sequence,
     ContextFrame as CoreContextFrame, CtxError, Divergence as CoreDivergence,
-    LintFinding as CoreLintFinding, LintReport as CoreLintReport, LintSeverity, MemoryOrdering,
+    LintFinding as CoreLintFinding, LintReport as CoreLintReport, LintSeverity, MediaKind,
+    MemoryOrdering,
     PrefixCacheSimulator as CorePrefixCacheSimulator, PrefixEntry as CorePrefixEntry,
     PrefixMatch as CorePrefixMatch, PricingModel as CorePricingModel, Provenance as CoreProvenance,
     RequestSimResult as CoreRequestSimResult, Role, SequenceLintReport as CoreSequenceLintReport,
@@ -491,6 +492,35 @@ impl PyContextFrame {
 
     fn upsert_ephemeral(&self, id: String, text: String) -> PyResult<Self> {
         let next = self.inner.upsert_ephemeral(id, text).map_err(map_err)?;
+        Ok(Self { inner: next })
+    }
+
+    #[pyo3(signature = (id, media_kind, mime_type, uri, stratum="memory_slice", caption=None, estimated_tokens=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn with_media(
+        &self,
+        id: String,
+        media_kind: &str,
+        mime_type: String,
+        uri: String,
+        stratum: &str,
+        caption: Option<String>,
+        estimated_tokens: Option<usize>,
+    ) -> PyResult<Self> {
+        let kind = match media_kind {
+            "image" => MediaKind::Image,
+            "audio" => MediaKind::Audio,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "invalid media_kind `{other}`; expected image or audio"
+                )))
+            }
+        };
+        let stratum = parse_stratum(stratum)?;
+        let next = self
+            .inner
+            .with_media(id, stratum, kind, mime_type, uri, caption, estimated_tokens)
+            .map_err(map_err)?;
         Ok(Self { inner: next })
     }
 

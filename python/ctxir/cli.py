@@ -68,7 +68,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_comp = sub.add_parser("compile", help="Compile a frame JSON into provider wire payload")
     p_comp.add_argument("frame", help="Frame JSON path")
     p_comp.add_argument(
-        "--provider", required=True, choices=["openai", "anthropic", "gemini", "vllm"]
+        "--provider",
+        required=True,
+        choices=["openai", "openai_responses", "anthropic", "gemini", "vllm"],
     )
     p_comp.add_argument("--model", required=True)
     p_comp.add_argument("--max-tokens", type=int, default=None)

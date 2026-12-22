@@ -366,6 +366,7 @@ fn extract_searchable_text(block: &ContextBlock) -> String {
         BlockPayload::Memory { content, .. } => content.clone(),
         BlockPayload::Message { content, .. } => content.clone(),
         BlockPayload::Tools { .. } => block.canonical_json(),
+        BlockPayload::Media { caption, .. } => caption.clone().unwrap_or_default(),
     }
 }
 

@@ -7,7 +7,11 @@ on:
 
 jobs:
   rust:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -21,7 +25,11 @@ jobs:
           cargo run -p ctxir-cli -- --help
 
   python:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -30,7 +38,7 @@ jobs:
           python-version: "3.12"
       - name: Install build & test dependencies
         run: pip install maturin pytest
-      - name: Build extension & run pytest
+      - name: Build extension, run pytest & examples
         run: |
           maturin develop
           pytest -v
@@ -42,4 +50,5 @@ jobs:
           python examples/phase8_live_effectiveness_benchmark.py
           python examples/phase9_cloud_tool_loop_demo.py
           python examples/phase10_dropin_autoheal_demo.py
+          python examples/phase11_universal_protocols_demo.py
           ctxir --help

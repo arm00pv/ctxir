@@ -126,6 +126,7 @@ pub fn block_tokenizable_text(block: &ContextBlock) -> String {
             None => content.clone(),
         },
         BlockPayload::Tools { .. } => block.canonical_json(),
+        BlockPayload::Media { caption, .. } => caption.clone().unwrap_or_default(),
     }
 }
 

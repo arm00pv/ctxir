@@ -12,7 +12,7 @@ pub mod sim;
 pub mod slice;
 pub mod tokenizer;
 
-pub use block::{BlockPayload, ContextBlock, Provenance, Role, Stratum, ToolDef};
+pub use block::{BlockPayload, ContextBlock, MediaKind, Provenance, Role, Stratum, ToolDef};
 pub use budget::{
     check_budget, compact_frame, BudgetCheck, BudgetLedger, BudgetPolicy, BudgetViolation,
     CompactionResult, CompactionStrategy,

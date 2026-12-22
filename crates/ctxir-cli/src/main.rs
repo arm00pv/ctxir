@@ -273,12 +273,13 @@ fn cmd_compile(args: &[String]) -> Result<ExitCode, String> {
 
     let provider = match provider_str {
         "openai" => Provider::OpenAi,
+        "openai_responses" => Provider::OpenAiResponses,
         "anthropic" => Provider::Anthropic,
         "gemini" => Provider::Gemini,
         "vllm" => Provider::Vllm,
         other => {
             return Err(format!(
-                "invalid --provider `{other}`; expected openai, anthropic, gemini, or vllm"
+                "invalid --provider `{other}`; expected openai, openai_responses, anthropic, gemini, or vllm"
             ))
         }
     };

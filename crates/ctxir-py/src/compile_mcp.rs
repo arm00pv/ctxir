@@ -15,11 +15,12 @@ use crate::{map_err, py_to_json, PyContextFrame, PyToolDef};
 pub(crate) fn parse_provider(s: &str) -> PyResult<Provider> {
     match s {
         "openai" => Ok(Provider::OpenAi),
+        "openai_responses" => Ok(Provider::OpenAiResponses),
         "anthropic" => Ok(Provider::Anthropic),
         "gemini" => Ok(Provider::Gemini),
         "vllm" => Ok(Provider::Vllm),
         other => Err(PyValueError::new_err(format!(
-            "invalid provider `{other}`; expected one of openai, anthropic, gemini, vllm"
+            "invalid provider `{other}`; expected one of openai, openai_responses, anthropic, gemini, vllm"
         ))),
     }
 }

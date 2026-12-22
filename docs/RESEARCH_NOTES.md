@@ -1,6 +1,6 @@
 # `ctxir` Engineering & Research Notes
 
-> **Purpose:** Permanent architectural memory, step-by-step execution traces, empirical benchmarks, and a complete log of real bugs & environment pitfalls discovered while building `ctxir` (Phases 1–10). Read this file at the start of any new session before modifying the codebase.
+> **Purpose:** Permanent architectural memory, step-by-step execution traces, empirical benchmarks, and a complete log of real bugs & environment pitfalls discovered while building `ctxir` (Phases 1–11). Read this file at the start of any new session before modifying the codebase.
 
 ---
 
@@ -33,9 +33,9 @@ Its core design thesis is that **KV-cache stability must be enforced at the data
 ctxir/
 ├── crates/
 │   ├── ctxir-core/src/
-│   │   ├── block.rs       (Phase 1) Stratum, Role, ToolDef, Provenance, ContextBlock
+│   │   ├── block.rs       (Phase 1, 11) Stratum, Role, MediaKind, ToolDef, Provenance, ContextBlock (incl. content-hashed Media)
 │   │   ├── canonical.rs   (Phase 1) normalize_text, to_canonical_json_string, estimate_tokens
-│   │   ├── context.rs     (Phase 1-6) ContextFrame, MemoryOrdering, fork/fork_through, JSON snapshots
+│   │   ├── context.rs     (Phase 1-11) ContextFrame, MemoryOrdering, fork/fork_through, with_media, JSON snapshots
 │   │   ├── error.rs       (Phase 1-3) CtxError (validation, InvalidJson, BudgetExceeded, InvalidPolicy)
 │   │   ├── hash.rs        (Phase 1) BLAKE3 prefix chain, PrefixMatch, Divergence diagnostics
 │   │   ├── lint.rs        (Phase 2) Static & sequence cache-bust linter (timestamps/UUIDs/mutations)
@@ -43,7 +43,7 @@ ctxir/
 │   │   ├── budget.rs      (Phase 3) BudgetPolicy, BudgetCheck, CompactionStrategy, BudgetLedger
 │   │   ├── slice.rs       (Phase 3) SlicePolicy, slice_for_subagent (KV-preserving sub-agent slicing)
 │   │   ├── mcp.rs         (Phase 4) MCP tools/list ingestion, server_prefix, export_mcp_tools
-│   │   ├── compile.rs     (Phase 4) OpenAI, Anthropic (cache_control<=4), Gemini, vLLM/llm-d compilers
+│   │   ├── compile.rs     (Phase 4, 11) OpenAI Chat, OpenAI Responses (/v1/responses), Anthropic (cache_control<=4), Gemini, vLLM/DeepSeek/OpenRouter/Azure compilers + multimodal Media compilation
 │   │   ├── exec.rs        (Phase 5) Typed ExecutionBudget/Tracker & adaptive EscalationRouter
 │   │   └── tokenizer.rs   (Phase 6) Calibrated TokenizerProfile presets & pluggable TokenCounter trait
 │   ├── ctxir-py/src/
@@ -62,8 +62,8 @@ ctxir/
 │   ├── telemetry.py       (Phase 8-10) Structured JSONL trace recorder + OTLP/JSON export & HTTP `push_otlp()`
 │   ├── tools.py           (Phase 9) Canonical `ToolRegistry` & prefix-cache-safe multi-round `AgentToolLoop`
 │   └── adapters.py        (Phase 10) Drop-in `messages_to_frame` auto-healing & `ContextMiddleware` for legacy SDKs
-├── python/tests/          test_phase1_ir.py .. test_phase10_adapters_otlp.py (36 pytest tests)
-└── examples/              fleet_benchmark.py, phase3..phase10 runnable demos & live local/cloud benchmarks
+├── python/tests/          test_phase1_ir.py .. test_phase11_protocols_media.py (38 pytest tests)
+└── examples/              fleet_benchmark.py, phase3..phase11 runnable demos & live local/cloud benchmarks
 ```
 
 ---
@@ -142,6 +142,10 @@ Below is the exact execution flow inside `AdaptiveSession.step()` verified live 
     - Turn 2: extracted 2 volatile lines, `lint_errors=False`, **`cached=2,304 / 2,444` (94.3% hit)**, `TTFT=509 ms`
     - Turn 3: extracted 2 volatile lines, `lint_errors=False`, **`cached=2,304 / 2,443` (94.3% hit)**, `TTFT=1,097 ms`
     - Proves zero-rewrite drop-in auto-healing converts a 0% cache-busting legacy pipeline into **94.3% steady-state real cloud KV-cache reuse** (`2,304 = 36 × 64` paged KV blocks).
+- **Phase 11 Universal Protocol Matrix & Cross-OS Verification (`examples/phase11_universal_protocols_demo.py --live-cloud`)**:
+  - Single OS-agnostic `ContextFrame` (including content-hashed multimodal `Media` block) compiled cleanly across 10 targets: OpenAI Chat, OpenAI Responses (`/v1/responses`), Anthropic Claude, Google Gemini, DeepSeek API, OpenRouter, Azure OpenAI, Groq, xAI Grok, and Ollama/vLLM.
+  - Verified Windows CRLF vs. Unix LF produces bit-identical BLAKE3 `root_prefix_hash()` and compiled JSON; expanded `.github/workflows/ci.yml` to a 3-OS matrix (`ubuntu-latest`, `macos-latest`, `windows-latest`).
+  - Live `ProviderEndpoint.openai_compatible("http://127.0.0.1:11434")` check on `deepseek-v4.1-flash:1214-cloud`: `TTFT=600 ms`, `total=929 ms`.
 
 ---
 
@@ -187,7 +191,7 @@ cmd /c "`"C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxili
 
 ---
 
-## 6. Future Roadmap Ideas (Post-v0.1.0 / Phase 10)
+## 6. Future Roadmap Ideas (Post-Phase 11)
 - Exact optional BPE tokenizer feature flag (`tiktoken-rs`) in `ctxir-core`.
+- AWS Bedrock Converse (`bedrock_converse`) native wire compiler & SigV4 adapter.
 - Optional `PyPI` trusted publisher (`pypa/gh-action-pypi-publish`) & `crates.io` publish job in `release.yml`.
-- Multimodal block payloads (image/audio content-hashable references for vision/omni models).

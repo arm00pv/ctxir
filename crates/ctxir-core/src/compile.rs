@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::block::{BlockPayload, ContextBlock, Provenance, Role, Stratum, ToolDef};
+use crate::block::{BlockPayload, ContextBlock, MediaKind, Provenance, Role, Stratum, ToolDef};
 use crate::canonical::to_canonical_json_string;
 use crate::context::ContextFrame;
 use crate::mcp::canonicalize_json_value;
@@ -14,11 +14,13 @@ use crate::mcp::canonicalize_json_value;
 pub enum Provider {
     /// OpenAI Chat Completions API (`/v1/chat/completions`) with automatic `prompt_cache_key`.
     OpenAi,
+    /// OpenAI Responses API (`/v1/responses`) with `instructions`, `input`, and `prompt_cache_key`.
+    OpenAiResponses,
     /// Anthropic Messages API (`/v1/messages`) with explicit `cache_control` breakpoints.
     Anthropic,
     /// Google Gemini `generateContent` API (`systemInstruction`, `functionDeclarations`, `contents`).
     Gemini,
-    /// Self-hosted vLLM / SGLang / `llm-d` OpenAI-compatible API with KV-cache affinity routing headers.
+    /// Self-hosted vLLM / SGLang / `llm-d` / Ollama / DeepSeek / OpenRouter OpenAI-compatible API.
     Vllm,
 }
 
@@ -26,6 +28,7 @@ impl Provider {
     pub fn as_str(self) -> &'static str {
         match self {
             Provider::OpenAi => "openai",
+            Provider::OpenAiResponses => "openai_responses",
             Provider::Anthropic => "anthropic",
             Provider::Gemini => "gemini",
             Provider::Vllm => "vllm",
@@ -138,6 +141,7 @@ pub fn compile_frame(
 ) -> CompiledRequest {
     match provider {
         Provider::OpenAi => compile_openai_compatible(frame, Provider::OpenAi, options),
+        Provider::OpenAiResponses => compile_openai_responses(frame, options),
         Provider::Vllm => compile_openai_compatible(frame, Provider::Vllm, options),
         Provider::Anthropic => compile_anthropic(frame, options),
         Provider::Gemini => compile_gemini(frame, options),
@@ -211,6 +215,42 @@ fn compile_openai_compatible(
                 messages.push(json!({
                     "role": "user",
                     "content": format!("[ephemeral id={}]\n{}", block.id, text),
+                }));
+            }
+            (
+                _,
+                BlockPayload::Media {
+                    media_kind,
+                    mime_type,
+                    uri,
+                    caption,
+                    ..
+                },
+            ) => {
+                let mut parts: Vec<Value> = Vec::new();
+                if let Some(cap) = caption {
+                    parts.push(json!({"type": "text", "text": cap}));
+                }
+                match media_kind {
+                    MediaKind::Image => {
+                        parts.push(json!({
+                            "type": "image_url",
+                            "image_url": { "url": uri },
+                        }));
+                    }
+                    MediaKind::Audio => {
+                        parts.push(json!({
+                            "type": "input_audio",
+                            "input_audio": {
+                                "data": strip_data_uri_prefix(uri),
+                                "format": audio_format_from_mime(mime_type),
+                            }
+                        }));
+                    }
+                }
+                messages.push(json!({
+                    "role": "user",
+                    "content": parts,
                 }));
             }
             _ => {
@@ -433,6 +473,57 @@ fn compile_anthropic(frame: &ContextFrame, options: &CompileOptions) -> Compiled
                 });
                 push_anthropic_message(&mut messages, "user", part);
             }
+            (
+                _,
+                BlockPayload::Media {
+                    media_kind,
+                    mime_type,
+                    uri,
+                    caption,
+                    ..
+                },
+            ) => {
+                if let Some(cap) = caption {
+                    push_anthropic_message(
+                        &mut messages,
+                        "user",
+                        json!({"type": "text", "text": cap}),
+                    );
+                }
+                if *media_kind == MediaKind::Image {
+                    let source = if uri.starts_with("data:") {
+                        json!({
+                            "type": "base64",
+                            "media_type": mime_type,
+                            "data": strip_data_uri_prefix(uri),
+                        })
+                    } else {
+                        json!({
+                            "type": "url",
+                            "url": uri,
+                        })
+                    };
+                    let mut part = Map::new();
+                    part.insert("type".to_owned(), Value::String("image".to_owned()));
+                    part.insert("source".to_owned(), source);
+                    if block.cache_breakpoint {
+                        if let Some(cc) = take_breakpoint() {
+                            part.insert("cache_control".to_owned(), cc);
+                        }
+                    }
+                    push_anthropic_message(&mut messages, "user", Value::Object(part));
+                } else {
+                    warnings.push(format!(
+                        "Anthropic Messages API does not natively accept audio block `{}`; emitted text placeholder",
+                        block.id
+                    ));
+                    push_anthropic_message(
+                        &mut messages,
+                        "user",
+                        json!({"type": "text", "text": format!("[audio id={} mime={}]", block.id, mime_type)}),
+                    );
+                }
+            }
             _ => {}
         }
     }
@@ -589,6 +680,35 @@ fn compile_gemini(frame: &ContextFrame, options: &CompileOptions) -> CompiledReq
                     json!({ "text": format!("[ephemeral id={}]\n{}", block.id, text) }),
                 );
             }
+            (
+                _,
+                BlockPayload::Media {
+                    mime_type,
+                    uri,
+                    caption,
+                    ..
+                },
+            ) => {
+                if let Some(cap) = caption {
+                    push_gemini_content(&mut contents, "user", json!({ "text": cap }));
+                }
+                let media_part = if uri.starts_with("data:") {
+                    json!({
+                        "inlineData": {
+                            "mimeType": mime_type,
+                            "data": strip_data_uri_prefix(uri),
+                        }
+                    })
+                } else {
+                    json!({
+                        "fileData": {
+                            "mimeType": mime_type,
+                            "fileUri": uri,
+                        }
+                    })
+                };
+                push_gemini_content(&mut contents, "user", media_part);
+            }
             _ => {}
         }
     }
@@ -713,6 +833,177 @@ fn resolve_cache_key(options: &CompileOptions, stable_hash: Option<&str>) -> Opt
         return stable_hash.map(|h| format!("ctxir:{}", &h[..16.min(h.len())]));
     }
     None
+}
+
+fn compile_openai_responses(frame: &ContextFrame, options: &CompileOptions) -> CompiledRequest {
+    let ordered = frame.ordered_blocks();
+    let stable_hash = frame.stable_prefix_hash();
+    let root_hash = frame.root_prefix_hash();
+    let mut warnings = Vec::new();
+
+    let mut instruction_parts: Vec<String> = Vec::new();
+    let mut all_tools: Vec<&ToolDef> = Vec::new();
+    let mut input_items: Vec<Value> = Vec::new();
+
+    for block in &ordered {
+        match (&block.stratum, &block.payload) {
+            (Stratum::PinnedPrefix, BlockPayload::Text { text }) => {
+                instruction_parts.push(text.clone());
+            }
+            (Stratum::ToolSet, BlockPayload::Tools { tools }) => {
+                all_tools.extend(tools.iter());
+            }
+            (
+                Stratum::MemorySlice,
+                BlockPayload::Memory {
+                    content,
+                    provenance,
+                },
+            ) => {
+                instruction_parts.push(format_memory_slice(
+                    &block.id,
+                    content,
+                    provenance.as_ref(),
+                    options.include_memory_provenance_header,
+                ));
+            }
+            (
+                Stratum::Turn,
+                BlockPayload::Message {
+                    role,
+                    content,
+                    tool_call_id,
+                    ..
+                },
+            ) => match role {
+                Role::Tool => {
+                    input_items.push(json!({
+                        "type": "function_call_output",
+                        "call_id": tool_call_id.clone().unwrap_or_else(|| block.id.clone()),
+                        "output": content,
+                    }));
+                }
+                Role::System => {
+                    warnings.push(format!(
+                        "Turn block `{}` uses Role::System; folded into Responses API `instructions`",
+                        block.id
+                    ));
+                    instruction_parts.push(content.clone());
+                }
+                Role::User | Role::Assistant => {
+                    input_items.push(json!({
+                        "role": role.as_str(),
+                        "content": [{ "type": "input_text", "text": content }],
+                    }));
+                }
+            },
+            (Stratum::Ephemeral, BlockPayload::Text { text }) => {
+                input_items.push(json!({
+                    "role": "user",
+                    "content": [{
+                        "type": "input_text",
+                        "text": format!("[ephemeral id={}]\n{}", block.id, text),
+                    }],
+                }));
+            }
+            (
+                _,
+                BlockPayload::Media {
+                    media_kind,
+                    uri,
+                    caption,
+                    ..
+                },
+            ) => {
+                let mut content: Vec<Value> = Vec::new();
+                if let Some(cap) = caption {
+                    content.push(json!({"type": "input_text", "text": cap}));
+                }
+                if *media_kind == MediaKind::Image {
+                    content.push(json!({"type": "input_image", "image_url": uri}));
+                } else {
+                    content.push(json!({"type": "input_text", "text": format!("[audio uri={uri}]")}));
+                }
+                input_items.push(json!({"role": "user", "content": content}));
+            }
+            _ => {}
+        }
+    }
+
+    all_tools.sort_by(|a, b| a.name.cmp(&b.name));
+    let compiled_tools: Vec<Value> = all_tools
+        .into_iter()
+        .map(|t| {
+            json!({
+                "type": "function",
+                "name": t.name,
+                "description": t.description,
+                "parameters": canonicalize_json_value(&t.input_schema),
+            })
+        })
+        .collect();
+
+    let cache_key = resolve_cache_key(options, stable_hash.as_deref());
+    let mut body = Map::new();
+    body.insert("model".to_owned(), Value::String(options.model.clone()));
+    if !instruction_parts.is_empty() {
+        body.insert(
+            "instructions".to_owned(),
+            Value::String(instruction_parts.join("\n\n")),
+        );
+    }
+    body.insert("input".to_owned(), Value::Array(input_items));
+    if !compiled_tools.is_empty() {
+        body.insert("tools".to_owned(), Value::Array(compiled_tools));
+    }
+    if let Some(max_tok) = options.max_tokens {
+        body.insert("max_output_tokens".to_owned(), json!(max_tok));
+    }
+    if let Some(temp) = options.temperature {
+        body.insert("temperature".to_owned(), json!(temp));
+    }
+    if let Some(ref key) = cache_key {
+        body.insert("prompt_cache_key".to_owned(), Value::String(key.clone()));
+    }
+
+    let mut headers = BTreeMap::new();
+    headers.insert("content-type".to_owned(), "application/json".to_owned());
+    if let Some(ref sh) = stable_hash {
+        headers.insert("x-ctxir-stable-prefix-hash".to_owned(), sh.clone());
+    }
+
+    CompiledRequest {
+        provider: Provider::OpenAiResponses,
+        model: options.model.clone(),
+        payload: canonicalize_json_value(&Value::Object(body)),
+        headers,
+        stable_prefix_hash: stable_hash,
+        root_prefix_hash: root_hash,
+        cache_breakpoints_placed: 0,
+        estimated_tokens: frame.estimated_tokens(),
+        warnings,
+    }
+}
+
+fn strip_data_uri_prefix(uri: &str) -> String {
+    if let Some(idx) = uri.find(";base64,") {
+        uri[idx + 8..].to_owned()
+    } else {
+        uri.to_owned()
+    }
+}
+
+fn audio_format_from_mime(mime: &str) -> &'static str {
+    let lower = mime.to_ascii_lowercase();
+    if lower.contains("mp3") || lower.contains("mpeg") {
+        "mp3"
+    } else if lower.contains("ogg") {
+        "ogg"
+    } else if lower.contains("flac") {
+        "flac"
+    } else {
+        "wav"
+    }
 }
 
 /// Compile a slice of blocks helper used only in tests/debug.
@@ -878,5 +1169,43 @@ mod tests {
         assert_eq!(c1.stable_prefix_hash, c2.stable_prefix_hash);
         assert_eq!(c1.payload["system"], c2.payload["system"]);
         assert_eq!(c1.payload["tools"], c2.payload["tools"]);
+    }
+
+    #[test]
+    fn compiles_openai_responses_and_multimodal_media_blocks() {
+        let frame = ContextFrame::new()
+            .with_pinned_prefix("sys", "Vision SRE assistant.")
+            .unwrap()
+            .with_media(
+                "arch-diagram",
+                Stratum::MemorySlice,
+                MediaKind::Image,
+                "image/png",
+                "https://example.com/cluster.png",
+                Some("Cluster topology diagram".to_owned()),
+                Some(512),
+            )
+            .unwrap()
+            .with_turn("u1", Role::User, "Identify bottleneck.", None, None)
+            .unwrap();
+
+        let resp_api = compile_frame(
+            &frame,
+            Provider::OpenAiResponses,
+            &CompileOptions::new("gpt-4o").with_max_tokens(256),
+        );
+        assert_eq!(resp_api.payload["instructions"], "Vision SRE assistant.");
+        assert_eq!(resp_api.payload["max_output_tokens"], 256);
+        assert!(resp_api.payload["prompt_cache_key"]
+            .as_str()
+            .unwrap()
+            .starts_with("ctxir:"));
+
+        let ant = compile_frame(&frame, Provider::Anthropic, &CompileOptions::new("claude-sonnet"));
+        assert_eq!(ant.cache_breakpoints_placed, 2); // pinned_prefix + media in MemorySlice
+
+        let gem = compile_frame(&frame, Provider::Gemini, &CompileOptions::new("gemini-2.5-pro"));
+        let parts = gem.payload["contents"][0]["parts"].as_array().unwrap();
+        assert!(parts.iter().any(|p| p.get("fileData").is_some()));
     }
 }

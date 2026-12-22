@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::block::{ContextBlock, Provenance, Role, Stratum, ToolDef};
+use crate::block::{ContextBlock, MediaKind, Provenance, Role, Stratum, ToolDef};
 use crate::budget::{
     check_budget, compact_frame, BudgetCheck, BudgetPolicy, CompactionResult, CompactionStrategy,
 };
@@ -151,6 +151,30 @@ impl ContextFrame {
         text: impl Into<String>,
     ) -> Result<Self, CtxError> {
         self.with_block(ContextBlock::ephemeral(id, text)?)
+    }
+
+    /// Append a content-hashed multimodal block (image/audio) in `stratum` (typically
+    /// `Stratum::MemorySlice` for shared visual specs or `Stratum::Turn` for user attachments).
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_media(
+        &self,
+        id: impl Into<String>,
+        stratum: Stratum,
+        media_kind: MediaKind,
+        mime_type: impl Into<String>,
+        uri: impl Into<String>,
+        caption: Option<String>,
+        estimated_tokens: Option<usize>,
+    ) -> Result<Self, CtxError> {
+        self.with_block(ContextBlock::media(
+            id,
+            stratum,
+            media_kind,
+            mime_type,
+            uri,
+            caption,
+            estimated_tokens,
+        )?)
     }
 
     /// Replace or insert an [`Stratum::Ephemeral`] block by `id`.

@@ -37,7 +37,7 @@ from ctxir.telemetry import TraceRecorder
 
 @dataclass(frozen=True)
 class ProviderEndpoint:
-    """Connection settings for executing a compiled `ctxir` request against a provider."""
+    """Connection settings for executing a compiled `ctxir` request against any provider/gateway."""
 
     provider: str
     base_url: str
@@ -45,6 +45,8 @@ class ProviderEndpoint:
     api_key_env: str | None = None
     timeout_secs: float = 120.0
     extra_headers: dict[str, str] = field(default_factory=dict)
+    chat_path: str | None = None
+    auth_header: str | None = None
 
     def resolve_api_key(self) -> str | None:
         if self.api_key is not None:
@@ -97,6 +99,21 @@ class ProviderEndpoint:
         )
 
     @staticmethod
+    def openai_responses(
+        api_key: str | None = None,
+        base_url: str = "https://api.openai.com",
+        timeout_secs: float = 120.0,
+    ) -> ProviderEndpoint:
+        """OpenAI Responses API (`/v1/responses`)."""
+        return ProviderEndpoint(
+            provider="openai_responses",
+            base_url=base_url.rstrip("/"),
+            api_key=api_key,
+            api_key_env="OPENAI_API_KEY",
+            timeout_secs=timeout_secs,
+        )
+
+    @staticmethod
     def anthropic(
         api_key: str | None = None,
         base_url: str = "https://api.anthropic.com",
@@ -122,6 +139,130 @@ class ProviderEndpoint:
             api_key=api_key,
             api_key_env="GEMINI_API_KEY",
             timeout_secs=timeout_secs,
+        )
+
+    @staticmethod
+    def deepseek(
+        api_key: str | None = None,
+        base_url: str = "https://api.deepseek.com",
+        timeout_secs: float = 120.0,
+    ) -> ProviderEndpoint:
+        """DeepSeek API (OpenAI-compatible `/v1/chat/completions` with automatic disk/KV context caching)."""
+        return ProviderEndpoint(
+            provider="vllm",
+            base_url=base_url.rstrip("/"),
+            api_key=api_key,
+            api_key_env="DEEPSEEK_API_KEY",
+            timeout_secs=timeout_secs,
+        )
+
+    @staticmethod
+    def openrouter(
+        api_key: str | None = None,
+        *,
+        app_url: str | None = None,
+        app_name: str | None = None,
+        base_url: str = "https://openrouter.ai/api",
+        timeout_secs: float = 120.0,
+    ) -> ProviderEndpoint:
+        """OpenRouter universal gateway (`/api/v1/chat/completions`) supporting Claude, OpenAI, DeepSeek, Gemini, Llama, etc."""
+        extra: dict[str, str] = {}
+        if app_url:
+            extra["http-referer"] = app_url
+        if app_name:
+            extra["x-title"] = app_name
+        return ProviderEndpoint(
+            provider="vllm",
+            base_url=base_url.rstrip("/"),
+            api_key=api_key,
+            api_key_env="OPENROUTER_API_KEY",
+            timeout_secs=timeout_secs,
+            extra_headers=extra,
+        )
+
+    @staticmethod
+    def groq(
+        api_key: str | None = None,
+        base_url: str = "https://api.groq.com/openai",
+        timeout_secs: float = 120.0,
+    ) -> ProviderEndpoint:
+        return ProviderEndpoint(
+            provider="vllm",
+            base_url=base_url.rstrip("/"),
+            api_key=api_key,
+            api_key_env="GROQ_API_KEY",
+            timeout_secs=timeout_secs,
+        )
+
+    @staticmethod
+    def together(
+        api_key: str | None = None,
+        base_url: str = "https://api.together.xyz",
+        timeout_secs: float = 120.0,
+    ) -> ProviderEndpoint:
+        return ProviderEndpoint(
+            provider="vllm",
+            base_url=base_url.rstrip("/"),
+            api_key=api_key,
+            api_key_env="TOGETHER_API_KEY",
+            timeout_secs=timeout_secs,
+        )
+
+    @staticmethod
+    def xai(
+        api_key: str | None = None,
+        base_url: str = "https://api.x.ai",
+        timeout_secs: float = 120.0,
+    ) -> ProviderEndpoint:
+        return ProviderEndpoint(
+            provider="vllm",
+            base_url=base_url.rstrip("/"),
+            api_key=api_key,
+            api_key_env="XAI_API_KEY",
+            timeout_secs=timeout_secs,
+        )
+
+    @staticmethod
+    def azure_openai(
+        resource_endpoint: str,
+        deployment: str,
+        *,
+        api_version: str = "2024-10-21",
+        api_key: str | None = None,
+        timeout_secs: float = 120.0,
+    ) -> ProviderEndpoint:
+        """Azure OpenAI Service deployment endpoint (`api-key` header + deployment path)."""
+        quoted_dep = urllib.parse.quote(deployment, safe="")
+        quoted_ver = urllib.parse.quote(api_version, safe="")
+        return ProviderEndpoint(
+            provider="openai",
+            base_url=resource_endpoint.rstrip("/"),
+            api_key=api_key,
+            api_key_env="AZURE_OPENAI_API_KEY",
+            timeout_secs=timeout_secs,
+            chat_path=f"/openai/deployments/{quoted_dep}/chat/completions?api-version={quoted_ver}",
+            auth_header="api-key",
+        )
+
+    @staticmethod
+    def openai_compatible(
+        base_url: str,
+        *,
+        api_key: str | None = None,
+        api_key_env: str | None = None,
+        chat_path: str = "/v1/chat/completions",
+        timeout_secs: float = 120.0,
+        extra_headers: dict[str, str] | None = None,
+    ) -> ProviderEndpoint:
+        """Universal preset for any OpenAI-compatible gateway (LiteLLM, Fireworks, LM Studio, llama.cpp, Envoy AI Gateway)."""
+        return ProviderEndpoint(
+            provider="vllm",
+            base_url=base_url.rstrip("/"),
+            api_key=api_key,
+            api_key_env=api_key_env,
+            timeout_secs=timeout_secs,
+            extra_headers=dict(extra_headers or {}),
+            chat_path=chat_path,
         )
 
 
@@ -259,13 +400,26 @@ def build_wire_request(
     base = endpoint.base_url.rstrip("/")
 
     if compiled.provider in ("openai", "vllm"):
-        url = f"{base}/v1/chat/completions"
+        path = endpoint.chat_path or "/v1/chat/completions"
+        url = f"{base}{path}"
         if api_key:
-            headers["authorization"] = f"Bearer {api_key}"
+            if endpoint.auth_header:
+                headers[endpoint.auth_header] = api_key
+            else:
+                headers["authorization"] = f"Bearer {api_key}"
+    elif compiled.provider == "openai_responses":
+        path = endpoint.chat_path or "/v1/responses"
+        url = f"{base}{path}"
+        if api_key:
+            if endpoint.auth_header:
+                headers[endpoint.auth_header] = api_key
+            else:
+                headers["authorization"] = f"Bearer {api_key}"
     elif compiled.provider == "anthropic":
-        url = f"{base}/v1/messages"
+        path = endpoint.chat_path or "/v1/messages"
+        url = f"{base}{path}"
         if api_key:
-            headers["x-api-key"] = api_key
+            headers[endpoint.auth_header or "x-api-key"] = api_key
     elif compiled.provider == "gemini":
         quoted_model = urllib.parse.quote(compiled.model, safe="")
         url = f"{base}/v1beta/models/{quoted_model}:generateContent"
@@ -330,6 +484,34 @@ def parse_provider_response(
         details = usage.get("prompt_tokens_details") or {}
         cached_tok = int(details.get("cached_tokens", 0))
         out_tok = int(usage.get("completion_tokens", max(1, len(text) // 4)))
+    elif provider == "openai_responses":
+        text = str(raw.get("output_text") or "")
+        text_parts: list[str] = []
+        for idx, item in enumerate(raw.get("output") or []):
+            if not isinstance(item, dict):
+                continue
+            itype = item.get("type")
+            if itype == "message":
+                for c in item.get("content") or []:
+                    if isinstance(c, dict) and c.get("type") in ("output_text", "text"):
+                        text_parts.append(str(c.get("text", "")))
+            elif itype == "function_call":
+                args_dict, args_raw = _parse_json_args(item.get("arguments"))
+                tool_calls.append(
+                    ToolCall(
+                        id=str(item.get("call_id") or item.get("id") or f"resp_call_{idx}"),
+                        name=str(item.get("name") or ""),
+                        arguments=args_dict,
+                        raw_arguments=args_raw,
+                    )
+                )
+        if not text and text_parts:
+            text = "".join(text_parts)
+        usage = raw.get("usage") or {}
+        in_tok = int(usage.get("input_tokens", compiled.estimated_tokens))
+        details = usage.get("input_tokens_details") or {}
+        cached_tok = int(details.get("cached_tokens", 0))
+        out_tok = int(usage.get("output_tokens", max(1, len(text) // 4)))
     elif provider == "anthropic":
         blocks = raw.get("content") or []
         parts: list[str] = []

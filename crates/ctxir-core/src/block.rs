@@ -135,6 +135,23 @@ impl Provenance {
     }
 }
 
+/// Media modality for a multimodal [`BlockPayload::Media`] context block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaKind {
+    Image,
+    Audio,
+}
+
+impl MediaKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MediaKind::Image => "image",
+            MediaKind::Audio => "audio",
+        }
+    }
+}
+
 /// Typed payload stored inside a [`ContextBlock`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -157,6 +174,19 @@ pub enum BlockPayload {
         tool_call_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
+    },
+    /// Content-addressed multimodal reference (image/audio) for omni/vision models.
+    Media {
+        media_kind: MediaKind,
+        mime_type: String,
+        /// URL or `data:<mime>;base64,...` URI passed to provider compilers.
+        uri: String,
+        /// Deterministic BLAKE3 digest of `uri` (or raw bytes) used for prefix hashing.
+        content_digest: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caption: Option<String>,
+        /// Approximate provider token footprint (e.g. ~258-765 tokens for an image).
+        estimated_tokens: usize,
     },
 }
 
@@ -253,6 +283,45 @@ impl ContextBlock {
         })
     }
 
+    /// Construct a content-hashed multimodal block placed in `Stratum::MemorySlice` (reusable
+    /// across turns) or `Stratum::Turn`.
+    pub fn media(
+        id: impl Into<String>,
+        stratum: Stratum,
+        media_kind: MediaKind,
+        mime_type: impl Into<String>,
+        uri: impl Into<String>,
+        caption: Option<String>,
+        estimated_tokens: Option<usize>,
+    ) -> Result<Self, CtxError> {
+        let id = validate_id(id)?;
+        let mime_type = mime_type.into();
+        let uri = uri.into();
+        if mime_type.trim().is_empty() || uri.trim().is_empty() {
+            return Err(CtxError::InvalidPolicy(
+                "media mime_type and uri must not be empty".to_owned(),
+            ));
+        }
+        let content_digest = blake3::hash(uri.as_bytes()).to_hex().to_string();
+        let est = estimated_tokens.unwrap_or(match media_kind {
+            MediaKind::Image => 512,
+            MediaKind::Audio => 256,
+        });
+        Ok(Self {
+            id,
+            stratum,
+            payload: BlockPayload::Media {
+                media_kind,
+                mime_type,
+                uri,
+                content_digest,
+                caption: caption.map(|c| normalize_text(&c)),
+                estimated_tokens: est,
+            },
+            cache_breakpoint: stratum == Stratum::MemorySlice,
+        })
+    }
+
     pub fn with_cache_breakpoint(mut self, enabled: bool) -> Self {
         self.cache_breakpoint = enabled;
         self
@@ -306,6 +375,19 @@ impl ContextBlock {
                 "tool_call_id": tool_call_id,
                 "name": name,
             }),
+            BlockPayload::Media {
+                media_kind,
+                mime_type,
+                content_digest,
+                caption,
+                ..
+            } => json!({
+                "kind": "media",
+                "media_kind": media_kind.as_str(),
+                "mime_type": mime_type,
+                "content_digest": content_digest,
+                "caption": caption.as_deref().map(normalize_text),
+            }),
         };
 
         let envelope = json!({
@@ -329,7 +411,12 @@ impl ContextBlock {
 
     /// Estimated token length of this block.
     pub fn estimated_tokens(&self) -> usize {
-        estimate_tokens(self.byte_len())
+        match &self.payload {
+            BlockPayload::Media {
+                estimated_tokens, ..
+            } => *estimated_tokens,
+            _ => estimate_tokens(self.byte_len()),
+        }
     }
 }
 

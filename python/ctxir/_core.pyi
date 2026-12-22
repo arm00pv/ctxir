@@ -6,7 +6,8 @@ StratumName = Literal["pinned_prefix", "tool_set", "memory_slice", "turn", "ephe
 RoleName = Literal["system", "user", "assistant", "tool"]
 MemoryOrderingName = Literal["preserve_order", "sort_by_id"]
 LintSeverityName = Literal["info", "warning", "error"]
-ProviderName = Literal["openai", "anthropic", "gemini", "vllm"]
+ProviderName = Literal["openai", "openai_responses", "anthropic", "gemini", "vllm"]
+MediaKindName = Literal["image", "audio"]
 ModelTierName = Literal["fast", "balanced", "frontier"]
 TokenizerProfileName = Literal[
     "bytes_div4",
@@ -532,6 +533,16 @@ class ContextFrame:
     ) -> ContextFrame: ...
     def with_ephemeral(self, id: str, text: str) -> ContextFrame: ...
     def upsert_ephemeral(self, id: str, text: str) -> ContextFrame: ...
+    def with_media(
+        self,
+        id: str,
+        media_kind: MediaKindName,
+        mime_type: str,
+        uri: str,
+        stratum: StratumName = "memory_slice",
+        caption: str | None = None,
+        estimated_tokens: int | None = None,
+    ) -> ContextFrame: ...
     def fork(self) -> ContextFrame: ...
     def fork_through(self, max_stratum: StratumName) -> ContextFrame: ...
     def ordered_block_ids(self) -> list[str]: ...
