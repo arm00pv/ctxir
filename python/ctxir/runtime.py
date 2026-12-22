@@ -8,6 +8,7 @@ with zero mandatory third-party HTTP dependencies.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import time
@@ -31,6 +32,7 @@ from ctxir._core import (
     StepOutcome,
     TaskSignals,
 )
+from ctxir.telemetry import TraceRecorder
 
 
 @dataclass(frozen=True)
@@ -138,6 +140,7 @@ class ProviderResponse:
     raw: dict[str, Any]
     request_url: str
     request_headers: dict[str, str]
+    ttft_ms: int | None = None
 
 
 class HttpTransport(Protocol):
@@ -150,6 +153,36 @@ class HttpTransport(Protocol):
         body: bytes,
         timeout_secs: float,
     ) -> tuple[int, dict[str, Any]]: ...
+
+
+class AsyncHttpTransport(Protocol):
+    """Minimal pluggable async HTTP transport protocol."""
+
+    async def post_json(
+        self,
+        url: str,
+        headers: dict[str, str],
+        body: bytes,
+        timeout_secs: float,
+    ) -> tuple[int, dict[str, Any]]: ...
+
+
+class AsyncStdlibHttpTransport:
+    """Zero-dependency async HTTP transport delegating to `StdlibHttpTransport` via `asyncio.to_thread`."""
+
+    def __init__(self, inner: HttpTransport | None = None) -> None:
+        self._inner = inner if inner is not None else StdlibHttpTransport()
+
+    async def post_json(
+        self,
+        url: str,
+        headers: dict[str, str],
+        body: bytes,
+        timeout_secs: float,
+    ) -> tuple[int, dict[str, Any]]:
+        return await asyncio.to_thread(
+            self._inner.post_json, url, headers, body, timeout_secs
+        )
 
 
 class StdlibHttpTransport:
@@ -324,6 +357,128 @@ def execute_compiled(
     )
 
 
+async def async_execute_compiled(
+    compiled: CompiledRequest,
+    endpoint: ProviderEndpoint,
+    transport: AsyncHttpTransport | None = None,
+) -> ProviderResponse:
+    """Async counterpart to [`execute_compiled`]."""
+    tx = transport if transport is not None else AsyncStdlibHttpTransport()
+    url, headers, body = build_wire_request(compiled, endpoint)
+    t0 = time.perf_counter()
+    status, raw = await tx.post_json(url, headers, body, endpoint.timeout_secs)
+    latency_ms = int((time.perf_counter() - t0) * 1000)
+    return parse_provider_response(
+        compiled,
+        raw,
+        latency_ms=latency_ms,
+        status_code=status,
+        request_url=url,
+        request_headers=headers,
+    )
+
+
+def execute_compiled_stream(
+    compiled: CompiledRequest,
+    endpoint: ProviderEndpoint,
+    *,
+    on_delta: Callable[[str], None] | None = None,
+    transport: HttpTransport | None = None,
+) -> ProviderResponse:
+    """Execute a compiled OpenAI/vLLM/Ollama request with SSE streaming (`stream: true`)
+    to measure exact Time-To-First-Token (`ttft_ms`) alongside total `latency_ms`.
+
+    If a custom non-stdlib `transport` (e.g. `MockHttpTransport`) is passed, falls back to
+    single-shot `execute_compiled` and sets `ttft_ms = latency_ms` for deterministic tests.
+    """
+    if transport is not None and not isinstance(transport, StdlibHttpTransport):
+        resp = execute_compiled(compiled, endpoint, transport=transport)
+        if on_delta is not None and resp.text:
+            on_delta(resp.text)
+        return ProviderResponse(
+            provider=resp.provider,
+            model=resp.model,
+            text=resp.text,
+            input_tokens=resp.input_tokens,
+            cached_tokens=resp.cached_tokens,
+            output_tokens=resp.output_tokens,
+            latency_ms=resp.latency_ms,
+            status_code=resp.status_code,
+            raw=resp.raw,
+            request_url=resp.request_url,
+            request_headers=resp.request_headers,
+            ttft_ms=resp.latency_ms,
+        )
+
+    url, headers, raw_body = build_wire_request(compiled, endpoint)
+    payload_dict = json.loads(raw_body.decode("utf-8"))
+    payload_dict["stream"] = True
+    if compiled.provider in ("openai", "vllm"):
+        payload_dict["stream_options"] = {"include_usage": True}
+    stream_body = json.dumps(payload_dict, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+    req = urllib.request.Request(url, data=stream_body, headers=headers, method="POST")
+    t0 = time.perf_counter()
+    ttft_ms: int | None = None
+    chunks: list[str] = []
+    usage: dict[str, Any] = {}
+    status = 200
+
+    try:
+        with urllib.request.urlopen(req, timeout=endpoint.timeout_secs) as resp:
+            status = int(getattr(resp, "status", 200))
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line or not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if data_str == "[DONE]":
+                    break
+                try:
+                    ev = json.loads(data_str)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(ev.get("usage"), dict):
+                    usage = ev["usage"]
+                choices = ev.get("choices") or []
+                if choices:
+                    delta = choices[0].get("delta") or {}
+                    piece = delta.get("content")
+                    if piece:
+                        if ttft_ms is None:
+                            ttft_ms = int((time.perf_counter() - t0) * 1000)
+                        chunks.append(str(piece))
+                        if on_delta is not None:
+                            on_delta(str(piece))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"HTTP {exc.code} from {url}: {detail}") from exc
+
+    latency_ms = int((time.perf_counter() - t0) * 1000)
+    if ttft_ms is None:
+        ttft_ms = latency_ms
+    full_text = "".join(chunks)
+    in_tok = int(usage.get("prompt_tokens", compiled.estimated_tokens))
+    details = usage.get("prompt_tokens_details") or {}
+    cached_tok = int(details.get("cached_tokens", 0))
+    out_tok = int(usage.get("completion_tokens", max(1, len(full_text) // 4)))
+
+    return ProviderResponse(
+        provider=compiled.provider,
+        model=compiled.model,
+        text=full_text,
+        input_tokens=in_tok,
+        cached_tokens=cached_tok,
+        output_tokens=out_tok,
+        latency_ms=latency_ms,
+        status_code=status,
+        raw={"streamed_chunks": len(chunks), "usage": usage},
+        request_url=url,
+        request_headers=headers,
+        ttft_ms=ttft_ms,
+    )
+
+
 @dataclass
 class SessionStepResult:
     """Full audit record of one end-to-end `AdaptiveSession.step()` invocation."""
@@ -365,6 +520,8 @@ class AdaptiveSession:
         pricing_for_budget: PricingModel | None = None,
         strict_lint: bool = False,
         kv_capacity_tokens: int = 500_000,
+        stream: bool = False,
+        trace_recorder: TraceRecorder | None = None,
     ) -> None:
         self.frame = frame
         self.router = router
@@ -377,6 +534,8 @@ class AdaptiveSession:
         )
         self.pricing_for_budget = pricing_for_budget or PricingModel.vllm_cluster()
         self.strict_lint = strict_lint
+        self.stream = stream
+        self.trace_recorder = trace_recorder
         self._tier_simulators: dict[str, PrefixCacheSimulator] = {}
         self._last_frame_by_tier: dict[str, ContextFrame] = {}
         self._kv_capacity_tokens = kv_capacity_tokens
@@ -502,7 +661,10 @@ class AdaptiveSession:
                 raise KeyError(f"no ProviderEndpoint configured for provider `{provider}`")
             endpoint = self.endpoints[provider]
 
-            resp = execute_compiled(compiled, endpoint, transport=self.transport)
+            if self.stream and provider in ("openai", "vllm"):
+                resp = execute_compiled_stream(compiled, endpoint, transport=self.transport)
+            else:
+                resp = execute_compiled(compiled, endpoint, transport=self.transport)
             last_response = resp
 
             selected_tier = decision.selected_tier or "fast"
@@ -512,8 +674,9 @@ class AdaptiveSession:
             )
 
             verified = True if verifier is None else bool(verifier(resp.text))
+            ttft_part = f"ttft={resp.ttft_ms}ms, " if resp.ttft_ms is not None else ""
             trace.append(
-                f"5.{attempt + 1}. executed {resp.model}: {resp.latency_ms}ms, "
+                f"5.{attempt + 1}. executed {resp.model}: {ttft_part}{resp.latency_ms}ms, "
                 f"in={resp.input_tokens} (cached~{reported_cached}), out={resp.output_tokens}, "
                 f"verified={verified}"
             )
@@ -529,8 +692,26 @@ class AdaptiveSession:
                 succeeded=verified,
                 error_kind=None if verified else "verification_failed",
             )
-            self.tracker.record_step(outcome)
+            state_after = self.tracker.record_step(outcome)
             self._last_warm_tier = selected_tier
+            if self.trace_recorder is not None:
+                self.trace_recorder.record(
+                    "session_step",
+                    model=resp.model,
+                    provider=provider,
+                    tier=selected_tier,
+                    action=decision.action,
+                    stable_prefix_hash=working.stable_prefix_hash(),
+                    input_tokens=resp.input_tokens,
+                    cached_tokens=reported_cached,
+                    output_tokens=resp.output_tokens,
+                    ttft_ms=resp.ttft_ms,
+                    latency_ms=resp.latency_ms,
+                    cost_usd=decision.estimated_cost_usd,
+                    budget_pressure=state_after.budget_pressure,
+                    verified=verified,
+                    attributes={"turn_id": turn_id, "attempt": attempt + 1},
+                )
 
             if verified or not auto_retry_on_verify_fail or attempt >= 1:
                 break
@@ -559,15 +740,42 @@ class AdaptiveSession:
         return result
 
 
+class AsyncAdaptiveSession:
+    """Async wrapper around [`AdaptiveSession`] for `asyncio` agent pipelines."""
+
+    def __init__(self, inner: AdaptiveSession) -> None:
+        self._inner = inner
+
+    @property
+    def frame(self) -> ContextFrame:
+        return self._inner.frame
+
+    @property
+    def tracker(self) -> ExecutionTracker:
+        return self._inner.tracker
+
+    @property
+    def step_log(self) -> list[SessionStepResult]:
+        return self._inner.step_log
+
+    async def step(self, turn_id: str, user_message: str, **kwargs: Any) -> SessionStepResult:
+        return await asyncio.to_thread(self._inner.step, turn_id, user_message, **kwargs)
+
+
 __all__: Sequence[str] = [
     "AdaptiveSession",
+    "AsyncAdaptiveSession",
+    "AsyncHttpTransport",
+    "AsyncStdlibHttpTransport",
     "HttpTransport",
     "MockHttpTransport",
     "ProviderEndpoint",
     "ProviderResponse",
     "SessionStepResult",
     "StdlibHttpTransport",
+    "async_execute_compiled",
     "build_wire_request",
     "execute_compiled",
+    "execute_compiled_stream",
     "parse_provider_response",
 ]

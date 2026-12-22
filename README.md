@@ -27,6 +27,7 @@ Modern inference engines save 50–90% on GPU prefill compute and API costs by r
 - **Phase 5 (Done):** Typed execution budgets (`ExecutionBudget`, `ExecutionTracker`, `ExecutionState`, `StepOutcome`) and adaptive decision-model escalation (`EscalationRouter`, `ModelCandidate`, `TaskSignals`, `EscalationPolicy`, `RoutingDecision`) with warm-cache hysteresis, budget-pressure de-escalation, and live local Ollama support.
 - **Phase 6 (Done):** Serializable IR snapshots (`to_json()`, `from_json()`), calibrated & pluggable tokenizers (`TokenizerProfile`, `TokenCounter`, Python `tiktoken`/callable hook), and CI-ready CLI (`ctxir-cli` Rust binary & `ctxir` / `python -m ctxir` Python CLI).
 - **Phase 7 (Done):** Live provider runtime adapters (`ProviderEndpoint`, `execute_compiled`, `StdlibHttpTransport`, `MockHttpTransport`), full-stack `AdaptiveSession` runner (auto-lint, auto-compact, forward warm-cache prediction, auto-escalation retry), release wheel workflow, and persistent engineering research notes ([docs/RESEARCH_NOTES.md](docs/RESEARCH_NOTES.md)).
+- **Phase 8 (Done):** Streaming SSE TTFT measurement (`execute_compiled_stream`), async runtime (`AsyncAdaptiveSession`, `async_execute_compiled`), multi-agent parallel fan-out (`fan_out_subagents`, `async_fan_out_subagents`), structured JSONL trace telemetry (`TraceRecorder`), and live head-to-head TTFT benchmark (measured **59.2% real TTFT reduction** on native Ollama `lfm3-omni`).
 
 ## Quickstart
 
@@ -50,6 +51,7 @@ uv pip install maturin pytest
 # Optional: run Phase 5 or Phase 7 live against native local Ollama (http://127.0.0.1:11434)
 .venv/bin/python examples/phase5_adaptive_escalation_demo.py --live-ollama
 .venv/bin/python examples/phase7_live_session_demo.py --live-ollama --force-first-retry
+.venv/bin/python examples/phase8_live_effectiveness_benchmark.py --live-ollama
 # CLI (lint, diff, sim, compile, tokens)
 .venv/bin/ctxir --help
 ```

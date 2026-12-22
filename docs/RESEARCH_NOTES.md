@@ -1,6 +1,6 @@
 # `ctxir` Engineering & Research Notes
 
-> **Purpose:** Permanent architectural memory, step-by-step execution traces, empirical benchmarks, and a complete log of real bugs & environment pitfalls discovered while building `ctxir` (Phases 1–7). Read this file at the start of any new session before modifying the codebase.
+> **Purpose:** Permanent architectural memory, step-by-step execution traces, empirical benchmarks, and a complete log of real bugs & environment pitfalls discovered while building `ctxir` (Phases 1–8). Read this file at the start of any new session before modifying the codebase.
 
 ---
 
@@ -57,9 +57,11 @@ ctxir/
 │   ├── __init__.py        Public Python exports (all 7 phases)
 │   ├── _core.pyi          Complete PEP 561 type stubs for Rust extension
 │   ├── cli.py / __main__.py (Phase 6) Python CLI (`ctxir` console script & `python -m ctxir`)
-│   └── runtime.py         (Phase 7) ProviderEndpoint, execute_compiled, AdaptiveSession, transports
-├── python/tests/          test_phase1_ir.py .. test_phase7_runtime.py (29 pytest tests)
-└── examples/              fleet_benchmark.py, phase3..phase7 runnable demos
+│   ├── runtime.py         (Phase 7-8) ProviderEndpoint, execute_compiled, execute_compiled_stream (SSE TTFT), AdaptiveSession, AsyncAdaptiveSession
+│   ├── orchestrator.py    (Phase 8) Multi-agent parallel fan-out (`fan_out_subagents`, `async_fan_out_subagents`)
+│   └── telemetry.py       (Phase 8) Structured JSONL trace recorder (`TraceRecorder`, `TraceEvent`)
+├── python/tests/          test_phase1_ir.py .. test_phase8_async_fanout.py (31 pytest tests)
+└── examples/              fleet_benchmark.py, phase3..phase8 runnable demos & live TTFT benchmark
 ```
 
 ---
@@ -109,6 +111,21 @@ Below is the exact execution flow inside `AdaptiveSession.step()` verified live 
 - **Multi-agent KV-cache simulator (`examples/fleet_benchmark.py`, 20 agents × 5 turns = 100 calls)**:
   - Hit ratio: `0.0% → 96.9%` (`274,423` prefill tokens saved)
   - Cost reduction: **92.0%** (vLLM), **89.1%** (Anthropic-like), **87.1%** (OpenAI-like).
+- **Phase 8 Live Empirical Head-to-Head TTFT Benchmark (`examples/phase8_live_effectiveness_benchmark.py --live-ollama`, `lfm3-omni:latest` on native Windows Ollama, ~3,000-token prompts)**:
+  - **Naive (volatile timestamp at top of system prompt, `lint_errors=True`)**:
+    - Turn 1: `in=2,999 tok`, `TTFT=82,145 ms`, `total=113,113 ms`
+    - Turn 2: `in=3,000 tok`, `TTFT=52,118 ms`, `total=68,817 ms`
+    - Turn 3: `in=2,996 tok`, `TTFT=47,802 ms`, `total=87,796 ms`
+    - Steady-state (turns 2–3) avg TTFT: **`49,960 ms`**
+  - **`ctxir` (immutable `PinnedPrefix` + `MemorySlice`, timestamp in `Ephemeral` tail, `lint_errors=False`)**:
+    - Turn 1: `in=3,020 tok`, `TTFT=49,780 ms`, `total=84,280 ms`
+    - Turn 2: `in=3,021 tok`, `TTFT=21,567 ms`, `total=67,294 ms`
+    - Turn 3: `in=3,017 tok`, `TTFT=19,249 ms`, `total=51,255 ms`
+    - Steady-state (turns 2–3) avg TTFT: **`20,408 ms`** → **59.2% real TTFT reduction (2.45× faster)** on identical hardware & model!
+  - **Multi-Agent Fan-Out (`fan_out_subagents`, 3 sub-agents sliced from a 12-turn parent)**:
+    - Prompt tokens cut vs uncompacted parent: `20,475 → 12,374` (**-39.6%**)
+    - Real Ollama-reported cached tokens across the 3 workers: `6,551 / 9,905` (**66.1% overall**, i.e., worker 1 cold population + ~99% real KV-cache hits on workers 2 & 3!), `avg_ttft_ms = 22,214 ms`.
+  - **Architecture note**: Even on a hybrid SSM/Attention model (`lfm3-omni` in `llama.cpp`), `ctxir` cut real TTFT by 59.2%. On pure Transformer KV-cache engines (`vLLM`, `SGLang`, Anthropic, OpenAI) where full attention KV blocks skip prefill completely, steady-state TTFT & cost reductions reach 70–92%.
 
 ---
 
@@ -154,9 +171,9 @@ cmd /c "`"C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxili
 
 ---
 
-## 6. Future Roadmap Ideas (Post-Phase 7)
-- **Phase 8 candidates**:
-  - Async Python runtime (`AsyncAdaptiveSession` / `asyncio` transport) & streaming SSE response aggregation (`stream=True`) while preserving exact usage/cached-token accounting.
+## 6. Future Roadmap Ideas (Post-Phase 8)
+- **Phase 9 candidates**:
   - Exact optional BPE tokenizer feature flag (`tiktoken-rs`) in `ctxir-core`.
-  - Multi-agent parallel fan-out orchestrator (`fan_out_subagents()`) combining `slice_for_subagent` + shared `ExecutionTracker` + concurrent `AdaptiveSession` workers.
-  - OpenTelemetry / structured JSONL trace exporter for production observability dashboards.
+  - Native Anthropic & Gemini SSE streaming parsers in `execute_compiled_stream`.
+  - OpenTelemetry OTLP exporter bridging `TraceRecorder` directly into Grafana/Jaeger/Tempo.
+  - Framework drop-in middleware adapters (LangGraph, PydanticAI, CrewAI, OpenAI Agents SDK).

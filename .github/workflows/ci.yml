@@ -39,4 +39,5 @@ jobs:
           python examples/phase4_provider_compilers.py
           python examples/phase5_adaptive_escalation_demo.py
           python examples/phase7_live_session_demo.py
+          python examples/phase8_live_effectiveness_benchmark.py
           ctxir --help
