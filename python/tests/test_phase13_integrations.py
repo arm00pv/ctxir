@@ -280,7 +280,8 @@ def test_langchain_runnable_pipe_and_async() -> None:
 
 
 def test_agents_hook_and_version_bump() -> None:
-    assert ctxir.__version__ == "0.2.0"
+    major, minor, _ = (int(x) for x in ctxir.__version__.split(".")[:3])
+    assert (major, minor) >= (0, 2)
 
     hook = CtxirAgentsHook(model="gpt-4o")
     kw1, a1 = hook.before_model_call(

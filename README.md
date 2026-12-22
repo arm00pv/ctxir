@@ -33,6 +33,7 @@ Modern inference engines save 50–90% on GPU prefill compute and API costs by r
 - **Phase 11 (Done):** Universal protocol coverage (OpenAI Chat, OpenAI Responses `/v1/responses`, Anthropic Claude, Google Gemini, DeepSeek, OpenRouter, Azure OpenAI, Groq, Together, xAI, Ollama/vLLM, and `openai_compatible`), content-hashed multimodal `Media` blocks (`with_media()`), and cross-OS CI matrix (Linux, macOS, Windows).
 - **Phase 12 (Done):** Native AWS Bedrock Converse compiler (`bedrock_converse` with `cachePoint` breakpoints), zero-dependency pure-stdlib AWS SigV4 request signer (`sign_aws_sigv4`, `ProviderEndpoint.bedrock()`), and hardened cross-OS CI & release workflows.
 - **Phase 13 (Done — `v0.2.0`):** Zero-dependency drop-in SDK & framework adapters (`wrap_openai_client`, `wrap_anthropic_client`, `CtxirLangChainRunnable`, `CtxirAgentsHook`), Node 24 CI/Release upgrades, and `v0.2.0` multi-OS wheel release.
+- **Phase 14 (Done — `v0.3.0`):** Universal Python `abi3-py310` wheels (Python 3.10–3.14+), automated GitHub Release asset publishing on `v*` tags, and zero-dependency pure-Rust `BpeTokenizer` (`.tiktoken` & mergeable-rank tables integrated directly with `ContextFrame.count_tokens()`).
 
 ## Quickstart
 
@@ -62,6 +63,7 @@ uv pip install maturin pytest
 .venv/bin/python examples/phase11_universal_protocols_demo.py --live-cloud
 .venv/bin/python examples/phase12_bedrock_converse_demo.py
 .venv/bin/python examples/phase13_framework_integrations_demo.py
+.venv/bin/python examples/phase14_bpe_abi3_demo.py
 # CLI (lint, diff, sim, compile, tokens)
 .venv/bin/ctxir --help
 ```

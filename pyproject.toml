@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "ctxir"
-version = "0.2.0"
+version = "0.3.0"
 description = "Prefix-cache-safe Context IR and AI pipeline primitives (Rust core with Python bindings)"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -17,6 +17,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
 ]
 
 [project.scripts]
@@ -26,7 +27,7 @@ ctxir = "ctxir.cli:main"
 manifest-path = "crates/ctxir-py/Cargo.toml"
 python-source = "python"
 module-name = "ctxir._core"
-features = ["pyo3/extension-module"]
+features = ["pyo3/extension-module", "pyo3/abi3-py310"]
 
 [tool.pytest.ini_options]
 testpaths = ["python/tests"]

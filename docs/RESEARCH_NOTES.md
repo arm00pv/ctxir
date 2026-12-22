@@ -167,6 +167,7 @@ Below is the exact execution flow inside `AdaptiveSession.step()` verified live 
 | 11 | **GitHub Actions `python` CI job failed on `maturin develop`** | `maturin develop` refuses to run outside an active virtualenv (`Couldn't find a virtualenv or conda environment`), while `actions/setup-python` installs into the runner's base Python. | Use `python -m pip install --no-build-isolation -e .` in `.github/workflows/ci.yml` — works identically on Ubuntu, macOS, and Windows with zero venv path differences. |
 | 12 | **GitHub Actions `macos-latest` runner capacity timeouts in `release.yml`** | Spawning 4 simultaneous `macos-latest` arm64 jobs exhausted runner acquisition quota (3 of 4 timed out at 15m while py3.10 succeeded in 53s). | Limit `release.yml` to 1 job per OS (`ubuntu-latest`, `windows-latest`, `macos-latest`) and keep push CI fast & reliable on `ubuntu-latest` + `windows-latest`. |
 | 13 | **Multi-stage LCEL pipe double-preparation risk (`CtxirLangChainRunnable`)** | Piping `CtxirLangChainRunnable() \| llm \| parser` would run `ContextMiddleware.prepare()` twice if the second `\|` wrapped another `CtxirLangChainRunnable` around the first. | Return a lightweight `_PipedRunnable` when `self.llm` is already bound so `ContextMiddleware.prepare()` executes exactly once per chain `.invoke()` / `.ainvoke()`. |
+| 14 | **Stale `_core.cp313-win_amd64.pyd` shadowed new `abi3` `_core.pyd` on editable upgrade** | CPython's importer prioritizes version-specific `.cp313-win_amd64.pyd` left over from pre-`abi3` `maturin develop` ahead of the universal `_core.pyd`. | Delete stale `python/ctxir/_core.cp*.pyd` (or `_core.cpython-*.so`) whenever migrating a local checkout to `abi3-py310`; verified the resulting single `cp310-abi3` binary loads cleanly on both Python 3.13.1 and Python 3.14.7. |
 
 ---
 
@@ -195,7 +196,7 @@ cmd /c "`"C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxili
 
 ---
 
-## 6. Future Roadmap Ideas (Post-Phase 13 / `v0.2.0`)
-- Exact optional BPE tokenizer feature flag (`tiktoken-rs`) in `ctxir-core`.
+## 6. Future Roadmap Ideas (Post-Phase 14 / `v0.3.0`)
 - Optional `PyPI` trusted publisher (`pypa/gh-action-pypi-publish`) & `crates.io` publish job in `release.yml`.
-- Native Python `abi3` (`abi3-py310`) wheels so a single wheel per OS serves Python 3.10–3.14+ automatically.
+- Native `ctxir-cli` `--tiktoken <path>` flag for exact offline BPE token counts in CI pipelines.
+- Rust-native `ctxir-server` / local reverse proxy sidecar (OpenAI/Anthropic HTTP proxy that auto-heals legacy apps in any language: Node, Go, Java, Ruby, curl).

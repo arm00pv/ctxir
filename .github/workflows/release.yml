@@ -6,6 +6,9 @@ on:
       - "v*"
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build_wheels:
     strategy:
@@ -18,11 +21,16 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - name: Build wheels (single runner per OS)
+      - name: Build universal abi3-py310 wheel
         uses: PyO3/maturin-action@v1
         with:
           command: build
           args: --release --out dist -i python3.12
+      - name: Verify abi3 wheel tag
+        shell: bash
+        run: |
+          ls -la dist/
+          ls dist/*-cp310-abi3-*.whl
       - name: Upload wheel artifact
         uses: actions/upload-artifact@v7
         with:
@@ -43,3 +51,25 @@ jobs:
         with:
           name: sdist
           path: dist/*.tar.gz
+
+  publish_release:
+    needs: [build_wheels, sdist]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish GitHub Release with wheels and sdist
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ls -la dist/
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" dist/* --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" dist/* --title "${GITHUB_REF_NAME}" --generate-notes
+          fi

@@ -1,6 +1,7 @@
 """ctxir: Prefix-cache-safe Context IR and AI pipeline primitives (Rust core)."""
 
 from ctxir._core import (
+    BpeTokenizer,
     BudgetBreach,
     BudgetCheck,
     BudgetLedger,
@@ -92,6 +93,7 @@ __all__ = [
     "AsyncAdaptiveSession",
     "AsyncHttpTransport",
     "AsyncStdlibHttpTransport",
+    "BpeTokenizer",
     "BudgetBreach",
     "BudgetCheck",
     "BudgetLedger",
@@ -171,4 +173,4 @@ __all__ = [
     "wrap_openai_client",
 ]
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"

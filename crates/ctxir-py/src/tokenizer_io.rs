@@ -1,12 +1,13 @@
 use ctxir_core::{
-    block_tokenizable_text, TokenCountReport as CoreTokenCountReport, TokenCounter,
+    block_tokenizable_text, BpeTokenizer as CoreBpeTokenizer,
+    TokenCountReport as CoreTokenCountReport, TokenCounter,
     TokenizerProfile as CoreTokenizerProfile,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyString;
+use pyo3::types::{PyBytes, PyDict, PyString};
 
-use crate::PyContextFrame;
+use crate::{map_err, PyContextFrame};
 
 pub(crate) fn parse_tokenizer_profile(obj: &Bound<'_, PyAny>) -> PyResult<CoreTokenizerProfile> {
     if let Ok(p) = obj.extract::<PyTokenizerProfile>() {
@@ -135,12 +136,139 @@ impl PyTokenCountReport {
     }
 }
 
+#[pyclass(name = "BpeTokenizer", frozen)]
+#[derive(Clone)]
+pub struct PyBpeTokenizer {
+    pub(crate) inner: CoreBpeTokenizer,
+}
+
+#[pymethods]
+impl PyBpeTokenizer {
+    #[staticmethod]
+    #[pyo3(signature = (name, contents, per_block_overhead=4))]
+    fn from_tiktoken_str(
+        name: String,
+        contents: &str,
+        per_block_overhead: usize,
+    ) -> PyResult<Self> {
+        let inner = CoreBpeTokenizer::from_tiktoken_str(name, contents)
+            .map_err(map_err)?
+            .with_per_block_overhead(per_block_overhead);
+        Ok(Self { inner })
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (name, path, per_block_overhead=4))]
+    fn from_tiktoken_file(
+        name: String,
+        path: &str,
+        per_block_overhead: usize,
+    ) -> PyResult<Self> {
+        let inner = CoreBpeTokenizer::from_tiktoken_file(name, path)
+            .map_err(map_err)?
+            .with_per_block_overhead(per_block_overhead);
+        Ok(Self { inner })
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (name, ranks, per_block_overhead=4))]
+    fn from_ranks(
+        name: String,
+        ranks: &Bound<'_, PyAny>,
+        per_block_overhead: usize,
+    ) -> PyResult<Self> {
+        let mut parsed: Vec<(Vec<u8>, u32)> = Vec::new();
+        if let Ok(dict) = ranks.downcast::<PyDict>() {
+            parsed.reserve(dict.len());
+            for (k, v) in dict.iter() {
+                let bytes: Vec<u8> = k.extract().map_err(|_| {
+                    PyValueError::new_err("BPE rank keys must be bytes")
+                })?;
+                let rank: u32 = v.extract().map_err(|_| {
+                    PyValueError::new_err("BPE rank values must be non-negative 32-bit integers")
+                })?;
+                parsed.push((bytes, rank));
+            }
+        } else {
+            parsed = ranks.extract::<Vec<(Vec<u8>, u32)>>().map_err(|_| {
+                PyValueError::new_err(
+                    "ranks must be a dict[bytes, int] or sequence of (bytes, int) pairs",
+                )
+            })?;
+        }
+        let inner = CoreBpeTokenizer::from_ranks(name, parsed)
+            .map_err(map_err)?
+            .with_per_block_overhead(per_block_overhead);
+        Ok(Self { inner })
+    }
+
+    #[getter]
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    #[getter]
+    fn vocab_size(&self) -> usize {
+        self.inner.vocab_size()
+    }
+
+    #[getter]
+    fn per_block_overhead(&self) -> usize {
+        self.inner.per_block_overhead()
+    }
+
+    fn encode(&self, text: &str) -> Vec<u32> {
+        self.inner.encode(text)
+    }
+
+    fn decode<'py>(&self, py: Python<'py>, tokens: Vec<u32>) -> Bound<'py, PyBytes> {
+        let raw = self.inner.decode(&tokens);
+        PyBytes::new(py, &raw)
+    }
+
+    fn decode_utf8(&self, tokens: Vec<u32>) -> String {
+        self.inner.decode_utf8_lossy(&tokens)
+    }
+
+    fn count_text(&self, text: &str) -> usize {
+        self.inner.count_text(text)
+    }
+
+    fn count_frame(&self, frame: &PyContextFrame) -> PyTokenCountReport {
+        PyTokenCountReport {
+            inner: self.inner.count_frame_report(&frame.inner),
+        }
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "BpeTokenizer(name={:?}, vocab_size={})",
+            self.inner.name(),
+            self.inner.vocab_size()
+        )
+    }
+}
+
 pub(crate) fn count_tokens_py(
     frame: &PyContextFrame,
     profile: Option<&Bound<'_, PyAny>>,
     counter: Option<&Bound<'_, PyAny>>,
     per_block_overhead: usize,
 ) -> PyResult<PyTokenCountReport> {
+    if let Some(obj) = counter {
+        if let Ok(bpe) = obj.extract::<PyRef<'_, PyBpeTokenizer>>() {
+            return Ok(PyTokenCountReport {
+                inner: bpe.inner.count_frame_report(&frame.inner),
+            });
+        }
+    }
+    if let Some(obj) = profile {
+        if let Ok(bpe) = obj.extract::<PyRef<'_, PyBpeTokenizer>>() {
+            return Ok(PyTokenCountReport {
+                inner: bpe.inner.count_frame_report(&frame.inner),
+            });
+        }
+    }
     if let Some(callable) = counter {
         if !callable.is_callable() {
             return Err(PyValueError::new_err("counter must be callable"));
@@ -188,5 +316,6 @@ pub(crate) fn count_tokens_py(
 pub fn register_phase6(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTokenizerProfile>()?;
     m.add_class::<PyTokenCountReport>()?;
+    m.add_class::<PyBpeTokenizer>()?;
     Ok(())
 }

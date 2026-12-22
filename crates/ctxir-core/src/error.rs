@@ -23,4 +23,7 @@ pub enum CtxError {
 
     #[error("invalid policy configuration: {0}")]
     InvalidPolicy(String),
+
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
 }

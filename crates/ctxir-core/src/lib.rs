@@ -40,7 +40,8 @@ pub use sim::{
 };
 pub use slice::{slice_for_subagent, SlicePolicy, SliceReport};
 pub use tokenizer::{
-    block_tokenizable_text, count_frame_tokens, TokenCountReport, TokenCounter, TokenizerProfile,
+    block_tokenizable_text, count_frame_tokens, count_frame_tokens_with, BpeTokenizer,
+    TokenCountReport, TokenCounter, TokenizerProfile,
 };
 
 #[cfg(test)]

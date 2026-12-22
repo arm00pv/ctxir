@@ -53,4 +53,5 @@ jobs:
           python examples/phase11_universal_protocols_demo.py
           python examples/phase12_bedrock_converse_demo.py
           python examples/phase13_framework_integrations_demo.py
+          python examples/phase14_bpe_abi3_demo.py
           ctxir --help

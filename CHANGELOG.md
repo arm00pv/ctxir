@@ -2,6 +2,16 @@
 
 All notable changes to `ctxir` are documented in this file.
 
+## [0.3.0] - 2026-12-22
+
+Universal Python `abi3-py310` wheels (Python 3.10–3.14+), automated GitHub Release publishing on version tags, and zero-dependency exact Rust BPE tokenization.
+
+### Added
+- **Phase 14 — Universal `abi3-py310` Wheels, Automated Releases & Native Rust BPE Tokenizer**:
+  - Enabled PyO3 `abi3-py310` limited-API builds so each OS (`ubuntu-latest`, `macos-latest`, `windows-latest`) ships a single universal `cp310-abi3` wheel compatible across Python 3.10, 3.11, 3.12, 3.13, and 3.14+.
+  - Added automated `publish_release` job to `.github/workflows/release.yml` that aggregates all platform `cp310-abi3` wheels + sdist and publishes a GitHub Release with attached assets automatically on every `v*` tag.
+  - Implemented zero-dependency pure-Rust `BpeTokenizer` in `ctxir-core` (and exposed in `ctxir._core` / `ctxir`) with RFC 4648 base64 `.tiktoken` vocabulary parsing (`from_tiktoken_str`, `from_tiktoken_file`), `from_ranks` (compatible with `tiktoken.Encoding._mergeable_ranks`), greedy lowest-rank BPE merging (`encode`, `decode`, `decode_utf8`), and direct `TokenCounter` / `ContextFrame.count_tokens(profile=bpe)` integration.
+
 ## [0.2.0] - 2026-12-22
 
 Universal multi-provider release with zero-dependency SDK & framework drop-in wrappers, AWS Bedrock Converse + SigV4, OpenAI Responses API, multimodal `Media` blocks, and hardened cross-OS CI/release workflows.
