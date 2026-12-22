@@ -1,10 +1,12 @@
 pub mod block;
 pub mod budget;
 pub mod canonical;
+pub mod compile;
 pub mod context;
 pub mod error;
 pub mod hash;
 pub mod lint;
+pub mod mcp;
 pub mod sim;
 pub mod slice;
 
@@ -14,6 +16,7 @@ pub use budget::{
     CompactionResult, CompactionStrategy,
 };
 pub use canonical::{estimate_tokens, normalize_text, to_canonical_json_string};
+pub use compile::{compile_frame, CompileOptions, CompiledRequest, Provider};
 pub use context::{ContextFrame, MemoryOrdering};
 pub use error::CtxError;
 pub use hash::{
@@ -23,6 +26,7 @@ pub use hash::{
 pub use lint::{
     lint_frame, lint_sequence, LintCode, LintFinding, LintReport, LintSeverity, SequenceLintReport,
 };
+pub use mcp::{export_mcp_tools, parse_mcp_tools, parse_mcp_tools_json, McpImportOptions};
 pub use sim::{
     compare_workloads, PrefixCacheSimulator, PricingModel, RequestSimResult, SimulationSummary,
     WorkloadComparison,

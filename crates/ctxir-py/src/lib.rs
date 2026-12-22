@@ -1,8 +1,13 @@
 mod budget_slice;
+mod compile_mcp;
 
 use budget_slice::{
     PyBudgetCheck, PyBudgetPolicy, PyCompactionResult, PyCompactionStrategy, PySlicePolicy,
     PySliceReport,
+};
+use compile_mcp::{
+    extract_compile_options, parse_provider, py_payload_to_json, PyCompiledRequest,
+    PyMcpImportOptions,
 };
 use ctxir_core::{
     compare_workloads as core_compare_workloads, lint_sequence as core_lint_sequence,
@@ -58,7 +63,7 @@ fn parse_memory_ordering(s: &str) -> PyResult<MemoryOrdering> {
     }
 }
 
-fn py_to_json(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
+pub(crate) fn py_to_json(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
     if obj.is_none() {
         return Ok(Value::Null);
     }
@@ -116,7 +121,7 @@ fn py_to_json(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
 #[pyclass(name = "ToolDef", frozen)]
 #[derive(Clone)]
 pub struct PyToolDef {
-    inner: CoreToolDef,
+    pub(crate) inner: CoreToolDef,
 }
 
 #[pymethods]
@@ -429,6 +434,22 @@ impl PyContextFrame {
         Ok(Self { inner: next })
     }
 
+    #[pyo3(signature = (id, mcp_payload, options=None))]
+    fn with_mcp_tools(
+        &self,
+        id: String,
+        mcp_payload: &Bound<'_, PyAny>,
+        options: Option<&PyMcpImportOptions>,
+    ) -> PyResult<Self> {
+        let val = py_payload_to_json(mcp_payload)?;
+        let opts = options.map(|o| o.inner.clone()).unwrap_or_default();
+        let next = self
+            .inner
+            .with_mcp_tools(id, &val, &opts)
+            .map_err(map_err)?;
+        Ok(Self { inner: next })
+    }
+
     #[pyo3(signature = (id, content, provenance=None))]
     fn with_memory_slice(
         &self,
@@ -583,6 +604,18 @@ impl PyContextFrame {
         PySliceReport {
             inner: self.inner.slice_for_subagent(&pol),
         }
+    }
+
+    fn compile(
+        &self,
+        provider: &str,
+        options: &Bound<'_, PyAny>,
+    ) -> PyResult<PyCompiledRequest> {
+        let prov = parse_provider(provider)?;
+        let opts = extract_compile_options(options)?;
+        Ok(PyCompiledRequest {
+            inner: self.inner.compile(prov, &opts),
+        })
     }
 
     fn __len__(&self) -> usize {
@@ -1121,5 +1154,6 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(lint_sequence, m)?)?;
     m.add_function(wrap_pyfunction!(compare_workloads, m)?)?;
     budget_slice::register_phase3(m)?;
+    compile_mcp::register_phase4(m)?;
     Ok(())
 }

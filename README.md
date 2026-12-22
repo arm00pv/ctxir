@@ -23,8 +23,8 @@ Modern inference engines save 50–90% on GPU prefill compute and API costs by r
 - **Phase 1 (Done):** Core Rust Context IR (`ctxir-core`), canonical JSON/tool serialization, BLAKE3 cumulative prefix-hash chains, divergence diagnostics, and PyO3 Python bindings (`ctxir`).
 - **Phase 2 (Done):** Static & sequence cache-bust linter (`lint()`, `lint_sequence()`) and multi-agent LRU KV-cache simulator (`PrefixCacheSimulator`, `compare_workloads()`, `PricingModel`) with runnable cost benchmarks.
 - **Phase 3 (Done):** Token/dollar budget enforcement (`BudgetPolicy`, `BudgetLedger`), prefix-cache-aware compaction policies (`CheckpointBatch`, `SummarizeOldestTurns`, `TruncateToolOutputs`, `PruneMemoryThenTurns`), and sub-agent context slicing (`SlicePolicy`, `slice_for_subagent()`).
-- **Phase 4 (Next):** Provider & MCP compilers (OpenAI, Anthropic, Gemini, vLLM/OpenAI-compatible).
-- **Phase 5:** Typed execution budgets & adaptive decision-model escalation.
+- **Phase 4 (Done):** Provider & MCP compilers (`parse_mcp_tools()`, `with_mcp_tools()`, `compile()`, `CompileOptions`) targeting OpenAI, Anthropic (with explicit `cache_control` breakpoints), Gemini, and vLLM/`llm-d` (with KV-cache affinity routing headers).
+- **Phase 5 (Next):** Typed execution budgets & adaptive decision-model escalation.
 
 ## Quickstart
 
@@ -42,4 +42,5 @@ uv pip install maturin pytest
 .venv/bin/pytest -v
 .venv/bin/python examples/fleet_benchmark.py
 .venv/bin/python examples/phase3_budget_slice_demo.py
+.venv/bin/python examples/phase4_provider_compilers.py
 ```

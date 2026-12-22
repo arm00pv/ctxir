@@ -8,8 +8,10 @@ use crate::budget::{
     check_budget, compact_frame, BudgetCheck, BudgetPolicy, CompactionResult, CompactionStrategy,
 };
 use crate::canonical::{estimate_tokens, to_canonical_json_string};
+use crate::compile::{compile_frame, CompileOptions, CompiledRequest, Provider};
 use crate::error::CtxError;
 use crate::hash::{compare_prefix_chains, compute_prefix_chain, PrefixEntry, PrefixMatch};
+use crate::mcp::{parse_mcp_tools, McpImportOptions};
 use crate::sim::PricingModel;
 use crate::slice::{slice_for_subagent, SlicePolicy, SliceReport};
 
@@ -109,6 +111,17 @@ impl ContextFrame {
         tools: Vec<ToolDef>,
     ) -> Result<Self, CtxError> {
         self.with_block(ContextBlock::tool_set(id, tools)?)
+    }
+
+    /// Ingest an MCP `tools/list` JSON payload directly into a canonical [`Stratum::ToolSet`] block.
+    pub fn with_mcp_tools(
+        &self,
+        id: impl Into<String>,
+        mcp_payload: &Value,
+        options: &McpImportOptions,
+    ) -> Result<Self, CtxError> {
+        let tools = parse_mcp_tools(mcp_payload, options)?;
+        self.with_tool_set(id, tools)
     }
 
     pub fn with_memory_slice(
@@ -298,6 +311,11 @@ impl ContextFrame {
     /// Slice this frame for a lightweight sub-agent while preserving shared KV-cache prefixes.
     pub fn slice_for_subagent(&self, policy: &SlicePolicy) -> SliceReport {
         slice_for_subagent(self, policy)
+    }
+
+    /// Compile this frame into a deterministic, prefix-cache-safe provider wire request.
+    pub fn compile(&self, provider: Provider, options: &CompileOptions) -> CompiledRequest {
+        compile_frame(self, provider, options)
     }
 
     /// Validate internal invariants (for deserialized frames).
