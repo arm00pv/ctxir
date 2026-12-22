@@ -10,6 +10,7 @@ protection simply by pointing their `BASE_URL` at `http://127.0.0.1:8787`.
 from __future__ import annotations
 
 import json
+import os
 import threading
 import urllib.error
 import urllib.request
@@ -59,6 +60,32 @@ class ProxyConfig:
     max_body_bytes: int = 20 * 1024 * 1024
     trace_recorder: TraceRecorder | None = None
 
+    @classmethod
+    def from_env(cls, **overrides: Any) -> ProxyConfig:
+        """Build a [`ProxyConfig`] reading container-friendly `CTXIR_*` environment variables."""
+        env_port = os.environ.get("CTXIR_PORT")
+        env_strict = os.environ.get("CTXIR_STRICT_LINT", "").strip().lower() in ("1", "true", "yes")
+        env_no_extract = os.environ.get("CTXIR_NO_EXTRACT_VOLATILE", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        env_trace = os.environ.get("CTXIR_TRACE_JSONL") or None
+        recorder = TraceRecorder(jsonl_path=env_trace) if env_trace else None
+        base_kwargs: dict[str, Any] = {
+            "upstream_base_url": os.environ.get("CTXIR_UPSTREAM", "http://127.0.0.1:11434"),
+            "host": os.environ.get("CTXIR_HOST", "127.0.0.1"),
+            "port": int(env_port) if env_port else 8787,
+            "extract_volatile_ephemerals": not env_no_extract,
+            "strict_lint": env_strict,
+            "anthropic_cache_ttl": os.environ.get("CTXIR_ANTHROPIC_TTL") or None,
+            "trace_recorder": recorder,
+        }
+        for key, value in overrides.items():
+            if value is not None:
+                base_kwargs[key] = value
+        return cls(**base_kwargs)
+
 
 @dataclass
 class ProxyMetrics:
@@ -72,10 +99,11 @@ class ProxyMetrics:
     _sim_hit_sum: float = 0.0
     _sim_hit_count: int = 0
     _unique_prefixes: set[str] = field(default_factory=set)
+    _protocol_counts: dict[str, int] = field(default_factory=dict)
     last_stable_prefix_hash: str | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
-    def record_healed(self, audit: MiddlewareAudit) -> None:
+    def record_healed(self, audit: MiddlewareAudit, *, protocol: str | None = None) -> None:
         with self._lock:
             self.requests_total += 1
             if audit.extracted_volatile_lines:
@@ -83,6 +111,8 @@ class ProxyMetrics:
                 self.volatile_lines_extracted += len(audit.extracted_volatile_lines)
             self._sim_hit_sum += audit.simulated_cache_hit_ratio
             self._sim_hit_count += 1
+            proto = protocol or audit.compiled.provider
+            self._protocol_counts[proto] = self._protocol_counts.get(proto, 0) + 1
             sp = audit.frame.stable_prefix_hash()
             if sp:
                 self._unique_prefixes.add(sp)
@@ -111,8 +141,42 @@ class ProxyMetrics:
                 "volatile_lines_extracted": self.volatile_lines_extracted,
                 "avg_simulated_cache_hit_ratio": round(avg_hit, 6),
                 "unique_stable_prefixes": len(self._unique_prefixes),
+                "requests_by_protocol": dict(sorted(self._protocol_counts.items())),
                 "last_stable_prefix_hash": self.last_stable_prefix_hash,
             }
+
+    def to_prometheus(self) -> str:
+        """Render live proxy metrics in Prometheus 0.0.4 text exposition format."""
+        snap = self.snapshot()
+        lines = [
+            "# HELP ctxir_proxy_requests_total Total HTTP requests handled by ctxir proxy.",
+            "# TYPE ctxir_proxy_requests_total counter",
+            f"ctxir_proxy_requests_total {snap['requests_total']}",
+            "# HELP ctxir_proxy_healed_requests_total Requests with volatile lines auto-healed out of system prompts.",
+            "# TYPE ctxir_proxy_healed_requests_total counter",
+            f"ctxir_proxy_healed_requests_total {snap['healed_requests']}",
+            "# HELP ctxir_proxy_passthrough_requests_total Requests forwarded without context rewriting.",
+            "# TYPE ctxir_proxy_passthrough_requests_total counter",
+            f"ctxir_proxy_passthrough_requests_total {snap['passthrough_requests']}",
+            "# HELP ctxir_proxy_error_requests_total Requests that failed validation or upstream forwarding.",
+            "# TYPE ctxir_proxy_error_requests_total counter",
+            f"ctxir_proxy_error_requests_total {snap['error_requests']}",
+            "# HELP ctxir_proxy_volatile_lines_extracted_total Volatile timestamp/request-id lines moved to Ephemeral stratum.",
+            "# TYPE ctxir_proxy_volatile_lines_extracted_total counter",
+            f"ctxir_proxy_volatile_lines_extracted_total {snap['volatile_lines_extracted']}",
+            "# HELP ctxir_proxy_avg_simulated_cache_hit_ratio Rolling average simulated KV-cache prefix hit ratio (0.0-1.0).",
+            "# TYPE ctxir_proxy_avg_simulated_cache_hit_ratio gauge",
+            f"ctxir_proxy_avg_simulated_cache_hit_ratio {snap['avg_simulated_cache_hit_ratio']}",
+            "# HELP ctxir_proxy_unique_stable_prefixes Distinct stable prefix BLAKE3 hashes observed.",
+            "# TYPE ctxir_proxy_unique_stable_prefixes gauge",
+            f"ctxir_proxy_unique_stable_prefixes {snap['unique_stable_prefixes']}",
+            "# HELP ctxir_proxy_requests_by_protocol_total Processed LLM requests labeled by wire protocol.",
+            "# TYPE ctxir_proxy_requests_by_protocol_total counter",
+        ]
+        for proto, count in snap["requests_by_protocol"].items():
+            safe_proto = str(proto).replace("\\", "\\\\").replace('"', '\\"')
+            lines.append(f'ctxir_proxy_requests_by_protocol_total{{protocol="{safe_proto}"}} {count}')
+        return "\n".join(lines) + "\n"
 
 
 def _detect_route_protocol(path: str) -> str | None:
@@ -276,6 +340,16 @@ def _build_handler_class(
                 self._send_json(200, metrics.snapshot())
                 return
 
+            if method == "GET" and self.path.split("?", 1)[0] == "/metrics/prometheus":
+                raw = metrics.to_prometheus().encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+
             content_length = int(self.headers.get("Content-Length") or "0")
             if content_length > config.max_body_bytes:
                 metrics.record_error()
@@ -319,7 +393,7 @@ def _build_handler_class(
                             # Preserve client-supplied header if already present
                             if not any(existing.lower() == hk.lower() for existing in forward_headers):
                                 forward_headers[hk] = hv
-                        metrics.record_healed(audit)
+                        metrics.record_healed(audit, protocol=_detect_route_protocol(self.path))
                         if config.trace_recorder is not None:
                             config.trace_recorder.record(
                                 "proxy_request",

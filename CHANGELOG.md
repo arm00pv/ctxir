@@ -2,6 +2,17 @@
 
 All notable changes to `ctxir` are documented in this file.
 
+## [0.5.0] - 2026-12-22
+
+Production observability & sidecar packaging release: Prometheus `/metrics/prometheus` exposition, automated `cargo audit` CI security gate, and hardened multi-stage `Dockerfile` + Compose stack.
+
+### Added
+- **Phase 16 — Prometheus Exposition, Sidecar Packaging & Automated Security CI**:
+  - Added Prometheus 0.0.4 text exposition endpoint (`GET /metrics/prometheus`) and `ProxyMetrics.to_prometheus()` with per-protocol labeled counters (`ctxir_proxy_requests_by_protocol_total{protocol="openai|openai_responses|anthropic"}`), healed-request counters, extracted volatile-line counters, and rolling simulated KV-cache hit-ratio gauge.
+  - Added container-friendly `ProxyConfig.from_env()` reading `CTXIR_HOST`, `CTXIR_PORT`, `CTXIR_UPSTREAM`, `CTXIR_ANTHROPIC_TTL`, `CTXIR_STRICT_LINT`, and `CTXIR_TRACE_JSONL` in `ctxir proxy`.
+  - Added multi-stage non-root `Dockerfile`, `.dockerignore`, and `deploy/docker-compose.yml` with built-in `/health` `HEALTHCHECK` and Prometheus scrape labels.
+  - Added automated `security_audit` job to `.github/workflows/ci.yml` running `cargo audit --deny warnings` (RUSTSEC database check) and verifying zero third-party Python runtime dependencies on every push and PR.
+
 ## [0.4.0] - 2026-12-22
 
 Language-agnostic local HTTP reverse-proxy sidecar (`ctxir proxy`), CLI exact BPE `--tiktoken` support, and hardened security-audited dependency floors.

@@ -1,0 +1,24 @@
+# Sidecar deployment example for `ctxir proxy` with Prometheus scrape annotations.
+# Usage:
+#   CTXIR_UPSTREAM=https://api.openai.com docker compose -f deploy/docker-compose.yml up --build
+
+services:
+  ctxir-proxy:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: ctxir-proxy:0.5.0
+    ports:
+      - "${CTXIR_PORT:-8787}:8787"
+    environment:
+      CTXIR_HOST: "0.0.0.0"
+      CTXIR_PORT: "8787"
+      CTXIR_UPSTREAM: "${CTXIR_UPSTREAM:-http://host.docker.internal:11434}"
+      CTXIR_ANTHROPIC_TTL: "${CTXIR_ANTHROPIC_TTL:-}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+    labels:
+      prometheus.io/scrape: "true"
+      prometheus.io/port: "8787"
+      prometheus.io/path: "/metrics/prometheus"

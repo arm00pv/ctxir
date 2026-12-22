@@ -106,7 +106,8 @@ def _http_json(
 
 
 def test_proxy_heals_openai_chat_responses_anthropic_and_sse() -> None:
-    assert ctxir.__version__ == "0.4.0"
+    major, minor, _ = (int(x) for x in ctxir.__version__.split(".")[:3])
+    assert (major, minor) >= (0, 4)
 
     upstream, recorded, upstream_url = _start_mock_upstream()
     recorder = TraceRecorder()
@@ -123,7 +124,7 @@ def test_proxy_heals_openai_chat_responses_anthropic_and_sse() -> None:
             st, _, health = _http_json(f"{proxy.base_url}/health")
             assert st == 200
             assert health["status"] == "ok"
-            assert health["version"] == "0.4.0"
+            assert health["version"] == ctxir.__version__
 
             # 2. OpenAI /v1/chat/completions auto-heal + canonical tools + preserve extra params
             tools_unsorted = [

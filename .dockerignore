@@ -1,0 +1,13 @@
+.git
+.github
+.venv
+.pytest_cache
+__pycache__
+*.pyc
+*.pyo
+*.pdb
+target/
+dist/
+*.egg-info
+.vscode/
+.idea/

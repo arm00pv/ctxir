@@ -198,7 +198,7 @@ cmd /c "`"C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxili
 
 ---
 
-## 6. Future Roadmap Ideas (Post-Phase 15 / `v0.4.0`)
+## 6. Future Roadmap Ideas (Post-Phase 16 / `v0.5.0`)
 - Optional `PyPI` trusted publisher (`pypa/gh-action-pypi-publish`) & `crates.io` publish job in `release.yml`.
 - Native Rust `ctxir-proxy` binary (for ultra-low-overhead Kubernetes/Docker sidecar deployments without Python).
-- Prometheus `/metrics/prometheus` exposition format and Grafana dashboard template for fleet KV-cache observability.
+- Pre-built Grafana JSON dashboard & Kubernetes Helm chart for fleet KV-cache observability.

@@ -112,22 +112,32 @@ def main(argv: Sequence[str] | None = None) -> int:
         "proxy",
         help="Run a local prefix-cache auto-healing HTTP reverse proxy (OpenAI/Anthropic)",
     )
-    p_proxy.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
-    p_proxy.add_argument("--port", type=int, default=8787, help="Bind port (default: 8787)")
+    p_proxy.add_argument(
+        "--host",
+        default=None,
+        help="Bind host (env: CTXIR_HOST, default: 127.0.0.1)",
+    )
+    p_proxy.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="Bind port (env: CTXIR_PORT, default: 8787)",
+    )
     p_proxy.add_argument(
         "--upstream",
-        default="http://127.0.0.1:11434",
-        help="Upstream provider base URL (default: http://127.0.0.1:11434)",
+        default=None,
+        help="Upstream provider base URL (env: CTXIR_UPSTREAM, default: http://127.0.0.1:11434)",
     )
     p_proxy.add_argument(
         "--anthropic-ttl",
         choices=["5m", "1h"],
         default=None,
-        help="Optional Anthropic prompt-cache TTL (5m or 1h)",
+        help="Optional Anthropic prompt-cache TTL (env: CTXIR_ANTHROPIC_TTL, 5m or 1h)",
     )
     p_proxy.add_argument(
         "--strict-lint",
         action="store_true",
+        default=None,
         help="Reject requests with lint errors (HTTP 422) instead of forwarding",
     )
     p_proxy.add_argument(
@@ -138,7 +148,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_proxy.add_argument(
         "--trace-jsonl",
         default=None,
-        help="Optional JSONL path to record structured proxy telemetry events",
+        help="Optional JSONL path to record structured proxy telemetry events (env: CTXIR_TRACE_JSONL)",
     )
 
     args = parser.parse_args(argv)
@@ -322,19 +332,20 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "proxy":
         recorder = TraceRecorder(jsonl_path=args.trace_jsonl) if args.trace_jsonl else None
-        cfg = ProxyConfig(
+        cfg = ProxyConfig.from_env(
             upstream_base_url=args.upstream,
             host=args.host,
             port=args.port,
-            extract_volatile_ephemerals=not args.no_extract_volatile,
-            strict_lint=args.strict_lint,
+            extract_volatile_ephemerals=False if args.no_extract_volatile else None,
+            strict_lint=True if args.strict_lint else None,
             anthropic_cache_ttl=args.anthropic_ttl,
             trace_recorder=recorder,
         )
         server = CtxirProxyServer(cfg)
         print(
             f"ctxir proxy listening on {server.base_url} -> upstream {cfg.upstream_base_url} "
-            f"(health: {server.base_url}/health, metrics: {server.base_url}/metrics)",
+            f"(health: {server.base_url}/health, metrics: {server.base_url}/metrics, "
+            f"prometheus: {server.base_url}/metrics/prometheus)",
             flush=True,
         )
         try:

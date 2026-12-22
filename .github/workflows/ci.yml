@@ -55,4 +55,21 @@ jobs:
           python examples/phase13_framework_integrations_demo.py
           python examples/phase14_bpe_abi3_demo.py
           python examples/phase15_proxy_sidecar_demo.py
+          python examples/phase16_prometheus_observability_demo.py
           ctxir --help
+
+  security_audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - name: Rust RUSTSEC vulnerability audit
+        run: cargo audit --deny warnings
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Verify zero third-party Python runtime dependencies
+        run: |
+          python -c "import tomllib; data = tomllib.load(open('pyproject.toml', 'rb')); deps = data.get('project', {}).get('dependencies', []); assert deps == [], f'Unexpected runtime deps: {deps}'; print('Python runtime dependencies: 0 (verified)')"

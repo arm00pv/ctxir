@@ -35,6 +35,7 @@ Modern inference engines save 50–90% on GPU prefill compute and API costs by r
 - **Phase 13 (Done — `v0.2.0`):** Zero-dependency drop-in SDK & framework adapters (`wrap_openai_client`, `wrap_anthropic_client`, `CtxirLangChainRunnable`, `CtxirAgentsHook`), Node 24 CI/Release upgrades, and `v0.2.0` multi-OS wheel release.
 - **Phase 14 (Done — `v0.3.0`):** Universal Python `abi3-py310` wheels (Python 3.10–3.14+), automated GitHub Release asset publishing on `v*` tags, and zero-dependency pure-Rust `BpeTokenizer` (`.tiktoken` & mergeable-rank tables integrated directly with `ContextFrame.count_tokens()`).
 - **Phase 15 (Done — `v0.4.0`):** Zero-dependency HTTP reverse-proxy sidecar (`ctxir proxy` / `CtxirProxyServer` supporting OpenAI Chat, OpenAI Responses, Anthropic Messages, SSE streaming, `/health`, and `/metrics`), CLI `--tiktoken` BPE counting in both Rust and Python CLIs, and security-audited dependency floors (`pyo3 >=0.29,<0.31` / `0.30.1`, `serde_json >=1.0.157`, Python `>=3.10` `abi3-py310`).
+- **Phase 16 (Done — `v0.5.0`):** Prometheus `/metrics/prometheus` exposition with per-protocol counters, container-ready `ProxyConfig.from_env()`, multi-stage non-root sidecar `Dockerfile` + `deploy/docker-compose.yml`, and automated `cargo audit --deny warnings` CI security gate.
 
 ## Quickstart
 
@@ -66,6 +67,7 @@ uv pip install maturin pytest
 .venv/bin/python examples/phase13_framework_integrations_demo.py
 .venv/bin/python examples/phase14_bpe_abi3_demo.py
 .venv/bin/python examples/phase15_proxy_sidecar_demo.py
+.venv/bin/python examples/phase16_prometheus_observability_demo.py
 # Start language-agnostic HTTP reverse proxy sidecar (OpenAI/Anthropic/Ollama):
 # .venv/bin/ctxir proxy --port 8787 --upstream http://127.0.0.1:11434
 # CLI (lint, diff, sim, compile, tokens, proxy)
