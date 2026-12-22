@@ -1,7 +1,12 @@
 use ctxir_core::{
-    ContextFrame as CoreContextFrame, CtxError, Divergence as CoreDivergence, MemoryOrdering,
-    PrefixEntry as CorePrefixEntry, PrefixMatch as CorePrefixMatch, Provenance as CoreProvenance,
-    Role, Stratum, ToolDef as CoreToolDef,
+    compare_workloads as core_compare_workloads, lint_sequence as core_lint_sequence,
+    ContextFrame as CoreContextFrame, CtxError, Divergence as CoreDivergence,
+    LintFinding as CoreLintFinding, LintReport as CoreLintReport, LintSeverity, MemoryOrdering,
+    PrefixCacheSimulator as CorePrefixCacheSimulator, PrefixEntry as CorePrefixEntry,
+    PrefixMatch as CorePrefixMatch, PricingModel as CorePricingModel, Provenance as CoreProvenance,
+    RequestSimResult as CoreRequestSimResult, Role, SequenceLintReport as CoreSequenceLintReport,
+    SimulationSummary as CoreSimulationSummary, Stratum, ToolDef as CoreToolDef,
+    WorkloadComparison as CoreWorkloadComparison,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -526,6 +531,12 @@ impl PyContextFrame {
         self.inner.to_canonical_json()
     }
 
+    fn lint(&self) -> PyLintReport {
+        PyLintReport {
+            inner: self.inner.lint(),
+        }
+    }
+
     fn __len__(&self) -> usize {
         self.inner.len()
     }
@@ -544,6 +555,505 @@ impl PyContextFrame {
     }
 }
 
+fn parse_severity(s: &str) -> PyResult<LintSeverity> {
+    match s {
+        "info" => Ok(LintSeverity::Info),
+        "warning" => Ok(LintSeverity::Warning),
+        "error" => Ok(LintSeverity::Error),
+        other => Err(PyValueError::new_err(format!(
+            "invalid severity `{other}`; expected one of info, warning, error"
+        ))),
+    }
+}
+
+#[pyclass(name = "LintFinding", frozen)]
+#[derive(Clone)]
+pub struct PyLintFinding {
+    inner: CoreLintFinding,
+}
+
+#[pymethods]
+impl PyLintFinding {
+    #[getter]
+    fn code(&self) -> &'static str {
+        self.inner.code.as_str()
+    }
+
+    #[getter]
+    fn severity(&self) -> &'static str {
+        self.inner.severity.as_str()
+    }
+
+    #[getter]
+    fn block_id(&self) -> Option<&str> {
+        self.inner.block_id.as_deref()
+    }
+
+    #[getter]
+    fn stratum(&self) -> Option<&'static str> {
+        self.inner.stratum.map(Stratum::as_str)
+    }
+
+    #[getter]
+    fn step_index(&self) -> Option<usize> {
+        self.inner.step_index
+    }
+
+    #[getter]
+    fn message(&self) -> &str {
+        &self.inner.message
+    }
+
+    #[getter]
+    fn suggestion(&self) -> &str {
+        &self.inner.suggestion
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "LintFinding(severity={:?}, code={:?}, block_id={:?})",
+            self.inner.severity.as_str(),
+            self.inner.code.as_str(),
+            self.inner.block_id
+        )
+    }
+}
+
+#[pyclass(name = "LintReport", frozen)]
+#[derive(Clone)]
+pub struct PyLintReport {
+    inner: CoreLintReport,
+}
+
+#[pymethods]
+impl PyLintReport {
+    #[getter]
+    fn findings(&self) -> Vec<PyLintFinding> {
+        self.inner
+            .findings
+            .iter()
+            .cloned()
+            .map(|inner| PyLintFinding { inner })
+            .collect()
+    }
+
+    #[getter]
+    fn has_errors(&self) -> bool {
+        self.inner.has_errors()
+    }
+
+    #[getter]
+    fn is_clean(&self) -> bool {
+        self.inner.is_clean()
+    }
+
+    fn count_by_severity(&self, severity: &str) -> PyResult<usize> {
+        Ok(self.inner.count_by_severity(parse_severity(severity)?))
+    }
+
+    fn __len__(&self) -> usize {
+        self.inner.findings.len()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "LintReport(findings={}, has_errors={})",
+            self.inner.findings.len(),
+            self.inner.has_errors()
+        )
+    }
+}
+
+#[pyclass(name = "SequenceLintReport", frozen)]
+#[derive(Clone)]
+pub struct PySequenceLintReport {
+    inner: CoreSequenceLintReport,
+}
+
+#[pymethods]
+impl PySequenceLintReport {
+    #[getter]
+    fn findings(&self) -> Vec<PyLintFinding> {
+        self.inner
+            .findings
+            .iter()
+            .cloned()
+            .map(|inner| PyLintFinding { inner })
+            .collect()
+    }
+
+    #[getter]
+    fn transitions_checked(&self) -> usize {
+        self.inner.transitions_checked
+    }
+
+    #[getter]
+    fn average_prefix_hit_ratio(&self) -> f64 {
+        self.inner.average_prefix_hit_ratio
+    }
+
+    #[getter]
+    fn wasted_prefill_tokens(&self) -> usize {
+        self.inner.wasted_prefill_tokens
+    }
+
+    #[getter]
+    fn has_errors(&self) -> bool {
+        self.inner.has_errors()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "SequenceLintReport(transitions={}, avg_hit_ratio={:.3}, wasted_tokens={})",
+            self.inner.transitions_checked,
+            self.inner.average_prefix_hit_ratio,
+            self.inner.wasted_prefill_tokens
+        )
+    }
+}
+
+#[pyclass(name = "PricingModel", frozen)]
+#[derive(Clone)]
+pub struct PyPricingModel {
+    inner: CorePricingModel,
+}
+
+#[pymethods]
+impl PyPricingModel {
+    #[new]
+    #[pyo3(signature = (input_per_million_usd, cached_input_per_million_usd, cache_write_per_million_usd=None, min_cache_tokens=16))]
+    fn new(
+        input_per_million_usd: f64,
+        cached_input_per_million_usd: f64,
+        cache_write_per_million_usd: Option<f64>,
+        min_cache_tokens: usize,
+    ) -> Self {
+        Self {
+            inner: CorePricingModel::new(
+                input_per_million_usd,
+                cached_input_per_million_usd,
+                cache_write_per_million_usd.unwrap_or(input_per_million_usd),
+                min_cache_tokens,
+            ),
+        }
+    }
+
+    #[staticmethod]
+    fn vllm_cluster() -> Self {
+        Self {
+            inner: CorePricingModel::vllm_cluster(),
+        }
+    }
+
+    #[staticmethod]
+    fn anthropic_like() -> Self {
+        Self {
+            inner: CorePricingModel::anthropic_like(),
+        }
+    }
+
+    #[staticmethod]
+    fn openai_like() -> Self {
+        Self {
+            inner: CorePricingModel::openai_like(),
+        }
+    }
+
+    #[getter]
+    fn input_per_million_usd(&self) -> f64 {
+        self.inner.input_per_million_usd
+    }
+
+    #[getter]
+    fn cached_input_per_million_usd(&self) -> f64 {
+        self.inner.cached_input_per_million_usd
+    }
+
+    #[getter]
+    fn cache_write_per_million_usd(&self) -> f64 {
+        self.inner.cache_write_per_million_usd
+    }
+
+    #[getter]
+    fn min_cache_tokens(&self) -> usize {
+        self.inner.min_cache_tokens
+    }
+}
+
+#[pyclass(name = "RequestSimResult", frozen)]
+#[derive(Clone)]
+pub struct PyRequestSimResult {
+    inner: CoreRequestSimResult,
+}
+
+#[pymethods]
+impl PyRequestSimResult {
+    #[getter]
+    fn request_index(&self) -> usize {
+        self.inner.request_index
+    }
+
+    #[getter]
+    fn total_tokens(&self) -> usize {
+        self.inner.total_tokens
+    }
+
+    #[getter]
+    fn cached_tokens(&self) -> usize {
+        self.inner.cached_tokens
+    }
+
+    #[getter]
+    fn prefill_tokens(&self) -> usize {
+        self.inner.prefill_tokens
+    }
+
+    #[getter]
+    fn cache_hit_ratio(&self) -> f64 {
+        self.inner.cache_hit_ratio
+    }
+
+    #[getter]
+    fn matched_blocks(&self) -> usize {
+        self.inner.matched_blocks
+    }
+
+    #[getter]
+    fn total_blocks(&self) -> usize {
+        self.inner.total_blocks
+    }
+
+    #[getter]
+    fn evictions(&self) -> usize {
+        self.inner.evictions
+    }
+
+    #[getter]
+    fn uncached_cost_usd(&self) -> f64 {
+        self.inner.uncached_cost_usd
+    }
+
+    #[getter]
+    fn actual_cost_usd(&self) -> f64 {
+        self.inner.actual_cost_usd
+    }
+
+    #[getter]
+    fn saved_usd(&self) -> f64 {
+        self.inner.saved_usd
+    }
+}
+
+#[pyclass(name = "SimulationSummary", frozen)]
+#[derive(Clone)]
+pub struct PySimulationSummary {
+    inner: CoreSimulationSummary,
+}
+
+#[pymethods]
+impl PySimulationSummary {
+    #[getter]
+    fn total_requests(&self) -> usize {
+        self.inner.total_requests
+    }
+
+    #[getter]
+    fn total_tokens(&self) -> usize {
+        self.inner.total_tokens
+    }
+
+    #[getter]
+    fn total_cached_tokens(&self) -> usize {
+        self.inner.total_cached_tokens
+    }
+
+    #[getter]
+    fn total_prefill_tokens(&self) -> usize {
+        self.inner.total_prefill_tokens
+    }
+
+    #[getter]
+    fn overall_hit_ratio(&self) -> f64 {
+        self.inner.overall_hit_ratio
+    }
+
+    #[getter]
+    fn total_evictions(&self) -> usize {
+        self.inner.total_evictions
+    }
+
+    #[getter]
+    fn resident_tokens(&self) -> usize {
+        self.inner.resident_tokens
+    }
+
+    #[getter]
+    fn total_uncached_cost_usd(&self) -> f64 {
+        self.inner.total_uncached_cost_usd
+    }
+
+    #[getter]
+    fn total_actual_cost_usd(&self) -> f64 {
+        self.inner.total_actual_cost_usd
+    }
+
+    #[getter]
+    fn total_saved_usd(&self) -> f64 {
+        self.inner.total_saved_usd
+    }
+
+    #[getter]
+    fn cost_reduction_pct(&self) -> f64 {
+        self.inner.cost_reduction_pct
+    }
+
+    #[getter]
+    fn per_request(&self) -> Vec<PyRequestSimResult> {
+        self.inner
+            .per_request
+            .iter()
+            .cloned()
+            .map(|inner| PyRequestSimResult { inner })
+            .collect()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "SimulationSummary(requests={}, hit_ratio={:.1}%, cost_reduction={:.1}%)",
+            self.inner.total_requests,
+            self.inner.overall_hit_ratio * 100.0,
+            self.inner.cost_reduction_pct
+        )
+    }
+}
+
+#[pyclass(name = "WorkloadComparison", frozen)]
+#[derive(Clone)]
+pub struct PyWorkloadComparison {
+    inner: CoreWorkloadComparison,
+}
+
+#[pymethods]
+impl PyWorkloadComparison {
+    #[getter]
+    fn baseline(&self) -> PySimulationSummary {
+        PySimulationSummary {
+            inner: self.inner.baseline.clone(),
+        }
+    }
+
+    #[getter]
+    fn optimized(&self) -> PySimulationSummary {
+        PySimulationSummary {
+            inner: self.inner.optimized.clone(),
+        }
+    }
+
+    #[getter]
+    fn prefill_tokens_saved(&self) -> isize {
+        self.inner.prefill_tokens_saved
+    }
+
+    #[getter]
+    fn hit_ratio_delta(&self) -> f64 {
+        self.inner.hit_ratio_delta
+    }
+
+    #[getter]
+    fn usd_saved(&self) -> f64 {
+        self.inner.usd_saved
+    }
+
+    #[getter]
+    fn cost_reduction_pct(&self) -> f64 {
+        self.inner.cost_reduction_pct
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "WorkloadComparison(hit_ratio_delta={:+.1}%, prefill_saved={}, cost_reduction={:.1}%)",
+            self.inner.hit_ratio_delta * 100.0,
+            self.inner.prefill_tokens_saved,
+            self.inner.cost_reduction_pct
+        )
+    }
+}
+
+#[pyclass(name = "PrefixCacheSimulator")]
+pub struct PyPrefixCacheSimulator {
+    inner: CorePrefixCacheSimulator,
+}
+
+#[pymethods]
+impl PyPrefixCacheSimulator {
+    #[new]
+    #[pyo3(signature = (capacity_tokens=500_000, pricing=None))]
+    fn new(capacity_tokens: usize, pricing: Option<PyPricingModel>) -> Self {
+        let model = pricing
+            .map(|p| p.inner)
+            .unwrap_or_else(CorePricingModel::vllm_cluster);
+        Self {
+            inner: CorePrefixCacheSimulator::new(capacity_tokens, model),
+        }
+    }
+
+    #[getter]
+    fn capacity_tokens(&self) -> usize {
+        self.inner.capacity_tokens()
+    }
+
+    #[getter]
+    fn resident_tokens(&self) -> usize {
+        self.inner.resident_tokens()
+    }
+
+    #[getter]
+    fn pricing(&self) -> PyPricingModel {
+        PyPricingModel {
+            inner: self.inner.pricing(),
+        }
+    }
+
+    fn eval_request(&mut self, frame: &PyContextFrame) -> PyRequestSimResult {
+        PyRequestSimResult {
+            inner: self.inner.eval_request(&frame.inner),
+        }
+    }
+
+    fn eval_batch(&mut self, frames: Vec<PyRef<'_, PyContextFrame>>) -> PySimulationSummary {
+        let refs: Vec<&CoreContextFrame> = frames.iter().map(|f| &f.inner).collect();
+        PySimulationSummary {
+            inner: self.inner.eval_batch(&refs),
+        }
+    }
+}
+
+#[pyfunction]
+fn lint_sequence(frames: Vec<PyRef<'_, PyContextFrame>>) -> PySequenceLintReport {
+    let refs: Vec<&CoreContextFrame> = frames.iter().map(|f| &f.inner).collect();
+    PySequenceLintReport {
+        inner: core_lint_sequence(&refs),
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (baseline, optimized, capacity_tokens=500_000, pricing=None))]
+fn compare_workloads(
+    baseline: Vec<PyRef<'_, PyContextFrame>>,
+    optimized: Vec<PyRef<'_, PyContextFrame>>,
+    capacity_tokens: usize,
+    pricing: Option<PyPricingModel>,
+) -> PyWorkloadComparison {
+    let base_refs: Vec<&CoreContextFrame> = baseline.iter().map(|f| &f.inner).collect();
+    let opt_refs: Vec<&CoreContextFrame> = optimized.iter().map(|f| &f.inner).collect();
+    let model = pricing
+        .map(|p| p.inner)
+        .unwrap_or_else(CorePricingModel::vllm_cluster);
+    PyWorkloadComparison {
+        inner: core_compare_workloads(&base_refs, &opt_refs, capacity_tokens, model),
+    }
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyToolDef>()?;
@@ -552,5 +1062,15 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDivergence>()?;
     m.add_class::<PyPrefixMatch>()?;
     m.add_class::<PyContextFrame>()?;
+    m.add_class::<PyLintFinding>()?;
+    m.add_class::<PyLintReport>()?;
+    m.add_class::<PySequenceLintReport>()?;
+    m.add_class::<PyPricingModel>()?;
+    m.add_class::<PyRequestSimResult>()?;
+    m.add_class::<PySimulationSummary>()?;
+    m.add_class::<PyWorkloadComparison>()?;
+    m.add_class::<PyPrefixCacheSimulator>()?;
+    m.add_function(wrap_pyfunction!(lint_sequence, m)?)?;
+    m.add_function(wrap_pyfunction!(compare_workloads, m)?)?;
     Ok(())
 }

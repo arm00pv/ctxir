@@ -258,6 +258,11 @@ impl ContextFrame {
         to_canonical_json_string(&doc)
     }
 
+    /// Run the static cache-stability linter on this frame.
+    pub fn lint(&self) -> crate::lint::LintReport {
+        crate::lint::lint_frame(self)
+    }
+
     /// Validate internal invariants (for deserialized frames).
     pub fn validate(&self) -> Result<(), CtxError> {
         let mut seen = HashSet::with_capacity(self.blocks.len());

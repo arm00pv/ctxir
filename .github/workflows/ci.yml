@@ -32,3 +32,4 @@ jobs:
         run: |
           maturin develop
           pytest -v
+          python examples/fleet_benchmark.py

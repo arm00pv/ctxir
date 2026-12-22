@@ -3,6 +3,8 @@ pub mod canonical;
 pub mod context;
 pub mod error;
 pub mod hash;
+pub mod lint;
+pub mod sim;
 
 pub use block::{BlockPayload, ContextBlock, Provenance, Role, Stratum, ToolDef};
 pub use canonical::{estimate_tokens, normalize_text, to_canonical_json_string};
@@ -11,6 +13,13 @@ pub use error::CtxError;
 pub use hash::{
     compare_prefix_chains, compute_prefix_chain, Divergence, DivergenceReason, PrefixEntry,
     PrefixMatch,
+};
+pub use lint::{
+    lint_frame, lint_sequence, LintCode, LintFinding, LintReport, LintSeverity, SequenceLintReport,
+};
+pub use sim::{
+    compare_workloads, PrefixCacheSimulator, PricingModel, RequestSimResult, SimulationSummary,
+    WorkloadComparison,
 };
 
 #[cfg(test)]

@@ -20,9 +20,9 @@ Modern inference engines save 50–90% on GPU prefill compute and API costs by r
 
 ## Roadmap
 
-- **Phase 1 (Current):** Core Rust Context IR (`ctxir-core`), canonical JSON/tool serialization, BLAKE3 cumulative prefix-hash chains, divergence diagnostics, and PyO3 Python bindings (`ctxir`).
-- **Phase 2:** Prefix-cache simulator & cache-bust linter with measurable before/after cost benchmarks.
-- **Phase 3:** Token/dollar budget enforcement, compaction policies, and sub-agent context slicing.
+- **Phase 1 (Done):** Core Rust Context IR (`ctxir-core`), canonical JSON/tool serialization, BLAKE3 cumulative prefix-hash chains, divergence diagnostics, and PyO3 Python bindings (`ctxir`).
+- **Phase 2 (Done):** Static & sequence cache-bust linter (`lint()`, `lint_sequence()`) and multi-agent LRU KV-cache simulator (`PrefixCacheSimulator`, `compare_workloads()`, `PricingModel`) with runnable cost benchmarks.
+- **Phase 3 (Next):** Token/dollar budget enforcement, compaction policies, and sub-agent context slicing.
 - **Phase 4:** Provider & MCP compilers (OpenAI, Anthropic, Gemini, vLLM/OpenAI-compatible).
 - **Phase 5:** Typed execution budgets & adaptive decision-model escalation.
 
@@ -30,6 +30,7 @@ Modern inference engines save 50–90% on GPU prefill compute and API costs by r
 
 ### Rust
 ```bash
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test -p ctxir-core
 ```
 
@@ -38,5 +39,6 @@ cargo test -p ctxir-core
 uv venv
 uv pip install maturin pytest
 .venv/bin/maturin develop
-.venv/bin/pytest
+.venv/bin/pytest -v
+.venv/bin/python examples/fleet_benchmark.py
 ```
