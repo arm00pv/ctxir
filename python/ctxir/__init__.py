@@ -1,6 +1,12 @@
 """ctxir: Prefix-cache-safe Context IR and AI pipeline primitives (Rust core)."""
 
 from ctxir._core import (
+    BudgetCheck,
+    BudgetLedger,
+    BudgetPolicy,
+    BudgetViolation,
+    CompactionResult,
+    CompactionStrategy,
     ContextFrame,
     Divergence,
     LintFinding,
@@ -13,13 +19,24 @@ from ctxir._core import (
     RequestSimResult,
     SequenceLintReport,
     SimulationSummary,
+    SlicePolicy,
+    SliceReport,
     ToolDef,
     WorkloadComparison,
+    check_budget,
+    compact_frame,
     compare_workloads,
     lint_sequence,
+    slice_for_subagent,
 )
 
 __all__ = [
+    "BudgetCheck",
+    "BudgetLedger",
+    "BudgetPolicy",
+    "BudgetViolation",
+    "CompactionResult",
+    "CompactionStrategy",
     "ContextFrame",
     "Divergence",
     "LintFinding",
@@ -32,10 +49,15 @@ __all__ = [
     "RequestSimResult",
     "SequenceLintReport",
     "SimulationSummary",
+    "SlicePolicy",
+    "SliceReport",
     "ToolDef",
     "WorkloadComparison",
+    "check_budget",
+    "compact_frame",
     "compare_workloads",
     "lint_sequence",
+    "slice_for_subagent",
 ]
 
 __version__ = "0.1.0"

@@ -1,12 +1,18 @@
 pub mod block;
+pub mod budget;
 pub mod canonical;
 pub mod context;
 pub mod error;
 pub mod hash;
 pub mod lint;
 pub mod sim;
+pub mod slice;
 
 pub use block::{BlockPayload, ContextBlock, Provenance, Role, Stratum, ToolDef};
+pub use budget::{
+    check_budget, compact_frame, BudgetCheck, BudgetLedger, BudgetPolicy, BudgetViolation,
+    CompactionResult, CompactionStrategy,
+};
 pub use canonical::{estimate_tokens, normalize_text, to_canonical_json_string};
 pub use context::{ContextFrame, MemoryOrdering};
 pub use error::CtxError;
@@ -21,6 +27,7 @@ pub use sim::{
     compare_workloads, PrefixCacheSimulator, PricingModel, RequestSimResult, SimulationSummary,
     WorkloadComparison,
 };
+pub use slice::{slice_for_subagent, SlicePolicy, SliceReport};
 
 #[cfg(test)]
 mod tests {

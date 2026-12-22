@@ -4,9 +4,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::block::{ContextBlock, Provenance, Role, Stratum, ToolDef};
+use crate::budget::{
+    check_budget, compact_frame, BudgetCheck, BudgetPolicy, CompactionResult, CompactionStrategy,
+};
 use crate::canonical::{estimate_tokens, to_canonical_json_string};
 use crate::error::CtxError;
 use crate::hash::{compare_prefix_chains, compute_prefix_chain, PrefixEntry, PrefixMatch};
+use crate::sim::PricingModel;
+use crate::slice::{slice_for_subagent, SlicePolicy, SliceReport};
 
 /// Controls ordering of [`Stratum::MemorySlice`] blocks within a [`ContextFrame`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -34,6 +39,13 @@ pub struct ContextFrame {
 impl ContextFrame {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn from_blocks(blocks: Vec<ContextBlock>, memory_ordering: MemoryOrdering) -> Self {
+        Self {
+            blocks,
+            memory_ordering,
+        }
     }
 
     pub fn with_memory_ordering(mut self, ordering: MemoryOrdering) -> Self {
@@ -261,6 +273,31 @@ impl ContextFrame {
     /// Run the static cache-stability linter on this frame.
     pub fn lint(&self) -> crate::lint::LintReport {
         crate::lint::lint_frame(self)
+    }
+
+    /// Evaluate this frame against a token/dollar [`BudgetPolicy`].
+    pub fn check_budget(
+        &self,
+        policy: &BudgetPolicy,
+        pricing: &PricingModel,
+        cached_baseline: Option<&ContextFrame>,
+    ) -> BudgetCheck {
+        check_budget(self, policy, pricing, cached_baseline)
+    }
+
+    /// Compact this frame to fit within `policy` using a prefix-cache-aware [`CompactionStrategy`].
+    pub fn compact(
+        &self,
+        policy: &BudgetPolicy,
+        strategy: &CompactionStrategy,
+        pricing: &PricingModel,
+    ) -> CompactionResult {
+        compact_frame(self, policy, strategy, pricing)
+    }
+
+    /// Slice this frame for a lightweight sub-agent while preserving shared KV-cache prefixes.
+    pub fn slice_for_subagent(&self, policy: &SlicePolicy) -> SliceReport {
+        slice_for_subagent(self, policy)
     }
 
     /// Validate internal invariants (for deserialized frames).

@@ -1,3 +1,9 @@
+mod budget_slice;
+
+use budget_slice::{
+    PyBudgetCheck, PyBudgetPolicy, PyCompactionResult, PyCompactionStrategy, PySlicePolicy,
+    PySliceReport,
+};
 use ctxir_core::{
     compare_workloads as core_compare_workloads, lint_sequence as core_lint_sequence,
     ContextFrame as CoreContextFrame, CtxError, Divergence as CoreDivergence,
@@ -13,11 +19,11 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 use serde_json::{Map, Number, Value};
 
-fn map_err(err: CtxError) -> PyErr {
+pub(crate) fn map_err(err: CtxError) -> PyErr {
     PyValueError::new_err(err.to_string())
 }
 
-fn parse_stratum(s: &str) -> PyResult<Stratum> {
+pub(crate) fn parse_stratum(s: &str) -> PyResult<Stratum> {
     match s {
         "pinned_prefix" => Ok(Stratum::PinnedPrefix),
         "tool_set" => Ok(Stratum::ToolSet),
@@ -398,7 +404,7 @@ impl PyPrefixMatch {
 #[pyclass(name = "ContextFrame", frozen)]
 #[derive(Clone)]
 pub struct PyContextFrame {
-    inner: CoreContextFrame,
+    pub(crate) inner: CoreContextFrame,
 }
 
 #[pymethods]
@@ -534,6 +540,48 @@ impl PyContextFrame {
     fn lint(&self) -> PyLintReport {
         PyLintReport {
             inner: self.inner.lint(),
+        }
+    }
+
+    #[pyo3(signature = (policy, pricing=None, cached_baseline=None))]
+    fn check_budget(
+        &self,
+        policy: &PyBudgetPolicy,
+        pricing: Option<PyPricingModel>,
+        cached_baseline: Option<&PyContextFrame>,
+    ) -> PyBudgetCheck {
+        let model = pricing
+            .map(|p| p.inner)
+            .unwrap_or_else(CorePricingModel::vllm_cluster);
+        PyBudgetCheck {
+            inner: self.inner.check_budget(
+                &policy.inner,
+                &model,
+                cached_baseline.map(|b| &b.inner),
+            ),
+        }
+    }
+
+    #[pyo3(signature = (policy, strategy, pricing=None))]
+    fn compact(
+        &self,
+        policy: &PyBudgetPolicy,
+        strategy: &PyCompactionStrategy,
+        pricing: Option<PyPricingModel>,
+    ) -> PyCompactionResult {
+        let model = pricing
+            .map(|p| p.inner)
+            .unwrap_or_else(CorePricingModel::vllm_cluster);
+        PyCompactionResult {
+            inner: self.inner.compact(&policy.inner, &strategy.inner, &model),
+        }
+    }
+
+    #[pyo3(signature = (policy=None))]
+    fn slice_for_subagent(&self, policy: Option<&PySlicePolicy>) -> PySliceReport {
+        let pol = policy.map(|p| p.inner.clone()).unwrap_or_default();
+        PySliceReport {
+            inner: self.inner.slice_for_subagent(&pol),
         }
     }
 
@@ -715,7 +763,7 @@ impl PySequenceLintReport {
 #[pyclass(name = "PricingModel", frozen)]
 #[derive(Clone)]
 pub struct PyPricingModel {
-    inner: CorePricingModel,
+    pub(crate) inner: CorePricingModel,
 }
 
 #[pymethods]
@@ -783,7 +831,7 @@ impl PyPricingModel {
 #[pyclass(name = "RequestSimResult", frozen)]
 #[derive(Clone)]
 pub struct PyRequestSimResult {
-    inner: CoreRequestSimResult,
+    pub(crate) inner: CoreRequestSimResult,
 }
 
 #[pymethods]
@@ -1072,5 +1120,6 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyPrefixCacheSimulator>()?;
     m.add_function(wrap_pyfunction!(lint_sequence, m)?)?;
     m.add_function(wrap_pyfunction!(compare_workloads, m)?)?;
+    budget_slice::register_phase3(m)?;
     Ok(())
 }

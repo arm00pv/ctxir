@@ -62,6 +62,17 @@ impl PricingModel {
             min_cache_tokens: 1024,
         }
     }
+
+    /// Cost in USD for `total_tokens` assuming zero prefix caching.
+    pub fn uncached_cost_usd(&self, total_tokens: usize) -> f64 {
+        (total_tokens as f64 / 1_000_000.0) * self.input_per_million_usd
+    }
+
+    /// Cost in USD given `cached_tokens` read from KV cache and `prefill_tokens` freshly prefilled.
+    pub fn actual_cost_usd(&self, cached_tokens: usize, prefill_tokens: usize) -> f64 {
+        (cached_tokens as f64 / 1_000_000.0) * self.cached_input_per_million_usd
+            + (prefill_tokens as f64 / 1_000_000.0) * self.cache_write_per_million_usd
+    }
 }
 
 impl Default for PricingModel {

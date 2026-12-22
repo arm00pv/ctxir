@@ -33,3 +33,4 @@ jobs:
           maturin develop
           pytest -v
           python examples/fleet_benchmark.py
+          python examples/phase3_budget_slice_demo.py

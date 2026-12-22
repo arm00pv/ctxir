@@ -17,4 +17,10 @@ pub enum CtxError {
 
     #[error("invalid JSON schema or payload: {0}")]
     InvalidJson(String),
+
+    #[error("budget exceeded: {0}")]
+    BudgetExceeded(String),
+
+    #[error("invalid policy configuration: {0}")]
+    InvalidPolicy(String),
 }
