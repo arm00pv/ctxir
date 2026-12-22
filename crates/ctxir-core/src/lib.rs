@@ -4,6 +4,7 @@ pub mod canonical;
 pub mod compile;
 pub mod context;
 pub mod error;
+pub mod exec;
 pub mod hash;
 pub mod lint;
 pub mod mcp;
@@ -19,6 +20,11 @@ pub use canonical::{estimate_tokens, normalize_text, to_canonical_json_string};
 pub use compile::{compile_frame, CompileOptions, CompiledRequest, Provider};
 pub use context::{ContextFrame, MemoryOrdering};
 pub use error::CtxError;
+pub use exec::{
+    BudgetBreach, DecisionAction, EscalationPolicy, EscalationRouter, ExecutionBudget,
+    ExecutionState, ExecutionTracker, ModelCandidate, ModelTier, RoutingDecision, StepOutcome,
+    TaskSignals,
+};
 pub use hash::{
     compare_prefix_chains, compute_prefix_chain, Divergence, DivergenceReason, PrefixEntry,
     PrefixMatch,

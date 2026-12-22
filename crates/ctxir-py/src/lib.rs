@@ -1,5 +1,6 @@
 mod budget_slice;
 mod compile_mcp;
+mod exec_router;
 
 use budget_slice::{
     PyBudgetCheck, PyBudgetPolicy, PyCompactionResult, PyCompactionStrategy, PySlicePolicy,
@@ -1155,5 +1156,6 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compare_workloads, m)?)?;
     budget_slice::register_phase3(m)?;
     compile_mcp::register_phase4(m)?;
+    exec_router::register_phase5(m)?;
     Ok(())
 }

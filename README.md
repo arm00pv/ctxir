@@ -24,7 +24,7 @@ Modern inference engines save 50–90% on GPU prefill compute and API costs by r
 - **Phase 2 (Done):** Static & sequence cache-bust linter (`lint()`, `lint_sequence()`) and multi-agent LRU KV-cache simulator (`PrefixCacheSimulator`, `compare_workloads()`, `PricingModel`) with runnable cost benchmarks.
 - **Phase 3 (Done):** Token/dollar budget enforcement (`BudgetPolicy`, `BudgetLedger`), prefix-cache-aware compaction policies (`CheckpointBatch`, `SummarizeOldestTurns`, `TruncateToolOutputs`, `PruneMemoryThenTurns`), and sub-agent context slicing (`SlicePolicy`, `slice_for_subagent()`).
 - **Phase 4 (Done):** Provider & MCP compilers (`parse_mcp_tools()`, `with_mcp_tools()`, `compile()`, `CompileOptions`) targeting OpenAI, Anthropic (with explicit `cache_control` breakpoints), Gemini, and vLLM/`llm-d` (with KV-cache affinity routing headers).
-- **Phase 5 (Next):** Typed execution budgets & adaptive decision-model escalation.
+- **Phase 5 (Done):** Typed execution budgets (`ExecutionBudget`, `ExecutionTracker`, `ExecutionState`, `StepOutcome`) and adaptive decision-model escalation (`EscalationRouter`, `ModelCandidate`, `TaskSignals`, `EscalationPolicy`, `RoutingDecision`) with warm-cache hysteresis, budget-pressure de-escalation, and live local Ollama support.
 
 ## Quickstart
 
@@ -43,4 +43,7 @@ uv pip install maturin pytest
 .venv/bin/python examples/fleet_benchmark.py
 .venv/bin/python examples/phase3_budget_slice_demo.py
 .venv/bin/python examples/phase4_provider_compilers.py
+.venv/bin/python examples/phase5_adaptive_escalation_demo.py
+# Optional: run Phase 5 live against local Ollama (http://localhost:11434)
+.venv/bin/python examples/phase5_adaptive_escalation_demo.py --live-ollama
 ```
