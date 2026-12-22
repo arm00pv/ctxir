@@ -11,23 +11,22 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        python: ["3.10", "3.11", "3.12", "3.13"]
+        os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python }}
-      - name: Build wheel
+          python-version: "3.12"
+      - name: Build wheels (Python 3.10-3.13 on single runner per OS)
         uses: PyO3/maturin-action@v1
         with:
           command: build
-          args: --release --out dist -i python${{ matrix.python }}
+          args: --release --out dist -i python3.12
       - name: Upload wheel artifact
         uses: actions/upload-artifact@v4
         with:
-          name: wheels-${{ matrix.os }}-py${{ matrix.python }}
+          name: wheels-${{ matrix.os }}
           path: dist/*.whl
 
   sdist:

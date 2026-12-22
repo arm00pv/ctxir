@@ -18,9 +18,10 @@ pub(crate) fn parse_provider(s: &str) -> PyResult<Provider> {
         "openai_responses" => Ok(Provider::OpenAiResponses),
         "anthropic" => Ok(Provider::Anthropic),
         "gemini" => Ok(Provider::Gemini),
+        "bedrock_converse" => Ok(Provider::BedrockConverse),
         "vllm" => Ok(Provider::Vllm),
         other => Err(PyValueError::new_err(format!(
-            "invalid provider `{other}`; expected one of openai, openai_responses, anthropic, gemini, vllm"
+            "invalid provider `{other}`; expected one of openai, openai_responses, anthropic, gemini, bedrock_converse, vllm"
         ))),
     }
 }

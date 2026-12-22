@@ -32,6 +32,7 @@ from ctxir._core import (
     StepOutcome,
     TaskSignals,
 )
+from ctxir.sigv4 import sign_aws_sigv4
 from ctxir.telemetry import TraceRecorder
 
 
@@ -47,6 +48,10 @@ class ProviderEndpoint:
     extra_headers: dict[str, str] = field(default_factory=dict)
     chat_path: str | None = None
     auth_header: str | None = None
+    aws_region: str | None = None
+    aws_access_key_id: str | None = None
+    aws_secret_access_key: str | None = None
+    aws_session_token: str | None = None
 
     def resolve_api_key(self) -> str | None:
         if self.api_key is not None:
@@ -265,6 +270,28 @@ class ProviderEndpoint:
             chat_path=chat_path,
         )
 
+    @staticmethod
+    def bedrock(
+        region: str = "us-east-1",
+        *,
+        access_key_id: str | None = None,
+        secret_access_key: str | None = None,
+        session_token: str | None = None,
+        base_url: str | None = None,
+        timeout_secs: float = 120.0,
+    ) -> ProviderEndpoint:
+        """AWS Bedrock Converse API (`/model/{modelId}/converse`) with pure-stdlib SigV4 signing."""
+        url = (base_url or f"https://bedrock-runtime.{region}.amazonaws.com").rstrip("/")
+        return ProviderEndpoint(
+            provider="bedrock_converse",
+            base_url=url,
+            timeout_secs=timeout_secs,
+            aws_region=region,
+            aws_access_key_id=access_key_id,
+            aws_secret_access_key=secret_access_key,
+            aws_session_token=session_token,
+        )
+
 
 @dataclass(frozen=True)
 class ToolCall:
@@ -425,10 +452,29 @@ def build_wire_request(
         url = f"{base}/v1beta/models/{quoted_model}:generateContent"
         if api_key:
             url = f"{url}?key={urllib.parse.quote(api_key, safe='')}"
+    elif compiled.provider == "bedrock_converse":
+        quoted_model = urllib.parse.quote(compiled.model, safe="")
+        url = f"{base}/model/{quoted_model}/converse"
     else:
         raise ValueError(f"unsupported provider: {compiled.provider}")
 
     body = compiled.payload_json().encode("utf-8")
+    if compiled.provider == "bedrock_converse":
+        ak = endpoint.aws_access_key_id or os.environ.get("AWS_ACCESS_KEY_ID")
+        sk = endpoint.aws_secret_access_key or os.environ.get("AWS_SECRET_ACCESS_KEY")
+        st = endpoint.aws_session_token or os.environ.get("AWS_SESSION_TOKEN")
+        if ak and sk:
+            headers = sign_aws_sigv4(
+                "POST",
+                url,
+                headers,
+                body,
+                access_key_id=ak,
+                secret_access_key=sk,
+                region=endpoint.aws_region or "us-east-1",
+                service="bedrock",
+                session_token=st,
+            )
     return url, headers, body
 
 
@@ -572,6 +618,40 @@ def parse_provider_response(
         in_tok = int(usage.get("promptTokenCount", compiled.estimated_tokens))
         cached_tok = int(usage.get("cachedContentTokenCount", 0))
         out_tok = int(usage.get("candidatesTokenCount", max(1, len(text) // 4)))
+    elif provider == "bedrock_converse":
+        msg = ((raw.get("output") or {}).get("message")) or {}
+        text_parts_b: list[str] = []
+        r_parts_b: list[str] = []
+        for idx, block in enumerate(msg.get("content") or []):
+            if not isinstance(block, dict):
+                continue
+            if "text" in block:
+                text_parts_b.append(str(block["text"]))
+            if "reasoningContent" in block and isinstance(block["reasoningContent"], dict):
+                r_text = (block["reasoningContent"].get("reasoningText") or {}).get("text")
+                if r_text:
+                    r_parts_b.append(str(r_text))
+            if "toolUse" in block and isinstance(block["toolUse"], dict):
+                tu = block["toolUse"]
+                args_dict, args_raw = _parse_json_args(tu.get("input"))
+                tool_calls.append(
+                    ToolCall(
+                        id=str(tu.get("toolUseId") or f"br_call_{idx}"),
+                        name=str(tu.get("name") or ""),
+                        arguments=args_dict,
+                        raw_arguments=args_raw,
+                    )
+                )
+        text = "".join(text_parts_b)
+        if r_parts_b:
+            reasoning_text = "".join(r_parts_b)
+        usage = raw.get("usage") or {}
+        cache_read = int(usage.get("cacheReadInputTokens", 0))
+        cache_write = int(usage.get("cacheWriteInputTokens", 0))
+        base_in = int(usage.get("inputTokens", 0))
+        in_tok = (base_in + cache_read + cache_write) or compiled.estimated_tokens
+        cached_tok = cache_read
+        out_tok = int(usage.get("outputTokens", max(1, len(text) // 4)))
     else:
         raise ValueError(f"unsupported provider: {provider}")
 

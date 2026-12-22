@@ -1,6 +1,6 @@
 # `ctxir` Engineering & Research Notes
 
-> **Purpose:** Permanent architectural memory, step-by-step execution traces, empirical benchmarks, and a complete log of real bugs & environment pitfalls discovered while building `ctxir` (Phases 1–11). Read this file at the start of any new session before modifying the codebase.
+> **Purpose:** Permanent architectural memory, step-by-step execution traces, empirical benchmarks, and a complete log of real bugs & environment pitfalls discovered while building `ctxir` (Phases 1–12). Read this file at the start of any new session before modifying the codebase.
 
 ---
 
@@ -43,7 +43,7 @@ ctxir/
 │   │   ├── budget.rs      (Phase 3) BudgetPolicy, BudgetCheck, CompactionStrategy, BudgetLedger
 │   │   ├── slice.rs       (Phase 3) SlicePolicy, slice_for_subagent (KV-preserving sub-agent slicing)
 │   │   ├── mcp.rs         (Phase 4) MCP tools/list ingestion, server_prefix, export_mcp_tools
-│   │   ├── compile.rs     (Phase 4, 11) OpenAI Chat, OpenAI Responses (/v1/responses), Anthropic (cache_control<=4), Gemini, vLLM/DeepSeek/OpenRouter/Azure compilers + multimodal Media compilation
+│   │   ├── compile.rs     (Phase 4, 11-12) OpenAI Chat, OpenAI Responses (/v1/responses), Anthropic (cache_control<=4), Gemini, AWS Bedrock Converse (cachePoint), vLLM/DeepSeek/OpenRouter/Azure compilers + multimodal Media compilation
 │   │   ├── exec.rs        (Phase 5) Typed ExecutionBudget/Tracker & adaptive EscalationRouter
 │   │   └── tokenizer.rs   (Phase 6) Calibrated TokenizerProfile presets & pluggable TokenCounter trait
 │   ├── ctxir-py/src/
@@ -61,9 +61,10 @@ ctxir/
 │   ├── orchestrator.py    (Phase 8) Multi-agent parallel fan-out (`fan_out_subagents`, `async_fan_out_subagents`)
 │   ├── telemetry.py       (Phase 8-10) Structured JSONL trace recorder + OTLP/JSON export & HTTP `push_otlp()`
 │   ├── tools.py           (Phase 9) Canonical `ToolRegistry` & prefix-cache-safe multi-round `AgentToolLoop`
-│   └── adapters.py        (Phase 10) Drop-in `messages_to_frame` auto-healing & `ContextMiddleware` for legacy SDKs
-├── python/tests/          test_phase1_ir.py .. test_phase11_protocols_media.py (38 pytest tests)
-└── examples/              fleet_benchmark.py, phase3..phase11 runnable demos & live local/cloud benchmarks
+│   ├── adapters.py        (Phase 10) Drop-in `messages_to_frame` auto-healing & `ContextMiddleware` for legacy SDKs
+│   └── sigv4.py           (Phase 12) Pure-stdlib AWS Signature Version 4 (SigV4) request signer for Bedrock Converse
+├── python/tests/          test_phase1_ir.py .. test_phase12_bedrock.py (39 pytest tests)
+└── examples/              fleet_benchmark.py, phase3..phase12 runnable demos & live local/cloud benchmarks
 ```
 
 ---
@@ -163,6 +164,8 @@ Below is the exact execution flow inside `AdaptiveSession.step()` verified live 
 | 8 | **Warm-cache prediction bug in `AdaptiveSession` (Phase 7)** | Storing Step 1's *historical* cold-start hit ratio (`0.0`) caused Step 2 to think the fast tier had `0%` warm cache and prematurely escalate to `balanced` instead of `hold_warm_cache`. | Predict warm hit ratio **forward** via `last_frame_by_tier[tier].compare_prefix(working).prefix_hit_ratio` *before* calling `router.decide()`. |
 | 9 | **False `deescalate_for_budget` label when no higher tier is registered** | In `EscalationRouter::decide`, checking `cand.tier < desired_tier` mislabeled "no `Frontier` candidate registered" as `"deescalate_for_budget"` even at 33% budget pressure. | Track `budget_blocked_higher_tier` explicitly and only emit `DeescalateForBudget` when budget pressure or `can_afford()` actually rejected a higher candidate. |
 | 10 | **Anthropic prompt-caching wire rules** | Anthropic enforces a hard limit of 4 `cache_control` breakpoints, strict `tools -> system -> messages` order, alternating `user`/`assistant` roles, and requires `anthropic-beta: extended-cache-ttl-2025-04-11` for `"1h"` TTL. | Enforced automatically in `crates/ctxir-core/src/compile.rs` (`take_breakpoint`, `push_anthropic_message` coalescing, beta header injection). |
+| 11 | **GitHub Actions `python` CI job failed on `maturin develop`** | `maturin develop` refuses to run outside an active virtualenv (`Couldn't find a virtualenv or conda environment`), while `actions/setup-python` installs into the runner's base Python. | Use `python -m pip install --no-build-isolation -e .` in `.github/workflows/ci.yml` — works identically on Ubuntu, macOS, and Windows with zero venv path differences. |
+| 12 | **GitHub Actions `macos-latest` runner capacity timeouts in `release.yml`** | Spawning 4 simultaneous `macos-latest` arm64 jobs exhausted runner acquisition quota (3 of 4 timed out at 15m while py3.10 succeeded in 53s). | Limit `release.yml` to 1 job per OS (`ubuntu-latest`, `windows-latest`, `macos-latest`) and keep push CI fast & reliable on `ubuntu-latest` + `windows-latest`. |
 
 ---
 
@@ -191,7 +194,7 @@ cmd /c "`"C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxili
 
 ---
 
-## 6. Future Roadmap Ideas (Post-Phase 11)
+## 6. Future Roadmap Ideas (Post-Phase 12)
 - Exact optional BPE tokenizer feature flag (`tiktoken-rs`) in `ctxir-core`.
-- AWS Bedrock Converse (`bedrock_converse`) native wire compiler & SigV4 adapter.
 - Optional `PyPI` trusted publisher (`pypa/gh-action-pypi-publish`) & `crates.io` publish job in `release.yml`.
+- Tag `v0.2.0` once ready for next multi-OS wheel release.

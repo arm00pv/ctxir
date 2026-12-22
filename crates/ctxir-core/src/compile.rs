@@ -20,6 +20,8 @@ pub enum Provider {
     Anthropic,
     /// Google Gemini `generateContent` API (`systemInstruction`, `functionDeclarations`, `contents`).
     Gemini,
+    /// AWS Bedrock Converse API (`/model/{modelId}/converse`) with native `cachePoint` breakpoints.
+    BedrockConverse,
     /// Self-hosted vLLM / SGLang / `llm-d` / Ollama / DeepSeek / OpenRouter OpenAI-compatible API.
     Vllm,
 }
@@ -31,6 +33,7 @@ impl Provider {
             Provider::OpenAiResponses => "openai_responses",
             Provider::Anthropic => "anthropic",
             Provider::Gemini => "gemini",
+            Provider::BedrockConverse => "bedrock_converse",
             Provider::Vllm => "vllm",
         }
     }
@@ -145,6 +148,7 @@ pub fn compile_frame(
         Provider::Vllm => compile_openai_compatible(frame, Provider::Vllm, options),
         Provider::Anthropic => compile_anthropic(frame, options),
         Provider::Gemini => compile_gemini(frame, options),
+        Provider::BedrockConverse => compile_bedrock_converse(frame, options),
     }
 }
 
@@ -1006,6 +1010,203 @@ fn audio_format_from_mime(mime: &str) -> &'static str {
     }
 }
 
+fn image_format_from_mime(mime: &str) -> &'static str {
+    let lower = mime.to_ascii_lowercase();
+    if lower.contains("jpeg") || lower.contains("jpg") {
+        "jpeg"
+    } else if lower.contains("gif") {
+        "gif"
+    } else if lower.contains("webp") {
+        "webp"
+    } else {
+        "png"
+    }
+}
+
+fn compile_bedrock_converse(frame: &ContextFrame, options: &CompileOptions) -> CompiledRequest {
+    let ordered = frame.ordered_blocks();
+    let stable_hash = frame.stable_prefix_hash();
+    let root_hash = frame.root_prefix_hash();
+    let mut warnings = Vec::new();
+
+    let mut system_blocks: Vec<Value> = Vec::new();
+    let mut all_tools: Vec<&ToolDef> = Vec::new();
+    let mut tools_want_breakpoint = false;
+    let mut messages: Vec<Value> = Vec::new();
+    let mut breakpoints_placed = 0usize;
+
+    for block in &ordered {
+        match (&block.stratum, &block.payload) {
+            (Stratum::PinnedPrefix, BlockPayload::Text { text }) => {
+                system_blocks.push(json!({ "text": text }));
+                if block.cache_breakpoint {
+                    system_blocks.push(json!({ "cachePoint": { "type": "default" } }));
+                    breakpoints_placed += 1;
+                }
+            }
+            (Stratum::ToolSet, BlockPayload::Tools { tools }) => {
+                all_tools.extend(tools.iter());
+                if block.cache_breakpoint {
+                    tools_want_breakpoint = true;
+                }
+            }
+            (
+                Stratum::MemorySlice,
+                BlockPayload::Memory {
+                    content,
+                    provenance,
+                },
+            ) => {
+                let formatted = format_memory_slice(
+                    &block.id,
+                    content,
+                    provenance.as_ref(),
+                    options.include_memory_provenance_header,
+                );
+                system_blocks.push(json!({ "text": formatted }));
+                if block.cache_breakpoint {
+                    system_blocks.push(json!({ "cachePoint": { "type": "default" } }));
+                    breakpoints_placed += 1;
+                }
+            }
+            (
+                Stratum::Turn,
+                BlockPayload::Message {
+                    role,
+                    content,
+                    tool_call_id,
+                    ..
+                },
+            ) => match role {
+                Role::System => {
+                    warnings.push(format!(
+                        "Turn block `{}` uses Role::System; folded into Bedrock `system` array",
+                        block.id
+                    ));
+                    system_blocks.push(json!({ "text": content }));
+                }
+                Role::User => {
+                    push_anthropic_message(&mut messages, "user", json!({ "text": content }));
+                }
+                Role::Assistant => {
+                    push_anthropic_message(&mut messages, "assistant", json!({ "text": content }));
+                }
+                Role::Tool => {
+                    let part = json!({
+                        "toolResult": {
+                            "toolUseId": tool_call_id.clone().unwrap_or_else(|| block.id.clone()),
+                            "content": [{ "text": content }],
+                        }
+                    });
+                    push_anthropic_message(&mut messages, "user", part);
+                }
+            },
+            (Stratum::Ephemeral, BlockPayload::Text { text }) => {
+                push_anthropic_message(
+                    &mut messages,
+                    "user",
+                    json!({ "text": format!("[ephemeral id={}]\n{}", block.id, text) }),
+                );
+            }
+            (
+                _,
+                BlockPayload::Media {
+                    media_kind,
+                    mime_type,
+                    uri,
+                    caption,
+                    ..
+                },
+            ) => {
+                if let Some(cap) = caption {
+                    push_anthropic_message(&mut messages, "user", json!({ "text": cap }));
+                }
+                if *media_kind == MediaKind::Image {
+                    push_anthropic_message(
+                        &mut messages,
+                        "user",
+                        json!({
+                            "image": {
+                                "format": image_format_from_mime(mime_type),
+                                "source": { "bytes": strip_data_uri_prefix(uri) },
+                            }
+                        }),
+                    );
+                } else {
+                    warnings.push(format!(
+                        "Bedrock Converse audio block `{}` emitted as text placeholder",
+                        block.id
+                    ));
+                    push_anthropic_message(
+                        &mut messages,
+                        "user",
+                        json!({ "text": format!("[audio id={} mime={}]", block.id, mime_type) }),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    all_tools.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut bedrock_tools: Vec<Value> = all_tools
+        .into_iter()
+        .map(|t| {
+            json!({
+                "toolSpec": {
+                    "name": t.name,
+                    "description": t.description,
+                    "inputSchema": {
+                        "json": canonicalize_json_value(&t.input_schema),
+                    }
+                }
+            })
+        })
+        .collect();
+    if tools_want_breakpoint && !bedrock_tools.is_empty() {
+        bedrock_tools.push(json!({ "cachePoint": { "type": "default" } }));
+        breakpoints_placed += 1;
+    }
+
+    let mut body = Map::new();
+    if !system_blocks.is_empty() {
+        body.insert("system".to_owned(), Value::Array(system_blocks));
+    }
+    if !bedrock_tools.is_empty() {
+        body.insert("toolConfig".to_owned(), json!({ "tools": bedrock_tools }));
+    }
+    body.insert("messages".to_owned(), Value::Array(messages));
+
+    let mut inf_cfg = Map::new();
+    if let Some(max_tok) = options.max_tokens {
+        inf_cfg.insert("maxTokens".to_owned(), json!(max_tok));
+    }
+    if let Some(temp) = options.temperature {
+        inf_cfg.insert("temperature".to_owned(), json!(temp));
+    }
+    if !inf_cfg.is_empty() {
+        body.insert("inferenceConfig".to_owned(), Value::Object(inf_cfg));
+    }
+
+    let mut headers = BTreeMap::new();
+    headers.insert("content-type".to_owned(), "application/json".to_owned());
+    if let Some(ref sh) = stable_hash {
+        headers.insert("x-ctxir-stable-prefix-hash".to_owned(), sh.clone());
+    }
+
+    CompiledRequest {
+        provider: Provider::BedrockConverse,
+        model: options.model.clone(),
+        payload: canonicalize_json_value(&Value::Object(body)),
+        headers,
+        stable_prefix_hash: stable_hash,
+        root_prefix_hash: root_hash,
+        cache_breakpoints_placed: breakpoints_placed,
+        estimated_tokens: frame.estimated_tokens(),
+        warnings,
+    }
+}
+
 /// Compile a slice of blocks helper used only in tests/debug.
 #[allow(dead_code)]
 fn _assert_block_ref(_: &ContextBlock) {}
@@ -1207,5 +1408,15 @@ mod tests {
         let gem = compile_frame(&frame, Provider::Gemini, &CompileOptions::new("gemini-2.5-pro"));
         let parts = gem.payload["contents"][0]["parts"].as_array().unwrap();
         assert!(parts.iter().any(|p| p.get("fileData").is_some()));
+
+        let bedrock = compile_frame(
+            &frame,
+            Provider::BedrockConverse,
+            &CompileOptions::new("anthropic.claude-3-5-sonnet-20241022-v2:0").with_max_tokens(512),
+        );
+        assert_eq!(bedrock.cache_breakpoints_placed, 1); // pinned_prefix cachePoint
+        assert_eq!(bedrock.payload["inferenceConfig"]["maxTokens"], 512);
+        let sys = bedrock.payload["system"].as_array().unwrap();
+        assert_eq!(sys[1]["cachePoint"]["type"], "default");
     }
 }

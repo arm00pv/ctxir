@@ -70,7 +70,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_comp.add_argument(
         "--provider",
         required=True,
-        choices=["openai", "openai_responses", "anthropic", "gemini", "vllm"],
+        choices=["openai", "openai_responses", "anthropic", "gemini", "bedrock_converse", "vllm"],
     )
     p_comp.add_argument("--model", required=True)
     p_comp.add_argument("--max-tokens", type=int, default=None)

@@ -6,7 +6,9 @@ StratumName = Literal["pinned_prefix", "tool_set", "memory_slice", "turn", "ephe
 RoleName = Literal["system", "user", "assistant", "tool"]
 MemoryOrderingName = Literal["preserve_order", "sort_by_id"]
 LintSeverityName = Literal["info", "warning", "error"]
-ProviderName = Literal["openai", "openai_responses", "anthropic", "gemini", "vllm"]
+ProviderName = Literal[
+    "openai", "openai_responses", "anthropic", "gemini", "bedrock_converse", "vllm"
+]
 MediaKindName = Literal["image", "audio"]
 ModelTierName = Literal["fast", "balanced", "frontier"]
 TokenizerProfileName = Literal[

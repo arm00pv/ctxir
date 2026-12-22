@@ -73,6 +73,7 @@ from ctxir.runtime import (
     execute_compiled_stream,
     parse_provider_response,
 )
+from ctxir.sigv4 import sign_aws_sigv4
 from ctxir.telemetry import TraceEvent, TraceRecorder
 from ctxir.tools import AgentToolLoop, ToolLoopResult, ToolRegistry
 
@@ -150,6 +151,7 @@ __all__ = [
     "messages_to_frame",
     "parse_mcp_tools",
     "parse_provider_response",
+    "sign_aws_sigv4",
     "slice_for_subagent",
 ]
 
