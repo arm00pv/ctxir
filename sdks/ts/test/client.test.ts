@@ -22,7 +22,7 @@ test("CtxirClient calls health, openapi, inspect, chatCompletions, SSE stream, a
       res.end(
         JSON.stringify({
           status: "ok",
-          version: "1.8.0",
+          version: "1.9.0",
           engine: "rust-native",
           tls_enabled: true,
           cors_enabled: true,
@@ -41,6 +41,56 @@ test("CtxirClient calls health, openapi, inspect, chatCompletions, SSE stream, a
     if (req.method === "GET" && req.url === "/openapi.json") {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ openapi: "3.1.0", paths: { "/v1/chat/completions": {} } }));
+      return;
+    }
+
+    if (req.method === "GET" && req.url === "/admin/policy") {
+      if (req.headers["x-ctxir-api-key"] !== "secret-key-1") {
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "unauthorized" }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          policy_loaded: true,
+          policy_watch_enabled: true,
+          policy_reloads: 1,
+          policy_reload_errors: 0,
+          global_defaults: { rpm: 0, burst: 0, daily_tokens: 0 },
+          default: { rpm: 60, burst: 10, daily_tokens: 1000, allowed_models: ["gpt-4o-mini"] },
+          tenants: { acme: { rpm: 600, burst: null, daily_tokens: 50000, allowed_models: [] } },
+        }),
+      );
+      return;
+    }
+
+    if (req.method === "GET" && req.url === "/admin/tenants") {
+      if (req.headers["x-ctxir-api-key"] !== "secret-key-1") {
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "unauthorized" }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          utc_day_epoch: 20810,
+          state_file_enabled: true,
+          tenant_count: 1,
+          tenants: [
+            {
+              tenant: "acme",
+              tokens_used_today: 40,
+              daily_tokens_limit: 50000,
+              tokens_remaining_today: 49960,
+              quota_utilization_ratio: 0.0008,
+              rpm_limit: 600,
+              burst_limit: 10,
+              allowed_models: [],
+            },
+          ],
+        }),
+      );
       return;
     }
 
@@ -146,12 +196,21 @@ test("CtxirClient calls health, openapi, inspect, chatCompletions, SSE stream, a
     });
 
     const health = await client.health();
-    assert.equal(health.version, "1.8.0");
+    assert.equal(health.version, "1.9.0");
     assert.equal(health.cors_enabled, true);
     assert.equal(health.policy_loaded, true);
     assert.equal(health.policy_watch_enabled, true);
     assert.equal(health.state_file_enabled, true);
     assert.equal(health.webhook_enabled, true);
+
+    const pol = await client.getPolicy();
+    assert.equal(pol.policy_loaded, true);
+    assert.equal(pol.tenants.acme?.daily_tokens, 50000);
+
+    const tenants = await client.getTenants();
+    assert.equal(tenants.tenant_count, 1);
+    assert.equal(tenants.tenants[0]?.tenant, "acme");
+    assert.equal(tenants.tenants[0]?.tokens_used_today, 40);
 
     const reloaded = await client.reloadPolicy();
     assert.equal(reloaded.reloaded, true);

@@ -5,6 +5,8 @@ export {
   verifyWebhookSignature,
 } from "./client.ts";
 export type {
+  AdminPolicyResponse,
+  AdminTenantsResponse,
   CtxirClientOptions,
   CtxirResponseMeta,
   FetchLike,
@@ -18,6 +20,8 @@ export type {
   RecentEvent,
   RequestCallOptions,
   SdkFetchOptions,
+  TenantGovernanceStatus,
+  TenantPolicyTier,
   TenantQuotaMeta,
   WebhookEventName,
   WebhookEventPayload,

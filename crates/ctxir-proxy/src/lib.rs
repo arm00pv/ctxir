@@ -130,6 +130,17 @@ pub struct TenantPolicy {
     pub allowed_models: Option<Vec<String>>,
 }
 
+impl TenantPolicy {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "rpm": self.rpm,
+            "burst": self.burst,
+            "daily_tokens": self.daily_tokens,
+            "allowed_models": self.allowed_models,
+        })
+    }
+}
+
 /// Effective resolved policy for a specific tenant on a request.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ResolvedTenantPolicy {
@@ -1878,6 +1889,15 @@ impl TenantDailyTokenQuota {
         self.usage.clone()
     }
 
+    fn day_and_usage_snapshot(&self) -> (u64, BTreeMap<String, u64>) {
+        let (today, _) = current_utc_day_and_remaining_secs();
+        if today != self.day_epoch {
+            (today, BTreeMap::new())
+        } else {
+            (self.day_epoch, self.usage.clone())
+        }
+    }
+
     fn persist(&self) {
         let Some(ref path) = self.state_file else {
             return;
@@ -2025,6 +2045,85 @@ impl SharedState {
             daily_tokens: self.config.tenant_daily_tokens,
             allowed_models: Vec::new(),
         }
+    }
+
+    fn admin_policy_json(&self) -> Value {
+        let (policy_reloads, policy_reload_errors) = self
+            .metrics
+            .lock()
+            .map(|m| (m.policy_reloads, m.policy_reload_errors))
+            .unwrap_or((0, 0));
+        let (policy_loaded, default_json, tenants_json) = if let Ok(guard) = self.policy.read() {
+            if let Some(ref p) = *guard {
+                let mut tmap = Map::new();
+                for (tid, tier) in &p.tenants {
+                    tmap.insert(tid.clone(), tier.to_json());
+                }
+                (true, p.default.to_json(), Value::Object(tmap))
+            } else {
+                (false, Value::Null, Value::Object(Map::new()))
+            }
+        } else {
+            (false, Value::Null, Value::Object(Map::new()))
+        };
+        json!({
+            "policy_loaded": policy_loaded,
+            "policy_watch_enabled": self.config.policy_file.is_some() && self.config.policy_watch_interval_ms > 0,
+            "policy_reloads": policy_reloads,
+            "policy_reload_errors": policy_reload_errors,
+            "global_defaults": {
+                "rpm": self.config.rate_limit_rpm,
+                "burst": self.config.rate_limit_burst,
+                "daily_tokens": self.config.tenant_daily_tokens,
+            },
+            "default": default_json,
+            "tenants": tenants_json,
+        })
+    }
+
+    fn admin_tenants_json(&self) -> Value {
+        let (utc_day_epoch, usage_map) = self
+            .daily_quota
+            .lock()
+            .map(|q| q.day_and_usage_snapshot())
+            .unwrap_or_else(|_| (current_utc_day_and_remaining_secs().0, BTreeMap::new()));
+        let mut all_ids: std::collections::BTreeSet<String> = usage_map.keys().cloned().collect();
+        if let Ok(guard) = self.policy.read() {
+            if let Some(ref p) = *guard {
+                for tid in p.tenants.keys() {
+                    all_ids.insert(tid.clone());
+                }
+            }
+        }
+        let mut rows = Vec::with_capacity(all_ids.len());
+        for tid in all_ids {
+            let resolved = self.resolve_policy(&tid);
+            let used = usage_map.get(&tid).copied().unwrap_or(0);
+            let (remaining, utilization) = if resolved.daily_tokens > 0 {
+                let rem = resolved.daily_tokens.saturating_sub(used);
+                let ratio =
+                    (((used as f64) / (resolved.daily_tokens as f64)) * 10_000.0).round() / 10_000.0;
+                (Value::from(rem), Value::from(ratio))
+            } else {
+                (Value::Null, Value::Null)
+            };
+            rows.push(json!({
+                "tenant": tid,
+                "tokens_used_today": used,
+                "daily_tokens_limit": resolved.daily_tokens,
+                "tokens_remaining_today": remaining,
+                "quota_utilization_ratio": utilization,
+                "rpm_limit": resolved.rpm,
+                "burst_limit": resolved.burst,
+                "allowed_models": resolved.allowed_models,
+            }));
+        }
+        json!({
+            "utc_day_epoch": utc_day_epoch,
+            "state_file_enabled": self.config.state_file.is_some(),
+            "tenant_count": rows.len(),
+            "tenants": rows,
+        })
     }
 
     fn reload_policy_from_disk(&self, source: &str) -> Result<(usize, u64), String> {
@@ -2461,6 +2560,46 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
                 );
             }
         }
+        return;
+    }
+
+    if method == "GET" && (clean_path == "/admin/policy" || clean_path == "/admin/tenants") {
+        if let Some(ref expected_key) = state.config.proxy_api_key {
+            if !verify_proxy_auth(expected_key, &headers) {
+                if let Ok(mut m) = state.metrics.lock() {
+                    m.record_unauthorized();
+                }
+                let mut auth_hdrs = cors_headers_for(cors_origin, false);
+                auth_hdrs.push((
+                    "WWW-Authenticate".to_owned(),
+                    "Bearer realm=\"ctxir-proxy\"".to_owned(),
+                ));
+                let err = json!({"error": "unauthorized: valid X-Ctxir-Api-Key or Bearer token required"}).to_string();
+                let _ = write_simple_response(
+                    &mut client,
+                    401,
+                    "Unauthorized",
+                    "application/json",
+                    &auth_hdrs,
+                    err.as_bytes(),
+                );
+                return;
+            }
+        }
+        let body = if clean_path == "/admin/policy" {
+            state.admin_policy_json().to_string()
+        } else {
+            state.admin_tenants_json().to_string()
+        };
+        let resp_hdrs = cors_headers_for(cors_origin, false);
+        let _ = write_simple_response(
+            &mut client,
+            200,
+            "OK",
+            "application/json",
+            &resp_hdrs,
+            body.as_bytes(),
+        );
         return;
     }
 
@@ -4843,5 +4982,89 @@ mod tests {
 
         let _ = std::fs::remove_file(&policy_path);
         let _ = std::fs::remove_file(&state_path);
+    }
+
+    #[test]
+    fn rust_proxy_admin_policy_and_tenants_governance_api() {
+        let (up_addr, _seen) = start_stub_upstream();
+        let uniq = unix_time_nanos();
+        let policy_path = std::env::temp_dir().join(format!("ctxir_admin_gov_{uniq}.json"));
+        std::fs::write(
+            &policy_path,
+            json!({
+                "default": { "rpm": 60, "burst": 10, "daily_tokens": 1000, "allowed_models": ["gpt-4o-mini"] },
+                "tenants": {
+                    "enterprise": { "rpm": 600, "daily_tokens": 50000, "allowed_models": [] }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let cfg = ProxyConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            upstream_base_url: format!("http://{up_addr}"),
+            proxy_api_key: Some("gov-admin-secret-30".to_owned()),
+            policy_file: Some(policy_path.to_string_lossy().into_owned()),
+            webhook_secret: Some("whsec_never_expose_me".to_owned()),
+            ..ProxyConfig::default()
+        };
+        let mut server = ProxyServer::start(cfg).unwrap();
+        let addr = server.addr();
+
+        // 1. Both admin introspection routes require proxy auth
+        assert!(http_request(addr, "GET /admin/policy HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .contains("401 Unauthorized"));
+        assert!(http_request(addr, "GET /admin/tenants HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .contains("401 Unauthorized"));
+
+        // 2. Make one request as tenant `starter` (inherits default policy)
+        let body = json!({
+            "model": "gpt-4o-mini",
+            "messages": [{"role": "user", "content": "Hello governance"}]
+        })
+        .to_string();
+        let req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nX-Ctxir-Api-Key: gov-admin-secret-30\r\nX-Ctxir-Tenant: starter\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        assert!(http_request(addr, &req).contains("200 OK"));
+
+        // 3. Authenticated GET /admin/policy returns sanitized policy config with zero secret leakage
+        let pol_resp = http_request(
+            addr,
+            "GET /admin/policy HTTP/1.1\r\nHost: localhost\r\nX-Ctxir-Api-Key: gov-admin-secret-30\r\n\r\n",
+        );
+        assert!(pol_resp.contains("200 OK"), "got: {pol_resp}");
+        assert!(!pol_resp.contains("gov-admin-secret-30"));
+        assert!(!pol_resp.contains("whsec_never_expose_me"));
+        let (_, pol_body) = pol_resp.split_once("\r\n\r\n").unwrap();
+        let pol_json: Value = serde_json::from_str(pol_body).unwrap();
+        assert_eq!(pol_json["policy_loaded"], true);
+        assert_eq!(pol_json["default"]["daily_tokens"], 1000);
+        assert_eq!(pol_json["tenants"]["enterprise"]["daily_tokens"], 50000);
+
+        // 4. Authenticated GET /admin/tenants merges configured + active tenants with utilization metrics
+        let ten_resp = http_request(
+            addr,
+            "GET /admin/tenants HTTP/1.1\r\nHost: localhost\r\nX-Ctxir-Api-Key: gov-admin-secret-30\r\n\r\n",
+        );
+        assert!(ten_resp.contains("200 OK"), "got: {ten_resp}");
+        let (_, ten_body) = ten_resp.split_once("\r\n\r\n").unwrap();
+        let ten_json: Value = serde_json::from_str(ten_body).unwrap();
+        assert_eq!(ten_json["tenant_count"], 2);
+        let tenants = ten_json["tenants"].as_array().unwrap();
+        assert_eq!(tenants[0]["tenant"], "enterprise");
+        assert_eq!(tenants[0]["tokens_used_today"], 0);
+        assert_eq!(tenants[0]["daily_tokens_limit"], 50000);
+        assert_eq!(tenants[1]["tenant"], "starter");
+        assert!(tenants[1]["tokens_used_today"].as_u64().unwrap() > 0);
+        assert_eq!(tenants[1]["daily_tokens_limit"], 1000);
+        assert!(tenants[1]["quota_utilization_ratio"].as_f64().unwrap() > 0.0);
+
+        server.shutdown();
+        let _ = std::fs::remove_file(&policy_path);
     }
 }

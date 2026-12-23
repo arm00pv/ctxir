@@ -7,7 +7,7 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
-    image: ghcr.io/arm00pv/ctxir:1.8.0
+    image: ghcr.io/arm00pv/ctxir:1.9.0
     ports:
       - "${CTXIR_PORT:-8787}:8787"
     environment:

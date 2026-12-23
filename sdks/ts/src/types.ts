@@ -135,6 +135,45 @@ export interface PolicyReloadResponse {
   error?: string;
 }
 
+export interface TenantPolicyTier {
+  rpm: number | null;
+  burst: number | null;
+  daily_tokens: number | null;
+  allowed_models: string[] | null;
+}
+
+export interface AdminPolicyResponse {
+  policy_loaded: boolean;
+  policy_watch_enabled: boolean;
+  policy_reloads: number;
+  policy_reload_errors: number;
+  global_defaults: {
+    rpm: number;
+    burst: number;
+    daily_tokens: number;
+  };
+  default: TenantPolicyTier | null;
+  tenants: Record<string, TenantPolicyTier>;
+}
+
+export interface TenantGovernanceStatus {
+  tenant: string;
+  tokens_used_today: number;
+  daily_tokens_limit: number;
+  tokens_remaining_today: number | null;
+  quota_utilization_ratio: number | null;
+  rpm_limit: number;
+  burst_limit: number;
+  allowed_models: string[];
+}
+
+export interface AdminTenantsResponse {
+  utc_day_epoch: number;
+  state_file_enabled: boolean;
+  tenant_count: number;
+  tenants: TenantGovernanceStatus[];
+}
+
 export type WebhookEventName =
   | "quota_exceeded"
   | "rate_limited"

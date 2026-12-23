@@ -2,6 +2,16 @@
 
 All notable changes to `ctxir` are documented in this file.
 
+## [1.9.0] - 2026-12-23
+
+Governance introspection & live control-plane UI: authenticated `GET /admin/policy` and `GET /admin/tenants` endpoints across Rust `ctxir-proxy` and Python `ctxir proxy`, live Tenant Governance & One-Click Policy Reload panel in the built-in `/ui` Web Dashboard, OpenAPI 3.1.0 schemas, and typed `client.getPolicy()` / `client.getTenants()` methods in `@ctxir/sdk`.
+
+### Added
+- **Phase 30 — Admin Governance APIs (`GET /admin/policy`, `GET /admin/tenants`) & Web UI Governance Panel**:
+  - Added authenticated `GET /admin/policy` (returning sanitized active `default` + `tenants` tiers, global defaults, and reload counters with zero secret leakage) and `GET /admin/tenants` (merging configured policy tenants and active metered tenants with `tokens_used_today`, `daily_tokens_limit`, `tokens_remaining_today`, `quota_utilization_ratio`, `rpm_limit`, `burst_limit`, and `allowed_models`) across Rust `ctxir-proxy` and Python `ctxir proxy`.
+  - Upgraded the built-in `/ui` Web Dashboard (`crates/ctxir-proxy/src/dashboard.html` & `python/ctxir/ui.py`) with a live **Tenant Governance & Live Policy Control** panel supporting in-memory `X-Ctxir-Api-Key` entry, real-time tenant quota utilization bars, and one-click `POST /admin/policy/reload`.
+  - Documented `GET /admin/policy` and `GET /admin/tenants` in OpenAPI 3.1.0 and added `client.getPolicy()` / `client.getTenants()` with TypeScript types to `@ctxir/sdk`.
+
 ## [1.8.0] - 2026-12-23
 
 Zero-downtime SaaS operations: live policy hot-reload (authenticated `POST /admin/policy/reload` + background `--policy-watch-interval` / `CTXIR_POLICY_WATCH_INTERVAL_S`) and crash-safe persistent rolling UTC-day tenant quota snapshots (`--state-file` / `CTXIR_STATE_FILE`) across Rust `ctxir-proxy`, Python `ctxir proxy`, Helm chart, OpenAPI 3.1 contract, and `@ctxir/sdk`.

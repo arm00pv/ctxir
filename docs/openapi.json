@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "ctxir Prefix-Cache Reverse Proxy API",
-    "version": "1.8.0",
+    "version": "1.9.0",
     "summary": "Prefix-cache-safe LLM reverse proxy, multi-replica HRW affinity router, and multi-tenant gateway",
     "description": "Language-agnostic HTTP/HTTPS reverse proxy that automatically heals cache-busting volatile metadata out of system prompts, canonicalizes tool/MCP schemas, routes multi-turn sessions via BLAKE3 Rendezvous (HRW) hashing, enforces per-tenant policy tiers (RPM, token quotas, model allowlists), and emits HMAC-SHA256 signed governance webhooks.",
     "license": {
@@ -191,6 +191,65 @@
           "tokens_limit": { "type": "integer" }
         }
       },
+      "TenantPolicyTier": {
+        "type": "object",
+        "properties": {
+          "rpm": { "type": ["integer", "null"] },
+          "burst": { "type": ["integer", "null"] },
+          "daily_tokens": { "type": ["integer", "null"] },
+          "allowed_models": {
+            "type": ["array", "null"],
+            "items": { "type": "string" }
+          }
+        }
+      },
+      "AdminPolicyResponse": {
+        "type": "object",
+        "required": ["policy_loaded", "policy_watch_enabled", "policy_reloads", "policy_reload_errors", "global_defaults", "tenants"],
+        "properties": {
+          "policy_loaded": { "type": "boolean" },
+          "policy_watch_enabled": { "type": "boolean" },
+          "policy_reloads": { "type": "integer" },
+          "policy_reload_errors": { "type": "integer" },
+          "global_defaults": {
+            "type": "object",
+            "properties": {
+              "rpm": { "type": "integer" },
+              "burst": { "type": "integer" },
+              "daily_tokens": { "type": "integer" }
+            }
+          },
+          "default": { "anyOf": [{ "$ref": "#/components/schemas/TenantPolicyTier" }, { "type": "null" }] },
+          "tenants": {
+            "type": "object",
+            "additionalProperties": { "$ref": "#/components/schemas/TenantPolicyTier" }
+          }
+        }
+      },
+      "TenantGovernanceStatus": {
+        "type": "object",
+        "required": ["tenant", "tokens_used_today", "daily_tokens_limit", "rpm_limit", "burst_limit", "allowed_models"],
+        "properties": {
+          "tenant": { "type": "string" },
+          "tokens_used_today": { "type": "integer" },
+          "daily_tokens_limit": { "type": "integer" },
+          "tokens_remaining_today": { "type": ["integer", "null"] },
+          "quota_utilization_ratio": { "type": ["number", "null"] },
+          "rpm_limit": { "type": "integer" },
+          "burst_limit": { "type": "integer" },
+          "allowed_models": { "type": "array", "items": { "type": "string" } }
+        }
+      },
+      "AdminTenantsResponse": {
+        "type": "object",
+        "required": ["utc_day_epoch", "state_file_enabled", "tenant_count", "tenants"],
+        "properties": {
+          "utc_day_epoch": { "type": "integer" },
+          "state_file_enabled": { "type": "boolean" },
+          "tenant_count": { "type": "integer" },
+          "tenants": { "type": "array", "items": { "$ref": "#/components/schemas/TenantGovernanceStatus" } }
+        }
+      },
       "PolicyReloadResponse": {
         "type": "object",
         "required": ["reloaded"],
@@ -282,6 +341,40 @@
           "200": {
             "description": "HTML dashboard",
             "content": { "text/html": { "schema": { "type": "string" } } }
+          }
+        }
+      }
+    },
+    "/admin/policy": {
+      "get": {
+        "operationId": "getAdminPolicy",
+        "summary": "Read active sanitized per-tenant policy tiers and reload counters",
+        "security": [{ "CtxirApiKeyAuth": [] }, { "BearerAuth": [] }, {}],
+        "responses": {
+          "200": {
+            "description": "Active policy tiers and global defaults (secrets never included)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AdminPolicyResponse" } } }
+          },
+          "401": {
+            "description": "Unauthorized when proxy auth is enabled",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          }
+        }
+      }
+    },
+    "/admin/tenants": {
+      "get": {
+        "operationId": "getAdminTenants",
+        "summary": "List configured and active tenants with live daily token burn, utilization, and effective limits",
+        "security": [{ "CtxirApiKeyAuth": [] }, { "BearerAuth": [] }, {}],
+        "responses": {
+          "200": {
+            "description": "Per-tenant governance and daily quota utilization table",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AdminTenantsResponse" } } }
+          },
+          "401": {
+            "description": "Unauthorized when proxy auth is enabled",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
           }
         }
       }

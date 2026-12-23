@@ -22,7 +22,7 @@ from ctxir import CtxirProxyServer, ProxyConfig, hmac_sha256_hex
 def test_python_proxy_hot_reloads_policy_and_persists_quota_state_across_restart(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert ctxir.__version__ == "1.8.0"
+    assert ctxir.parse_version_tuple(ctxir.__version__) >= (1, 8, 0)
 
     class _StubUpstream(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"

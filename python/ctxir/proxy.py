@@ -99,6 +99,14 @@ class TenantPolicy:
     daily_tokens: int | None = None
     allowed_models: list[str] | None = None
 
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "rpm": self.rpm,
+            "burst": self.burst,
+            "daily_tokens": self.daily_tokens,
+            "allowed_models": list(self.allowed_models) if self.allowed_models is not None else None,
+        }
+
 
 @dataclass
 class ResolvedTenantPolicy:
@@ -321,6 +329,13 @@ class _TenantDailyTokenQuota:
     def usage_snapshot(self) -> dict[str, int]:
         with self._lock:
             return dict(self._usage)
+
+    def day_and_usage_snapshot(self) -> tuple[int, dict[str, int]]:
+        today = int(time.time()) // 86_400
+        with self._lock:
+            if today != self._day_epoch:
+                return today, {}
+            return self._day_epoch, dict(self._usage)
 
     def _persist_locked(self) -> None:
         if not self.state_file:
@@ -1022,6 +1037,10 @@ class _PolicyState:
             self._policy = new_policy
             return len(new_policy.tenants)
 
+    def snapshot(self) -> PolicyConfig | None:
+        with self._lock:
+            return self._policy
+
 
 def _build_handler_class(
     config: ProxyConfig,
@@ -1198,6 +1217,96 @@ def _build_handler_class(
                         ],
                         "extra_upstream_headers": extra_hdrs,
                         "healed_payload": healed,
+                    },
+                )
+                return
+
+            if method == "GET" and clean_path in ("/admin/policy", "/admin/tenants"):
+                if config.proxy_api_key and not _verify_proxy_auth(
+                    config.proxy_api_key, self.headers
+                ):
+                    metrics.record_unauthorized()
+                    raw = json.dumps(
+                        {
+                            "error": "unauthorized: valid X-Ctxir-Api-Key or Bearer token required"
+                        }
+                    ).encode("utf-8")
+                    self.send_response(401)
+                    self.send_header("Content-Type", "application/json")
+                    for hk, hv in self._cors_headers().items():
+                        self.send_header(hk, hv)
+                    self.send_header("WWW-Authenticate", 'Bearer realm="ctxir-proxy"')
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+
+                if clean_path == "/admin/policy":
+                    pol = policy_state.snapshot() if policy_state else None
+                    snap = metrics.snapshot()
+                    self._send_json(
+                        200,
+                        {
+                            "policy_loaded": pol is not None,
+                            "policy_watch_enabled": bool(
+                                config.policy_file and config.policy_watch_interval_s > 0.0
+                            ),
+                            "policy_reloads": snap["policy_reloads"],
+                            "policy_reload_errors": snap["policy_reload_errors"],
+                            "global_defaults": {
+                                "rpm": config.rate_limit_rpm,
+                                "burst": config.rate_limit_burst,
+                                "daily_tokens": config.tenant_daily_tokens,
+                            },
+                            "default": pol.default.to_dict() if pol is not None else None,
+                            "tenants": (
+                                {tid: tier.to_dict() for tid, tier in sorted(pol.tenants.items())}
+                                if pol is not None
+                                else {}
+                            ),
+                        },
+                    )
+                    return
+
+                utc_day, usage_map = (
+                    daily_quota.day_and_usage_snapshot()
+                    if daily_quota is not None
+                    else (int(time.time()) // 86_400, {})
+                )
+                pol = policy_state.snapshot() if policy_state else None
+                all_ids = set(usage_map.keys())
+                if pol is not None:
+                    all_ids.update(pol.tenants.keys())
+                rows: list[dict[str, Any]] = []
+                for tid in sorted(all_ids):
+                    resolved = _resolve_policy(tid)
+                    used = int(usage_map.get(tid, 0))
+                    if resolved.daily_tokens > 0:
+                        rem: int | None = max(0, resolved.daily_tokens - used)
+                        util: float | None = round(used / resolved.daily_tokens, 4)
+                    else:
+                        rem = None
+                        util = None
+                    rows.append(
+                        {
+                            "tenant": tid,
+                            "tokens_used_today": used,
+                            "daily_tokens_limit": resolved.daily_tokens,
+                            "tokens_remaining_today": rem,
+                            "quota_utilization_ratio": util,
+                            "rpm_limit": resolved.rpm,
+                            "burst_limit": resolved.burst,
+                            "allowed_models": resolved.allowed_models,
+                        }
+                    )
+                self._send_json(
+                    200,
+                    {
+                        "utc_day_epoch": utc_day,
+                        "state_file_enabled": bool(config.state_file),
+                        "tenant_count": len(rows),
+                        "tenants": rows,
                     },
                 )
                 return

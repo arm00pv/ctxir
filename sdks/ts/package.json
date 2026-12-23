@@ -1,6 +1,6 @@
 {
   "name": "@ctxir/sdk",
-  "version": "1.8.0",
+  "version": "1.9.0",
   "description": "Zero-dependency TypeScript/JavaScript SDK and drop-in OpenAI/Anthropic fetch adapter for ctxir prefix-cache reverse proxy",
   "license": "Apache-2.0",
   "type": "module",

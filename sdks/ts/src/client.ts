@@ -1,4 +1,6 @@
 import type {
+  AdminPolicyResponse,
+  AdminTenantsResponse,
   CtxirClientOptions,
   CtxirResponseMeta,
   FetchLike,
@@ -229,6 +231,28 @@ export class CtxirClient {
     });
     if (!res.ok) await this.throwForError(res);
     return (await res.json()) as PolicyReloadResponse;
+  }
+
+  /** Retrieve sanitized active per-tenant policy tiers and reload counters (`GET /admin/policy`). */
+  async getPolicy(opts?: RequestCallOptions): Promise<AdminPolicyResponse> {
+    const res = await this.fetchImpl(`${this.baseUrl}/admin/policy`, {
+      method: "GET",
+      headers: this.buildHeaders(opts, false),
+      signal: opts?.signal,
+    });
+    if (!res.ok) await this.throwForError(res);
+    return (await res.json()) as AdminPolicyResponse;
+  }
+
+  /** List configured and active tenants with live daily token utilization (`GET /admin/tenants`). */
+  async getTenants(opts?: RequestCallOptions): Promise<AdminTenantsResponse> {
+    const res = await this.fetchImpl(`${this.baseUrl}/admin/tenants`, {
+      method: "GET",
+      headers: this.buildHeaders(opts, false),
+      signal: opts?.signal,
+    });
+    if (!res.ok) await this.throwForError(res);
+    return (await res.json()) as AdminTenantsResponse;
   }
 
   private async postProxy<T>(

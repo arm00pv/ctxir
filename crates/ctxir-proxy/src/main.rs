@@ -34,6 +34,8 @@ ENDPOINTS:
   POST /v1/chat/completions   OpenAI / DeepSeek / Ollama / vLLM auto-healing proxy
   POST /v1/responses          OpenAI Responses API auto-healing proxy
   POST /v1/messages           Anthropic Messages API auto-healing proxy
+  GET  /admin/policy          Authenticated active tenant policy introspection
+  GET  /admin/tenants         Authenticated per-tenant quota & tier status
   POST /admin/policy/reload   Authenticated zero-downtime policy hot-reload
   GET  /ui                    Built-in live Web UI & prefix-heal playground
   GET  /openapi.json          OpenAPI 3.1.0 machine-readable API contract

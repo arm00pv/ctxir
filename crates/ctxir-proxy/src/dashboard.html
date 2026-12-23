@@ -56,15 +56,15 @@
     .badge.good { background: rgba(52, 211, 153, 0.14); color: var(--good); border-color: rgba(52, 211, 153, 0.35); }
     .badge.warn { background: rgba(251, 191, 36, 0.14); color: var(--warn); border-color: rgba(251, 191, 36, 0.35); }
     .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-    button, select {
+    button, select, input {
       background: var(--panel-alt);
       color: var(--text);
       border: 1px solid var(--border);
       border-radius: 8px;
       padding: 7px 12px;
       font-size: 0.82rem;
-      cursor: pointer;
     }
+    button, select { cursor: pointer; }
     button:hover { border-color: var(--accent); }
     button.primary {
       background: linear-gradient(135deg, #0284c7, #2563eb);
@@ -232,6 +232,32 @@
       </div>
     </section>
 
+    <section id="governance-section" class="card">
+      <h2>Tenant Governance &amp; Live Policy Control (/admin/tenants &amp; /admin/policy/reload)</h2>
+      <div class="row-actions">
+        <input id="admin-key-input" type="password" placeholder="Optional X-Ctxir-Api-Key (in-memory only)" autocomplete="off" style="min-width:260px;">
+        <button id="refresh-tenants-btn">Refresh Tenants</button>
+        <button id="reload-policy-btn" class="primary">Reload Policy</button>
+        <span id="gov-status" class="muted"></span>
+      </div>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>Tenant</th>
+              <th>Daily Tokens Used / Limit</th>
+              <th>Utilization</th>
+              <th>RPM / Burst</th>
+              <th>Allowed Models</th>
+            </tr>
+          </thead>
+          <tbody id="tenants-body">
+            <tr><td colspan="5" class="muted">No tenant quota or policy tiers loaded yet.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
     <section class="card">
       <h2>Interactive Prefix-Heal Playground (POST /ui/inspect)</h2>
       <div class="row-actions">
@@ -365,6 +391,70 @@
       } catch (_) {}
     }
 
+    function adminHeaders(extra) {
+      const hdrs = Object.assign({}, extra || {});
+      const key = (document.getElementById("admin-key-input").value || "").trim();
+      if (key) hdrs["X-Ctxir-Api-Key"] = key;
+      return hdrs;
+    }
+
+    async function refreshTenants() {
+      const statusEl = document.getElementById("gov-status");
+      const tbody = document.getElementById("tenants-body");
+      try {
+        const res = await fetch("/admin/tenants", { headers: adminHeaders() });
+        if (res.status === 401) {
+          statusEl.textContent = "Proxy auth enabled — enter X-Ctxir-Api-Key to view tenants or reload policy.";
+          return;
+        }
+        if (!res.ok) {
+          statusEl.textContent = "Governance API HTTP " + res.status;
+          return;
+        }
+        const data = await res.json();
+        const rows = data.tenants || [];
+        statusEl.textContent = `Tenants: ${rows.length} · State file: ${data.state_file_enabled ? "on" : "off"}`;
+        if (rows.length === 0) {
+          tbody.innerHTML = '<tr><td colspan="5" class="muted">No tenant usage or per-tenant policy overrides recorded yet.</td></tr>';
+          return;
+        }
+        tbody.innerHTML = rows.map(t => {
+          const lim = t.daily_tokens_limit > 0 ? String(t.daily_tokens_limit) : "unlimited";
+          const pct = t.quota_utilization_ratio !== null && t.quota_utilization_ratio !== undefined
+            ? Math.min(100, Math.round(Number(t.quota_utilization_ratio) * 100))
+            : 0;
+          const pctLabel = t.quota_utilization_ratio !== null && t.quota_utilization_ratio !== undefined
+            ? (Number(t.quota_utilization_ratio) * 100).toFixed(1) + "%"
+            : "—";
+          const models = (t.allowed_models && t.allowed_models.length) ? t.allowed_models.join(", ") : "* (all)";
+          return `<tr>
+            <td>${escapeHtml(t.tenant)}</td>
+            <td>${escapeHtml(t.tokens_used_today)} / ${escapeHtml(lim)}</td>
+            <td><div class="bar-track" style="width:110px;display:inline-block;vertical-align:middle;margin-right:6px;"><div class="bar-fill" style="width:${pct}%"></div></div>${escapeHtml(pctLabel)}</td>
+            <td>${escapeHtml(t.rpm_limit || "∞")} / ${escapeHtml(t.burst_limit || "—")}</td>
+            <td>${escapeHtml(models)}</td>
+          </tr>`;
+        }).join("");
+      } catch (_) {}
+    }
+
+    async function reloadPolicy() {
+      const statusEl = document.getElementById("gov-status");
+      statusEl.textContent = "Reloading policy file…";
+      try {
+        const res = await fetch("/admin/policy/reload", { method: "POST", headers: adminHeaders() });
+        const data = await res.json();
+        if (res.ok && data.reloaded) {
+          statusEl.textContent = `Policy reloaded (#${data.reload_count}, ${data.tenants_count} tenants).`;
+          refreshTenants();
+        } else {
+          statusEl.textContent = "Reload failed (" + res.status + "): " + (data.error || "unknown error");
+        }
+      } catch (err) {
+        statusEl.textContent = "Reload error: " + err;
+      }
+    }
+
     async function runInspect() {
       const path = document.getElementById("inspect-path").value;
       const outEl = document.getElementById("inspect-out");
@@ -372,7 +462,7 @@
         const body = JSON.parse(document.getElementById("inspect-in").value);
         const res = await fetch("/ui/inspect", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: adminHeaders({ "Content-Type": "application/json" }),
           body: JSON.stringify({ path, body })
         });
         const data = await res.json();
@@ -410,11 +500,14 @@
     document.getElementById("inspect-path").addEventListener("change", setSample);
     document.getElementById("load-sample").addEventListener("click", setSample);
     document.getElementById("run-inspect").addEventListener("click", runInspect);
+    document.getElementById("refresh-tenants-btn").addEventListener("click", refreshTenants);
+    document.getElementById("reload-policy-btn").addEventListener("click", reloadPolicy);
 
     setSample();
     loadHealth();
     refreshMetrics();
-    setInterval(refreshMetrics, 2000);
+    refreshTenants();
+    setInterval(() => { refreshMetrics(); if (polling) refreshTenants(); }, 2000);
   </script>
 </body>
 </html>
