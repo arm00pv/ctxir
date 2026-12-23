@@ -2,6 +2,16 @@
 
 All notable changes to `ctxir` are documented in this file.
 
+## [1.5.0] - 2026-12-23
+
+Multi-tenant SaaS & extension platform gateway controls: constant-time inbound proxy authentication (`--proxy-api-key` / `CTXIR_PROXY_API_KEY`) and per-tenant rolling UTC-day input token quotas (`--tenant-daily-tokens` / `CTXIR_TENANT_DAILY_TOKENS`) across Rust `ctxir-proxy`, Python `ctxir proxy`, and the Kubernetes Helm chart.
+
+### Added
+- **Phase 26 — Constant-Time Inbound Proxy Auth & Per-Tenant Daily Token Quotas**:
+  - Added constant-time inbound proxy authentication (`--proxy-api-key` / `CTXIR_PROXY_API_KEY`) protecting `/v1/*` and `/ui/inspect` while keeping `/health` open for Kubernetes probes. Supports dual-header `X-Ctxir-Api-Key` (stripped before upstream forwarding so upstream provider `Authorization: Bearer sk-...` passes through untouched) as well as `Authorization: Bearer <proxy-key>` fallback, returning HTTP `401 Unauthorized` + `WWW-Authenticate` on failure.
+  - Added pre-upstream per-tenant rolling UTC-day input token quota enforcement (`--tenant-daily-tokens` / `CTXIR_TENANT_DAILY_TOKENS`) metered from `ctxir-core`'s calibrated `ContextFrame.total_tokens()`, returning `X-Ctxir-Tenant-Tokens-Used` / `-Remaining` / `-Limit` headers on allowed calls and HTTP `429 Too Many Requests` + `Retry-After` (seconds until UTC midnight) on overflow.
+  - Exposed `proxy_auth_enabled` & `tenant_daily_tokens` in `GET /health`, `tenant_tokens_today` in `GET /metrics`, Prometheus metrics (`ctxir_proxy_unauthorized_requests_total`, `ctxir_proxy_quota_exceeded_requests_total`, `ctxir_proxy_tenant_tokens_today{tenant="..."}`), and secret-backed `proxy.proxyApiKeySecret` + `proxy.tenantDailyTokens` in `charts/ctxir-proxy`.
+
 ## [1.4.0] - 2026-12-23
 
 SaaS OpenTelemetry OTLP auth headers (`--otlp-headers` / `CTXIR_OTLP_HEADERS`) and per-tenant token-bucket rate limiting (`--rate-limit-rpm` / `--rate-limit-burst`) across both Rust `ctxir-proxy`, Python `ctxir proxy`, and the Kubernetes Helm chart.

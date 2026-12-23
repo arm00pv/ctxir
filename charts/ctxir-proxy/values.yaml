@@ -4,7 +4,7 @@ replicaCount: 2
 image:
   repository: ghcr.io/arm00pv/ctxir
   pullPolicy: IfNotPresent
-  tag: "1.4.0"
+  tag: "1.5.0"
 
 imagePullSecrets: []
 nameOverride: ""
@@ -43,6 +43,12 @@ proxy:
   # Optional per-tenant token-bucket rate limiting on LLM API routes (0 disables).
   rateLimitRpm: 0
   rateLimitBurst: 0
+  # Optional Kubernetes Secret holding `CTXIR_PROXY_API_KEY` for inbound proxy authentication.
+  proxyApiKeySecret:
+    existingSecret: ""
+    key: "proxy-api-key"
+  # Optional per-tenant rolling UTC-day input token quota (0 disables).
+  tenantDailyTokens: 0
 
 service:
   type: ClusterIP

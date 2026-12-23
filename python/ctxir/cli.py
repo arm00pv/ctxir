@@ -180,6 +180,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Optional token-bucket burst size (env: CTXIR_RATE_LIMIT_BURST, 0=rpm)",
     )
     p_proxy.add_argument(
+        "--proxy-api-key",
+        default=None,
+        help="Optional inbound proxy auth secret (X-Ctxir-Api-Key or Bearer; env: CTXIR_PROXY_API_KEY)",
+    )
+    p_proxy.add_argument(
+        "--tenant-daily-tokens",
+        type=int,
+        default=None,
+        help="Optional per-tenant rolling UTC-day input token quota (env: CTXIR_TENANT_DAILY_TOKENS, 0=off)",
+    )
+    p_proxy.add_argument(
         "--anthropic-ttl",
         choices=["5m", "1h"],
         default=None,
@@ -430,6 +441,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             otlp_headers=parse_otlp_headers(args.otlp_headers) if args.otlp_headers else None,
             rate_limit_rpm=args.rate_limit_rpm,
             rate_limit_burst=args.rate_limit_burst,
+            proxy_api_key=args.proxy_api_key,
+            tenant_daily_tokens=args.tenant_daily_tokens,
             trace_recorder=recorder,
         )
         server = CtxirProxyServer(cfg)

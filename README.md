@@ -45,6 +45,7 @@ Modern inference engines save 50–90% on GPU prefill compute and API costs by r
 - **Phase 23 (Done — `v1.2.0`):** Enterprise internal-PKI custom PEM CA bundle support (`--ca-cert` / `CTXIR_CA_CERT`) across both Rust `ctxir-proxy` and Python `ctxir proxy`, plus a hardened Kubernetes Helm v3 chart ([charts/ctxir-proxy](charts/ctxir-proxy)) with optional `ServiceMonitor`, `PodDisruptionBudget`, and Grafana dashboard ConfigMap.
 - **Phase 24 (Done — `v1.3.0`):** Native non-blocking OpenTelemetry OTLP/JSON span push (`--otlp-endpoint` / `CTXIR_OTLP_ENDPOINT`) in both Rust `ctxir-proxy` and Python `ctxir proxy`, plus automated OCI Helm chart publishing to `oci://ghcr.io/arm00pv/charts/ctxir-proxy`.
 - **Phase 25 (Done — `v1.4.0`):** SaaS OTLP auth headers (`--otlp-headers` / `CTXIR_OTLP_HEADERS`, secret-backed in Helm) and per-tenant token-bucket rate limiting (`--rate-limit-rpm` / `--rate-limit-burst`, HTTP 429 + `Retry-After` + `X-RateLimit-*`) across Rust `ctxir-proxy` and Python `ctxir proxy`.
+- **Phase 26 (Done — `v1.5.0`):** Constant-time inbound proxy authentication (`--proxy-api-key` / `CTXIR_PROXY_API_KEY` with dual-header `X-Ctxir-Api-Key` stripping) and per-tenant rolling UTC-day input token quota enforcement (`--tenant-daily-tokens` / `CTXIR_TENANT_DAILY_TOKENS`) with live per-tenant usage headers and Prometheus gauges.
 
 ## Quickstart
 

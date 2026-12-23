@@ -88,6 +88,17 @@ spec:
               value: {{ .Values.proxy.rateLimitBurst | quote }}
             {{- end }}
             {{- end }}
+            {{- if .Values.proxy.proxyApiKeySecret.existingSecret }}
+            - name: CTXIR_PROXY_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.proxy.proxyApiKeySecret.existingSecret }}
+                  key: {{ .Values.proxy.proxyApiKeySecret.key | default "proxy-api-key" }}
+            {{- end }}
+            {{- if gt (int .Values.proxy.tenantDailyTokens) 0 }}
+            - name: CTXIR_TENANT_DAILY_TOKENS
+              value: {{ .Values.proxy.tenantDailyTokens | quote }}
+            {{- end }}
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
           resources:

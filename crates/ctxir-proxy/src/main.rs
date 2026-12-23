@@ -14,6 +14,7 @@ USAGE:
               [--otlp-endpoint <http(s)://collector:4318/v1/traces>]
               [--otlp-service-name <name>] [--otlp-headers <k=v,k2=v2>]
               [--rate-limit-rpm <n>] [--rate-limit-burst <n>]
+              [--proxy-api-key <key>] [--tenant-daily-tokens <n>]
               [--anthropic-ttl 5m|1h] [--strict-lint] [--no-extract-volatile]
 
 ENVIRONMENT VARIABLES:
@@ -21,6 +22,7 @@ ENVIRONMENT VARIABLES:
   CTXIR_HEALTH_INTERVAL_S, CTXIR_HEALTH_PATH, CTXIR_CA_CERT,
   CTXIR_OTLP_ENDPOINT, CTXIR_OTLP_SERVICE_NAME, CTXIR_OTLP_HEADERS,
   CTXIR_RATE_LIMIT_RPM, CTXIR_RATE_LIMIT_BURST,
+  CTXIR_PROXY_API_KEY, CTXIR_TENANT_DAILY_TOKENS,
   CTXIR_ANTHROPIC_TTL, CTXIR_STRICT_LINT, CTXIR_NO_EXTRACT_VOLATILE
 
 ENDPOINTS:
@@ -174,6 +176,27 @@ fn main() -> ExitCode {
                     Some(n) => cfg.rate_limit_burst = n,
                     None => {
                         eprintln!("error: --rate-limit-burst requires a non-negative integer");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            "--proxy-api-key" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    if !v.is_empty() {
+                        cfg.proxy_api_key = Some(v.clone());
+                    }
+                } else {
+                    eprintln!("error: --proxy-api-key requires a non-empty secret key");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--tenant-daily-tokens" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<u64>().ok()) {
+                    Some(n) => cfg.tenant_daily_tokens = n,
+                    None => {
+                        eprintln!("error: --tenant-daily-tokens requires a non-negative integer");
                         return ExitCode::FAILURE;
                     }
                 }

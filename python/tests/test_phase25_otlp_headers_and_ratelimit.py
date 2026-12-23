@@ -20,7 +20,7 @@ from ctxir import CtxirProxyServer, ProxyConfig, parse_otlp_headers
 def test_python_proxy_otlp_auth_headers_and_per_tenant_rate_limiting(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    assert ctxir.__version__ == "1.4.0"
+    assert ctxir.parse_version_tuple(ctxir.__version__) >= (1, 4, 0)
 
     parsed = parse_otlp_headers("Authorization=Bearer tok-abc==, X-Honeycomb-Team=hc-42")
     assert parsed == {"Authorization": "Bearer tok-abc==", "X-Honeycomb-Team": "hc-42"}

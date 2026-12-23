@@ -10,6 +10,7 @@ protection simply by pointing their `BASE_URL` at `http://127.0.0.1:8787`.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -49,6 +50,7 @@ _HOP_BY_HOP_HEADERS: frozenset[str] = frozenset(
         "host",
         "content-length",
         "accept-encoding",
+        "x-ctxir-api-key",
     }
 )
 
@@ -116,6 +118,49 @@ def _extract_tenant_key(headers: dict[str, str]) -> str:
     return "default"
 
 
+def _verify_proxy_auth(expected_key: str, headers: Any) -> bool:
+    """Constant-time validation against `X-Ctxir-Api-Key` or `Authorization: Bearer ...`."""
+    exp = expected_key.encode("utf-8")
+    x_key = (headers.get("X-Ctxir-Api-Key") or "").strip()
+    if x_key and hmac.compare_digest(x_key.encode("utf-8"), exp):
+        return True
+    auth = (headers.get("Authorization") or "").strip()
+    if auth:
+        token = auth[7:] if auth.lower().startswith("bearer ") else auth
+        if hmac.compare_digest(token.encode("utf-8"), exp):
+            return True
+    return False
+
+
+class _TenantDailyTokenQuota:
+    """Thread-safe per-tenant rolling UTC-day input token quota tracker."""
+
+    def __init__(self, daily_limit: int) -> None:
+        self.daily_limit = int(daily_limit)
+        self._day_epoch = int(time.time()) // 86_400
+        self._usage: dict[str, int] = {}
+        self._lock = threading.Lock()
+
+    def try_consume(self, tenant: str, tokens: int) -> tuple[bool, int, int, int, bool]:
+        """Return `(allowed, used, remaining, retry_after_secs, day_rolled)`."""
+        now_s = int(time.time())
+        today = now_s // 86_400
+        secs_left = max(1, 86_400 - (now_s % 86_400))
+        with self._lock:
+            rolled = False
+            if today != self._day_epoch:
+                self._day_epoch = today
+                self._usage.clear()
+                rolled = True
+            current = self._usage.get(tenant, 0)
+            nxt = current + max(0, int(tokens))
+            if nxt > self.daily_limit:
+                return False, current, 0, secs_left, rolled
+            if len(self._usage) < 4096 or tenant in self._usage:
+                self._usage[tenant] = nxt
+            return True, nxt, max(0, self.daily_limit - nxt), 0, rolled
+
+
 @dataclass
 class ProxyConfig:
     """Configuration for [`CtxirProxyServer`]."""
@@ -139,6 +184,8 @@ class ProxyConfig:
     otlp_headers: dict[str, str] = field(default_factory=dict)
     rate_limit_rpm: int = 0
     rate_limit_burst: int = 0
+    proxy_api_key: str | None = None
+    tenant_daily_tokens: int = 0
     trace_recorder: TraceRecorder | None = None
 
     def effective_upstreams(self) -> list[str]:
@@ -185,6 +232,8 @@ class ProxyConfig:
             "otlp_headers": parse_otlp_headers(os.environ.get("CTXIR_OTLP_HEADERS", "")),
             "rate_limit_rpm": int(os.environ.get("CTXIR_RATE_LIMIT_RPM") or "0"),
             "rate_limit_burst": int(os.environ.get("CTXIR_RATE_LIMIT_BURST") or "0"),
+            "proxy_api_key": (os.environ.get("CTXIR_PROXY_API_KEY") or "").strip() or None,
+            "tenant_daily_tokens": int(os.environ.get("CTXIR_TENANT_DAILY_TOKENS") or "0"),
             "trace_recorder": recorder,
         }
         for key, value in overrides.items():
@@ -206,6 +255,8 @@ class ProxyMetrics:
     volatile_lines_extracted: int = 0
     failover_events: int = 0
     rate_limited_requests: int = 0
+    unauthorized_requests: int = 0
+    quota_exceeded_requests: int = 0
     otlp_spans_exported: int = 0
     otlp_export_errors: int = 0
     _sim_hit_sum: float = 0.0
@@ -214,6 +265,7 @@ class ProxyMetrics:
     _protocol_counts: dict[str, int] = field(default_factory=dict)
     _replica_counts: dict[str, int] = field(default_factory=dict)
     _replica_health: dict[str, bool] = field(default_factory=dict)
+    _tenant_tokens_today: dict[str, int] = field(default_factory=dict)
     _recent_events: list[dict[str, Any]] = field(default_factory=list)
     last_stable_prefix_hash: str | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
@@ -278,6 +330,26 @@ class ProxyMetrics:
             self.requests_total += 1
             self.rate_limited_requests += 1
 
+    def record_unauthorized(self) -> None:
+        with self._lock:
+            self.requests_total += 1
+            self.unauthorized_requests += 1
+
+    def record_quota_exceeded(self) -> None:
+        with self._lock:
+            self.requests_total += 1
+            self.quota_exceeded_requests += 1
+
+    def set_tenant_tokens_today(self, tenant: str, used: int) -> None:
+        with self._lock:
+            if len(self._tenant_tokens_today) >= 4096 and tenant not in self._tenant_tokens_today:
+                return
+            self._tenant_tokens_today[tenant] = int(used)
+
+    def reset_tenant_tokens_today(self) -> None:
+        with self._lock:
+            self._tenant_tokens_today.clear()
+
     def record_otlp_exported(self) -> None:
         with self._lock:
             self.otlp_spans_exported += 1
@@ -309,6 +381,8 @@ class ProxyMetrics:
                 "volatile_lines_extracted": self.volatile_lines_extracted,
                 "failover_events": self.failover_events,
                 "rate_limited_requests": self.rate_limited_requests,
+                "unauthorized_requests": self.unauthorized_requests,
+                "quota_exceeded_requests": self.quota_exceeded_requests,
                 "otlp_spans_exported": self.otlp_spans_exported,
                 "otlp_export_errors": self.otlp_export_errors,
                 "avg_simulated_cache_hit_ratio": round(avg_hit, 6),
@@ -316,6 +390,7 @@ class ProxyMetrics:
                 "requests_by_protocol": dict(sorted(self._protocol_counts.items())),
                 "requests_by_replica": dict(sorted(self._replica_counts.items())),
                 "replica_health": dict(sorted(self._replica_health.items())),
+                "tenant_tokens_today": dict(sorted(self._tenant_tokens_today.items())),
                 "last_stable_prefix_hash": self.last_stable_prefix_hash,
                 "recent_events": list(self._recent_events),
             }
@@ -345,6 +420,12 @@ class ProxyMetrics:
             "# HELP ctxir_proxy_rate_limited_requests_total LLM requests rejected with HTTP 429 by per-tenant token-bucket rate limiting.",
             "# TYPE ctxir_proxy_rate_limited_requests_total counter",
             f"ctxir_proxy_rate_limited_requests_total {snap['rate_limited_requests']}",
+            "# HELP ctxir_proxy_unauthorized_requests_total Requests rejected with HTTP 401 by inbound proxy authentication.",
+            "# TYPE ctxir_proxy_unauthorized_requests_total counter",
+            f"ctxir_proxy_unauthorized_requests_total {snap['unauthorized_requests']}",
+            "# HELP ctxir_proxy_quota_exceeded_requests_total Requests rejected with HTTP 429 by per-tenant daily input token quota.",
+            "# TYPE ctxir_proxy_quota_exceeded_requests_total counter",
+            f"ctxir_proxy_quota_exceeded_requests_total {snap['quota_exceeded_requests']}",
             "# HELP ctxir_proxy_otlp_spans_exported_total OpenTelemetry OTLP/JSON spans successfully pushed to the configured collector.",
             "# TYPE ctxir_proxy_otlp_spans_exported_total counter",
             f"ctxir_proxy_otlp_spans_exported_total {snap['otlp_spans_exported']}",
@@ -379,6 +460,13 @@ class ProxyMetrics:
             lines.append(
                 f'ctxir_proxy_replica_healthy{{replica="{safe_rep}"}} {1 if healthy else 0}'
             )
+        lines.append(
+            "# HELP ctxir_proxy_tenant_tokens_today Metered input tokens consumed by each tenant in the current UTC day."
+        )
+        lines.append("# TYPE ctxir_proxy_tenant_tokens_today gauge")
+        for tenant, used in snap["tenant_tokens_today"].items():
+            safe_t = str(tenant).replace("\\", "\\\\").replace('"', '\\"')
+            lines.append(f'ctxir_proxy_tenant_tokens_today{{tenant="{safe_t}"}} {used}')
         return "\n".join(lines) + "\n"
 
 
@@ -621,6 +709,7 @@ def _build_handler_class(
     ssl_context: ssl.SSLContext | None = None,
     otlp_queue: queue.Queue[dict[str, Any] | None] | None = None,
     rate_limiter: _TenantRateLimiter | None = None,
+    daily_quota: _TenantDailyTokenQuota | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     class _CtxirProxyHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -659,8 +748,25 @@ def _build_handler_class(
                 if content_length > config.max_body_bytes:
                     self._send_json(413, {"error": "request body exceeds max_body_bytes limit"})
                     return
+                raw_in = self.rfile.read(content_length) if content_length > 0 else b"{}"
+                if config.proxy_api_key and not _verify_proxy_auth(
+                    config.proxy_api_key, self.headers
+                ):
+                    metrics.record_unauthorized()
+                    raw = json.dumps(
+                        {
+                            "error": "unauthorized: valid X-Ctxir-Api-Key or Bearer token required"
+                        }
+                    ).encode("utf-8")
+                    self.send_response(401)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("WWW-Authenticate", 'Bearer realm="ctxir-proxy"')
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
                 try:
-                    raw_in = self.rfile.read(content_length) if content_length > 0 else b"{}"
                     envelope = json.loads(raw_in.decode("utf-8"))
                     target_path = str(envelope.get("path") or "/v1/chat/completions")
                     body = envelope.get("body")
@@ -716,7 +822,9 @@ def _build_handler_class(
                         "tls_enabled": True,
                         "custom_ca_loaded": ssl_context is not None,
                         "otlp_enabled": otlp_queue is not None,
+                        "proxy_auth_enabled": bool(config.proxy_api_key),
                         "rate_limit_rpm": config.rate_limit_rpm,
+                        "tenant_daily_tokens": config.tenant_daily_tokens,
                         "upstream": config.upstream_base_url,
                         "upstreams": config.effective_upstreams(),
                         "replica_health": metrics.replica_health_snapshot(),
@@ -745,10 +853,25 @@ def _build_handler_class(
                 return
 
             raw_body = self.rfile.read(content_length) if content_length > 0 else b""
+
+            if config.proxy_api_key and not _verify_proxy_auth(config.proxy_api_key, self.headers):
+                metrics.record_unauthorized()
+                raw = json.dumps(
+                    {"error": "unauthorized: valid X-Ctxir-Api-Key or Bearer token required"}
+                ).encode("utf-8")
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("WWW-Authenticate", 'Bearer realm="ctxir-proxy"')
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(raw)
+                return
             forward_headers: dict[str, str] = {}
             for k, v in self.headers.items():
                 if k.lower() not in _HOP_BY_HOP_HEADERS:
                     forward_headers[k] = v
+            tenant_key = _extract_tenant_key(forward_headers)
 
             ctxir_resp_headers: dict[str, str] = {}
             if (
@@ -756,8 +879,7 @@ def _build_handler_class(
                 and method == "POST"
                 and _detect_route_protocol(self.path) is not None
             ):
-                tenant = _extract_tenant_key(forward_headers)
-                allowed, remaining, retry_after = rate_limiter.check(tenant)
+                allowed, remaining, retry_after = rate_limiter.check(tenant_key)
                 if not allowed:
                     metrics.record_rate_limited()
                     raw = json.dumps(
@@ -802,6 +924,43 @@ def _build_handler_class(
                         return
 
                     if audit is not None:
+                        if daily_quota is not None:
+                            req_tokens = int(audit.frame.estimated_tokens())
+                            q_ok, q_used, q_rem, q_retry, q_rolled = daily_quota.try_consume(
+                                tenant_key, req_tokens
+                            )
+                            if not q_ok:
+                                metrics.record_quota_exceeded()
+                                raw = json.dumps(
+                                    {
+                                        "error": "tenant daily token quota exceeded",
+                                        "tokens_used": q_used,
+                                        "tokens_requested": req_tokens,
+                                        "tokens_limit": config.tenant_daily_tokens,
+                                        "retry_after_seconds": q_retry,
+                                    }
+                                ).encode("utf-8")
+                                self.send_response(429)
+                                self.send_header("Content-Type", "application/json")
+                                self.send_header("Retry-After", str(q_retry))
+                                self.send_header("X-Ctxir-Tenant-Tokens-Used", str(q_used))
+                                self.send_header("X-Ctxir-Tenant-Tokens-Remaining", "0")
+                                self.send_header(
+                                    "X-Ctxir-Tenant-Tokens-Limit", str(config.tenant_daily_tokens)
+                                )
+                                self.send_header("Content-Length", str(len(raw)))
+                                self.send_header("Connection", "close")
+                                self.end_headers()
+                                self.wfile.write(raw)
+                                return
+                            if q_rolled:
+                                metrics.reset_tenant_tokens_today()
+                            metrics.set_tenant_tokens_today(tenant_key, q_used)
+                            ctxir_resp_headers["X-Ctxir-Tenant-Tokens-Used"] = str(q_used)
+                            ctxir_resp_headers["X-Ctxir-Tenant-Tokens-Remaining"] = str(q_rem)
+                            ctxir_resp_headers["X-Ctxir-Tenant-Tokens-Limit"] = str(
+                                config.tenant_daily_tokens
+                            )
                         outgoing_body = json.dumps(healed_body).encode("utf-8")
                         forward_headers["Content-Type"] = "application/json"
                         for hk, hv in extra_hdrs.items():
@@ -1025,6 +1184,11 @@ class CtxirProxyServer:
             if self.config.rate_limit_rpm > 0
             else None
         )
+        self._daily_quota = (
+            _TenantDailyTokenQuota(self.config.tenant_daily_tokens)
+            if self.config.tenant_daily_tokens > 0
+            else None
+        )
         self._mw_lock = threading.Lock()
         handler_cls = _build_handler_class(
             self.config,
@@ -1034,6 +1198,7 @@ class CtxirProxyServer:
             ssl_context=self._ssl_context,
             otlp_queue=self._otlp_queue,
             rate_limiter=self._rate_limiter,
+            daily_quota=self._daily_quota,
         )
         self._httpd = ThreadingHTTPServer((self.config.host, self.config.port), handler_cls)
         self._thread: threading.Thread | None = None

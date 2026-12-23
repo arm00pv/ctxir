@@ -64,6 +64,10 @@ pub struct ProxyConfig {
     pub rate_limit_rpm: u32,
     /// Optional token-bucket burst size (`0` defaults to `rate_limit_rpm`).
     pub rate_limit_burst: u32,
+    /// Optional inbound proxy bearer/API key (`X-Ctxir-Api-Key` or `Authorization: Bearer ...`; never logged).
+    pub proxy_api_key: Option<String>,
+    /// Optional per-tenant rolling UTC-day input token quota (`0` disables quota enforcement).
+    pub tenant_daily_tokens: u64,
 }
 
 impl Default for ProxyConfig {
@@ -88,6 +92,8 @@ impl Default for ProxyConfig {
             otlp_headers: Vec::new(),
             rate_limit_rpm: 0,
             rate_limit_burst: 0,
+            proxy_api_key: None,
+            tenant_daily_tokens: 0,
         }
     }
 }
@@ -218,6 +224,17 @@ impl ProxyConfig {
                 cfg.rate_limit_burst = burst;
             }
         }
+        if let Ok(v) = std::env::var("CTXIR_PROXY_API_KEY") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                cfg.proxy_api_key = Some(trimmed.to_owned());
+            }
+        }
+        if let Ok(v) = std::env::var("CTXIR_TENANT_DAILY_TOKENS") {
+            if let Ok(cap) = v.trim().parse::<u64>() {
+                cfg.tenant_daily_tokens = cap;
+            }
+        }
         cfg
     }
 }
@@ -231,6 +248,8 @@ pub struct ProxyMetrics {
     pub volatile_lines_extracted: u64,
     pub failover_events: u64,
     pub rate_limited_requests: u64,
+    pub unauthorized_requests: u64,
+    pub quota_exceeded_requests: u64,
     pub otlp_spans_exported: u64,
     pub otlp_export_errors: u64,
     sim_hit_sum: f64,
@@ -239,6 +258,7 @@ pub struct ProxyMetrics {
     protocol_counts: BTreeMap<String, u64>,
     replica_counts: BTreeMap<String, u64>,
     replica_health: BTreeMap<String, bool>,
+    tenant_tokens_today: BTreeMap<String, u64>,
     recent_events: Vec<Value>,
     pub last_stable_prefix_hash: Option<String>,
 }
@@ -308,6 +328,27 @@ impl ProxyMetrics {
         self.rate_limited_requests += 1;
     }
 
+    pub fn record_unauthorized(&mut self) {
+        self.requests_total += 1;
+        self.unauthorized_requests += 1;
+    }
+
+    pub fn record_quota_exceeded(&mut self) {
+        self.requests_total += 1;
+        self.quota_exceeded_requests += 1;
+    }
+
+    pub fn set_tenant_tokens_today(&mut self, tenant: &str, used: u64) {
+        if self.tenant_tokens_today.len() >= 4096 && !self.tenant_tokens_today.contains_key(tenant) {
+            return;
+        }
+        self.tenant_tokens_today.insert(tenant.to_owned(), used);
+    }
+
+    pub fn reset_tenant_tokens_today(&mut self) {
+        self.tenant_tokens_today.clear();
+    }
+
     pub fn record_otlp_exported(&mut self) {
         self.otlp_spans_exported += 1;
     }
@@ -343,6 +384,8 @@ impl ProxyMetrics {
             "volatile_lines_extracted": self.volatile_lines_extracted,
             "failover_events": self.failover_events,
             "rate_limited_requests": self.rate_limited_requests,
+            "unauthorized_requests": self.unauthorized_requests,
+            "quota_exceeded_requests": self.quota_exceeded_requests,
             "otlp_spans_exported": self.otlp_spans_exported,
             "otlp_export_errors": self.otlp_export_errors,
             "avg_simulated_cache_hit_ratio": self.avg_sim_hit_ratio(),
@@ -350,6 +393,7 @@ impl ProxyMetrics {
             "requests_by_protocol": self.protocol_counts,
             "requests_by_replica": self.replica_counts,
             "replica_health": self.replica_health,
+            "tenant_tokens_today": self.tenant_tokens_today,
             "last_stable_prefix_hash": self.last_stable_prefix_hash,
             "recent_events": self.recent_events,
         })
@@ -378,6 +422,12 @@ impl ProxyMetrics {
             "# HELP ctxir_proxy_rate_limited_requests_total LLM requests rejected with HTTP 429 by per-tenant token-bucket rate limiting.".to_owned(),
             "# TYPE ctxir_proxy_rate_limited_requests_total counter".to_owned(),
             format!("ctxir_proxy_rate_limited_requests_total {}", self.rate_limited_requests),
+            "# HELP ctxir_proxy_unauthorized_requests_total Requests rejected with HTTP 401 by inbound proxy authentication.".to_owned(),
+            "# TYPE ctxir_proxy_unauthorized_requests_total counter".to_owned(),
+            format!("ctxir_proxy_unauthorized_requests_total {}", self.unauthorized_requests),
+            "# HELP ctxir_proxy_quota_exceeded_requests_total Requests rejected with HTTP 429 by per-tenant daily input token quota.".to_owned(),
+            "# TYPE ctxir_proxy_quota_exceeded_requests_total counter".to_owned(),
+            format!("ctxir_proxy_quota_exceeded_requests_total {}", self.quota_exceeded_requests),
             "# HELP ctxir_proxy_otlp_spans_exported_total OpenTelemetry OTLP/JSON spans successfully pushed to the configured collector.".to_owned(),
             "# TYPE ctxir_proxy_otlp_spans_exported_total counter".to_owned(),
             format!("ctxir_proxy_otlp_spans_exported_total {}", self.otlp_spans_exported),
@@ -416,6 +466,14 @@ impl ProxyMetrics {
                 "ctxir_proxy_replica_healthy{{replica=\"{safe}\"}} {val}"
             ));
         }
+        lines.push("# HELP ctxir_proxy_tenant_tokens_today Metered input tokens consumed by each tenant in the current UTC day.".to_owned());
+        lines.push("# TYPE ctxir_proxy_tenant_tokens_today gauge".to_owned());
+        for (tenant, used) in &self.tenant_tokens_today {
+            let safe = tenant.replace('\\', "\\\\").replace('"', "\\\"");
+            lines.push(format!(
+                "ctxir_proxy_tenant_tokens_today{{tenant=\"{safe}\"}} {used}"
+            ));
+        }
         lines.push(String::new());
         lines.join("\n")
     }
@@ -425,6 +483,7 @@ impl ProxyMetrics {
 pub struct HealOutcome {
     pub protocol: &'static str,
     pub model: String,
+    pub input_tokens: usize,
     pub body: Value,
     pub extra_upstream_headers: Vec<(String, String)>,
     pub extracted_volatile_lines: Vec<String>,
@@ -763,6 +822,7 @@ pub fn heal_proxy_payload(
     Ok(Some(HealOutcome {
         protocol,
         model,
+        input_tokens: frame.estimated_tokens(),
         body: Value::Object(out),
         extra_upstream_headers,
         extracted_volatile_lines: extracted,
@@ -787,6 +847,7 @@ fn is_hop_by_hop(name: &str) -> bool {
             | "host"
             | "content-length"
             | "accept-encoding"
+            | "x-ctxir-api-key"
     )
 }
 
@@ -1352,6 +1413,91 @@ fn extract_tenant_key(headers: &[(String, String)]) -> String {
     "default".to_owned()
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let len_diff = (a.len() ^ b.len()) as u64;
+    let max_len = a.len().max(b.len());
+    let mut diff = 0u8;
+    for i in 0..max_len {
+        let x = *a.get(i).unwrap_or(&0);
+        let y = *b.get(i).unwrap_or(&0);
+        diff |= x ^ y;
+    }
+    len_diff == 0 && diff == 0
+}
+
+fn verify_proxy_auth(expected_key: &str, headers: &[(String, String)]) -> bool {
+    let expected = expected_key.as_bytes();
+    if let Some((_, v)) = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("x-ctxir-api-key"))
+    {
+        if constant_time_eq(v.trim().as_bytes(), expected) {
+            return true;
+        }
+    }
+    if let Some((_, v)) = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+    {
+        let trimmed = v.trim();
+        let token = trimmed
+            .strip_prefix("Bearer ")
+            .or_else(|| trimmed.strip_prefix("bearer "))
+            .unwrap_or(trimmed);
+        if constant_time_eq(token.as_bytes(), expected) {
+            return true;
+        }
+    }
+    false
+}
+
+fn current_utc_day_and_remaining_secs() -> (u64, u64) {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let day = secs / 86_400;
+    let remaining = (86_400 - (secs % 86_400)).max(1);
+    (day, remaining)
+}
+
+struct TenantDailyTokenQuota {
+    daily_limit: u64,
+    day_epoch: u64,
+    usage: BTreeMap<String, u64>,
+}
+
+impl TenantDailyTokenQuota {
+    fn new(daily_limit: u64) -> Self {
+        let (day, _) = current_utc_day_and_remaining_secs();
+        Self {
+            daily_limit,
+            day_epoch: day,
+            usage: BTreeMap::new(),
+        }
+    }
+
+    /// Returns `Ok((used, remaining, day_rolled))` or `Err((used, retry_after_secs))`.
+    fn try_consume(&mut self, tenant: &str, tokens: u64) -> Result<(u64, u64, bool), (u64, u64)> {
+        let (today, secs_left) = current_utc_day_and_remaining_secs();
+        let mut rolled = false;
+        if today != self.day_epoch {
+            self.day_epoch = today;
+            self.usage.clear();
+            rolled = true;
+        }
+        let current = self.usage.get(tenant).copied().unwrap_or(0);
+        let next = current.saturating_add(tokens);
+        if next > self.daily_limit {
+            return Err((current, secs_left));
+        }
+        if self.usage.len() < 4096 || self.usage.contains_key(tenant) {
+            self.usage.insert(tenant.to_owned(), next);
+        }
+        Ok((next, self.daily_limit.saturating_sub(next), rolled))
+    }
+}
+
 struct SharedState {
     config: ProxyConfig,
     upstreams: Vec<ParsedUpstream>,
@@ -1360,6 +1506,7 @@ struct SharedState {
     otlp_tx: Option<SyncSender<Option<OtlpSpanRecord>>>,
     next_span_id: AtomicU64,
     rate_limiter: Option<Mutex<TenantRateLimiter>>,
+    daily_quota: Option<Mutex<TenantDailyTokenQuota>>,
     #[cfg(feature = "tls")]
     tls_config: Arc<ClientConfig>,
     simulator: Mutex<PrefixCacheSimulator>,
@@ -1584,6 +1731,27 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
     }
 
     if method == "POST" && clean_path == "/ui/inspect" {
+        if let Some(ref expected_key) = state.config.proxy_api_key {
+            if !verify_proxy_auth(expected_key, &headers) {
+                if let Ok(mut m) = state.metrics.lock() {
+                    m.record_unauthorized();
+                }
+                let auth_hdrs = vec![(
+                    "WWW-Authenticate".to_owned(),
+                    "Bearer realm=\"ctxir-proxy\"".to_owned(),
+                )];
+                let err = json!({"error": "unauthorized: valid X-Ctxir-Api-Key or Bearer token required"}).to_string();
+                let _ = write_simple_response(
+                    &mut client,
+                    401,
+                    "Unauthorized",
+                    "application/json",
+                    &auth_hdrs,
+                    err.as_bytes(),
+                );
+                return;
+            }
+        }
         let envelope: Value = match serde_json::from_slice(&raw_body) {
             Ok(v) => v,
             Err(e) => {
@@ -1684,7 +1852,9 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
             "tls_enabled": cfg!(feature = "tls"),
             "custom_ca_loaded": state.custom_ca_loaded,
             "otlp_enabled": state.otlp_enabled,
+            "proxy_auth_enabled": state.config.proxy_api_key.is_some(),
             "rate_limit_rpm": state.config.rate_limit_rpm,
+            "tenant_daily_tokens": state.config.tenant_daily_tokens,
             "upstream": state.config.upstream_base_url,
             "upstreams": replicas,
             "replica_health": health_map,
@@ -1735,10 +1905,34 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
         return;
     }
 
+    // Optional inbound proxy authentication on all forwarded /v1/* (and non-observability) routes.
+    if let Some(ref expected_key) = state.config.proxy_api_key {
+        if !verify_proxy_auth(expected_key, &headers) {
+            if let Ok(mut m) = state.metrics.lock() {
+                m.record_unauthorized();
+            }
+            let auth_hdrs = vec![(
+                "WWW-Authenticate".to_owned(),
+                "Bearer realm=\"ctxir-proxy\"".to_owned(),
+            )];
+            let err_json = json!({"error": "unauthorized: valid X-Ctxir-Api-Key or Bearer token required"}).to_string();
+            let _ = write_simple_response(
+                &mut client,
+                401,
+                "Unauthorized",
+                "application/json",
+                &auth_hdrs,
+                err_json.as_bytes(),
+            );
+            return;
+        }
+    }
+
     let mut forward_headers: Vec<(String, String)> = headers
         .into_iter()
         .filter(|(k, _)| !is_hop_by_hop(k))
         .collect();
+    let tenant_key = extract_tenant_key(&forward_headers);
     let mut outgoing_body = raw_body;
     let mut ctxir_resp_headers: Vec<(String, String)> = Vec::new();
     let mut is_stream = false;
@@ -1748,8 +1942,7 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
     // Optional per-tenant token-bucket rate limiting on LLM API routes (never blocks /health or /metrics).
     if method == "POST" && detect_route_protocol(&path).is_some() {
         if let Some(ref rl_mutex) = state.rate_limiter {
-            let tenant = extract_tenant_key(&forward_headers);
-            let decision = rl_mutex.lock().map(|mut rl| rl.check(&tenant));
+            let decision = rl_mutex.lock().map(|mut rl| rl.check(&tenant_key));
             match decision {
                 Ok(Ok(remaining)) => {
                     ctxir_resp_headers.push((
@@ -1826,6 +2019,66 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
 
         match heal_res {
             Ok(Some(outcome)) => {
+                // Optional per-tenant rolling UTC-day input token quota enforcement (pre-upstream!).
+                if let Some(ref quota_mutex) = state.daily_quota {
+                    let q_res = quota_mutex
+                        .lock()
+                        .map(|mut q| q.try_consume(&tenant_key, outcome.input_tokens as u64));
+                    match q_res {
+                        Ok(Ok((used, remaining, rolled))) => {
+                            if let Ok(mut m) = state.metrics.lock() {
+                                if rolled {
+                                    m.reset_tenant_tokens_today();
+                                }
+                                m.set_tenant_tokens_today(&tenant_key, used);
+                            }
+                            ctxir_resp_headers.push((
+                                "X-Ctxir-Tenant-Tokens-Used".to_owned(),
+                                used.to_string(),
+                            ));
+                            ctxir_resp_headers.push((
+                                "X-Ctxir-Tenant-Tokens-Remaining".to_owned(),
+                                remaining.to_string(),
+                            ));
+                            ctxir_resp_headers.push((
+                                "X-Ctxir-Tenant-Tokens-Limit".to_owned(),
+                                state.config.tenant_daily_tokens.to_string(),
+                            ));
+                        }
+                        Ok(Err((used, retry_after))) => {
+                            if let Ok(mut m) = state.metrics.lock() {
+                                m.record_quota_exceeded();
+                            }
+                            let q_hdrs = vec![
+                                ("Retry-After".to_owned(), retry_after.to_string()),
+                                ("X-Ctxir-Tenant-Tokens-Used".to_owned(), used.to_string()),
+                                ("X-Ctxir-Tenant-Tokens-Remaining".to_owned(), "0".to_owned()),
+                                (
+                                    "X-Ctxir-Tenant-Tokens-Limit".to_owned(),
+                                    state.config.tenant_daily_tokens.to_string(),
+                                ),
+                            ];
+                            let err_json = json!({
+                                "error": "tenant daily token quota exceeded",
+                                "tokens_used": used,
+                                "tokens_requested": outcome.input_tokens,
+                                "tokens_limit": state.config.tenant_daily_tokens,
+                                "retry_after_seconds": retry_after,
+                            })
+                            .to_string();
+                            let _ = write_simple_response(
+                                &mut client,
+                                429,
+                                "Too Many Requests",
+                                "application/json",
+                                &q_hdrs,
+                                err_json.as_bytes(),
+                            );
+                            return;
+                        }
+                        Err(_) => {}
+                    }
+                }
                 outgoing_body = serde_json::to_vec(&outcome.body).unwrap_or_default();
                 if !forward_headers
                     .iter()
@@ -2237,6 +2490,13 @@ impl ProxyServer {
         } else {
             None
         };
+        let daily_quota = if config.tenant_daily_tokens > 0 {
+            Some(Mutex::new(TenantDailyTokenQuota::new(
+                config.tenant_daily_tokens,
+            )))
+        } else {
+            None
+        };
 
         let simulator =
             PrefixCacheSimulator::new(config.kv_capacity_tokens, PricingModel::vllm_cluster());
@@ -2252,6 +2512,7 @@ impl ProxyServer {
             otlp_tx,
             next_span_id: AtomicU64::new(1),
             rate_limiter,
+            daily_quota,
             #[cfg(feature = "tls")]
             tls_config,
             simulator: Mutex::new(simulator),
@@ -3244,6 +3505,92 @@ mod tests {
         );
         assert!(prom.contains("ctxir_proxy_rate_limited_requests_total 1"));
         assert!(!prom.contains("secret-saas-tok"));
+        server.shutdown();
+    }
+
+    #[test]
+    fn rust_proxy_enforces_inbound_auth_and_per_tenant_daily_token_quota() {
+        let (up_addr, _seen) = start_stub_upstream();
+        let cfg = ProxyConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            upstream_base_url: format!("http://{up_addr}"),
+            proxy_api_key: Some("proxy-master-secret-99".to_owned()),
+            tenant_daily_tokens: 50,
+            ..ProxyConfig::default()
+        };
+        let mut server = ProxyServer::start(cfg).unwrap();
+        let addr = server.addr();
+
+        // /health stays accessible for Kubernetes probes and NEVER leaks the proxy API key
+        let health = http_request(addr, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(health.contains("200 OK"));
+        assert!(health.contains("\"proxy_auth_enabled\":true"));
+        assert!(health.contains("\"tenant_daily_tokens\":50"));
+        assert!(!health.contains("proxy-master-secret-99"));
+
+        let small_body = json!({
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "Hello world"}]
+        })
+        .to_string();
+
+        // 1. Missing API key -> HTTP 401 Unauthorized
+        let unauth_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            small_body.len(),
+            small_body
+        );
+        let unauth_resp = http_request(addr, &unauth_req);
+        assert!(unauth_resp.contains("401 Unauthorized"), "got: {unauth_resp}");
+        assert!(unauth_resp.contains("WWW-Authenticate: Bearer"));
+
+        // 2. Valid X-Ctxir-Api-Key + independent upstream Authorization header -> 200 OK + quota headers
+        let auth_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nX-Ctxir-Api-Key: proxy-master-secret-99\r\nAuthorization: Bearer sk-upstream-only\r\nX-Ctxir-Tenant: acme\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            small_body.len(),
+            small_body
+        );
+        let ok_resp = http_request(addr, &auth_req);
+        assert!(ok_resp.contains("200 OK"), "got: {ok_resp}");
+        assert!(ok_resp.contains("X-Ctxir-Tenant-Tokens-Limit: 50"));
+        assert!(ok_resp.contains("X-Ctxir-Tenant-Tokens-Used:"));
+
+        // 3. Large request exceeding tenant `acme` remaining daily cap -> HTTP 429 Too Many Requests!
+        let big_body = json!({
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "This prompt has way more than fifteen calibrated tokens so it must exceed the daily cap immediately for tenant acme."}]
+        })
+        .to_string();
+        let big_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nX-Ctxir-Api-Key: proxy-master-secret-99\r\nX-Ctxir-Tenant: acme\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            big_body.len(),
+            big_body
+        );
+        let quota_resp = http_request(addr, &big_req);
+        assert!(quota_resp.contains("429 Too Many Requests"), "got: {quota_resp}");
+        assert!(quota_resp.contains("tenant daily token quota exceeded"));
+        assert!(quota_resp.contains("Retry-After:"));
+
+        // 4. Separate tenant `globex` still succeeds with its own fresh quota!
+        let globex_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer proxy-master-secret-99\r\nX-Ctxir-Tenant: globex\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            small_body.len(),
+            small_body
+        );
+        let globex_resp = http_request(addr, &globex_req);
+        assert!(globex_resp.contains("200 OK"), "got: {globex_resp}");
+
+        // 5. Prometheus exposes unauthorized, quota_exceeded, and per-tenant token gauge
+        let prom = http_request(
+            addr,
+            "GET /metrics/prometheus HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert!(prom.contains("ctxir_proxy_unauthorized_requests_total 1"));
+        assert!(prom.contains("ctxir_proxy_quota_exceeded_requests_total 1"));
+        assert!(prom.contains("ctxir_proxy_tenant_tokens_today{tenant=\"acme\"}"));
+        assert!(prom.contains("ctxir_proxy_tenant_tokens_today{tenant=\"globex\"}"));
+        assert!(!prom.contains("proxy-master-secret-99"));
         server.shutdown();
     }
 }
