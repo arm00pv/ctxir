@@ -136,6 +136,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Comma-separated upstream replica URLs for BLAKE3 Rendezvous KV-cache affinity routing (env: CTXIR_UPSTREAMS)",
     )
     p_proxy.add_argument(
+        "--health-interval",
+        type=float,
+        default=None,
+        help="Optional active background replica health-check interval in seconds (env: CTXIR_HEALTH_INTERVAL_S, default: 0=off)",
+    )
+    p_proxy.add_argument(
+        "--health-path",
+        default=None,
+        help="HTTP path probed on each upstream replica (env: CTXIR_HEALTH_PATH, default: /health; empty=TCP only)",
+    )
+    p_proxy.add_argument(
         "--anthropic-ttl",
         choices=["5m", "1h"],
         default=None,
@@ -378,6 +389,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             extract_volatile_ephemerals=False if args.no_extract_volatile else None,
             strict_lint=True if args.strict_lint else None,
             anthropic_cache_ttl=args.anthropic_ttl,
+            health_check_interval_s=args.health_interval,
+            health_check_path=args.health_path,
             trace_recorder=recorder,
         )
         server = CtxirProxyServer(cfg)

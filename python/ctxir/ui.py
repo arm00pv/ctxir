@@ -173,9 +173,10 @@ _EMBEDDED_DASHBOARD_HTML = r"""<!doctype html>
         const protos = m.requests_by_protocol || {};
         const maxC = Math.max(1, ...Object.values(protos));
         document.getElementById("proto-bars").innerHTML = Object.entries(protos).map(([k, v]) => `<div class="proto-row"><span>${esc(k)}</span><div class="bar-track"><div class="bar-fill" style="width:${Math.round((v/maxC)*100)}%"></div></div><span>${v}</span></div>`).join("") || '<div class="muted">Waiting for protocol traffic…</div>';
-        const reps = m.requests_by_replica || {};
-        const maxR = Math.max(1, ...Object.values(reps));
-        document.getElementById("replica-bars").innerHTML = Object.entries(reps).map(([k, v]) => `<div class="proto-row"><span title="${esc(k)}">${esc(k.replace(/^https?:\/\//,""))}</span><div class="bar-track"><div class="bar-fill" style="width:${Math.round((v/maxR)*100)}%"></div></div><span>${v}</span></div>`).join("");
+        const reps = m.requests_by_replica || {}, repHealth = m.replica_health || {};
+        const allReps = Array.from(new Set([...Object.keys(repHealth), ...Object.keys(reps)])).sort();
+        const maxR = Math.max(1, ...allReps.map(k => reps[k] || 0));
+        document.getElementById("replica-bars").innerHTML = allReps.map(k => { const v = reps[k] || 0; const ok = repHealth[k] !== false; return `<div class="proto-row"><span title="${esc(k)}"><span style="color:${ok?"var(--good)":"var(--bad)"}">●</span> ${esc(k.replace(/^https?:\/\//,""))}</span><div class="bar-track"><div class="bar-fill" style="width:${Math.round((v/maxR)*100)}%"></div></div><span>${v}</span></div>`; }).join("");
         const events = m.recent_events || [];
         document.getElementById("events-body").innerHTML = events.length ? events.slice().reverse().map(ev => `<tr><td>${esc(ev.protocol||"-")}</td><td>${esc(ev.path||"-")}</td><td><span class="badge ${ev.auto_healed?"good":"warn"}">${ev.auto_healed?"healed":"clean"}</span></td><td>${ev.extracted_count??0}</td><td>${esc((ev.stable_prefix_hash||"-").slice(0,12))}</td><td>${((ev.simulated_cache_hit_ratio||0)*100).toFixed(1)}%</td></tr>`).join("") : '<tr><td colspan="6" class="muted">No LLM requests observed yet.</td></tr>';
       } catch (_) {}

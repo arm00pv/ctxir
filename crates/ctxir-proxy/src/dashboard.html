@@ -333,10 +333,15 @@
         document.getElementById("proto-bars").innerHTML = bars || '<div class="muted">Waiting for protocol traffic…</div>';
 
         const reps = m.requests_by_replica || {};
-        const maxR = Math.max(1, ...Object.values(reps));
-        const rBars = Object.entries(reps).map(([k, v]) => {
+        const repHealth = m.replica_health || {};
+        const allRepKeys = Array.from(new Set([...Object.keys(repHealth), ...Object.keys(reps)])).sort();
+        const maxR = Math.max(1, ...allRepKeys.map(k => reps[k] || 0));
+        const rBars = allRepKeys.map(k => {
+          const v = reps[k] || 0;
           const w = Math.round((v / maxR) * 100);
-          return `<div class="proto-row"><span title="${escapeHtml(k)}">${escapeHtml(k.replace(/^https?:\/\//, ""))}</span><div class="bar-track"><div class="bar-fill" style="width:${w}%"></div></div><span>${v}</span></div>`;
+          const ok = repHealth[k] !== false;
+          const dotColor = ok ? "var(--good)" : "var(--bad)";
+          return `<div class="proto-row"><span title="${escapeHtml(k)}"><span style="color:${dotColor}">●</span> ${escapeHtml(k.replace(/^https?:\/\//, ""))}</span><div class="bar-track"><div class="bar-fill" style="width:${w}%"></div></div><span>${v}</span></div>`;
         }).join("");
         document.getElementById("replica-bars").innerHTML = rBars;
 

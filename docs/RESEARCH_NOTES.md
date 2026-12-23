@@ -198,7 +198,7 @@ cmd /c "`"C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxili
 
 ---
 
-## 6. Future Roadmap Ideas (Post-Phase 20 / `v0.9.0` → `v1.0.0` Ready)
-- Flip `ENABLE_PYPI_PUBLISH=true` & `ENABLE_GHCR_PUBLISH=true` + publish `ctxir-core` / `ctxir-cli` / `ctxir-proxy` to `crates.io` for `pip install ctxir` and `cargo install ctxir-cli ctxir-proxy`.
-- Optional active background health-probing for multi-replica GPU pools (proactively evicting unhealthy replicas before failover hops).
-- Optional native TLS (`rustls`) upstream feature flag on `ctxir-proxy` for direct `https://` forwarding from the standalone Rust binary.
+## 6. Post-`v1.0.0` Optional Enhancements
+- Flip `ENABLE_PYPI_PUBLISH=true` & `ENABLE_GHCR_PUBLISH=true` in GitHub repo settings + publish `ctxir-core` / `ctxir-cli` / `ctxir-proxy` to `crates.io` when ready for registry distribution.
+- Optional native TLS (`rustls`) upstream feature flag on `ctxir-proxy` for direct `https://` forwarding from the standalone Rust binary without an HTTPS egress sidecar.
+- Kubernetes Helm chart wrapping `deploy/k8s-sidecar.yaml` and `deploy/grafana-dashboard.json`.

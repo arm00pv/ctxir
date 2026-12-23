@@ -2,6 +2,17 @@
 
 All notable changes to `ctxir` are documented in this file.
 
+## [1.0.0] - 2026-12-22
+
+Stable **1.0.0** production release of `ctxir` — Prefix-Cache-Safe Context IR, Multi-Provider Compiler, Zero-Dependency Rust BPE Tokenizer, Drop-In SDK Middleware, Native Rust & Python HTTP Proxies with Built-In `/ui` Dashboard, and Multi-Replica BLAKE3 Rendezvous (HRW) Affinity Routing with Active Background Health Probing.
+
+### Added
+- **Phase 21 — Active Background Replica Health Probing & `v1.0.0` Stable Release**:
+  - Added optional active background health prober (`--health-interval <secs>` / `CTXIR_HEALTH_INTERVAL_S`, `--health-path <path>` / `CTXIR_HEALTH_PATH`) to both Python `ctxir proxy` and native Rust `ctxir-proxy`.
+  - Unhealthy replicas (HTTP `>= 500` or unreachable TCP) are proactively demoted behind healthy replicas in BLAKE3 HRW order—eliminating connection-refused latency spikes—and automatically restored to their primary HRW slot upon recovery.
+  - Surfaced live per-replica health status across `GET /health` (`replica_health`), `GET /metrics`, `GET /metrics/prometheus` (`ctxir_proxy_replica_healthy{replica="..."} 0|1`), the built-in `/ui` Web Dashboard (live green/red replica dots), and `deploy/grafana-dashboard.json`.
+  - Promoted package classifier to `Development Status :: 5 - Production/Stable`.
+
 ## [0.9.0] - 2026-12-22
 
 Multi-replica BLAKE3 Rendezvous (HRW) KV-cache affinity routing, automatic ordered failover, `llm-d`/vLLM affinity headers, and PyPI/`crates.io` package metadata polish.

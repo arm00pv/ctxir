@@ -144,6 +144,11 @@
           "expr": "ctxir_proxy_failover_events_total",
           "legendFormat": "Failovers",
           "refId": "B"
+        },
+        {
+          "expr": "ctxir_proxy_replica_healthy",
+          "legendFormat": "healthy={{replica}}",
+          "refId": "C"
         }
       ]
     }

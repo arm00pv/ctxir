@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -61,6 +63,8 @@ class ProxyConfig:
     timeout_s: float = 120.0
     kv_capacity_tokens: int = 500_000
     max_body_bytes: int = 20 * 1024 * 1024
+    health_check_interval_s: float = 0.0
+    health_check_path: str = "/health"
     trace_recorder: TraceRecorder | None = None
 
     def effective_upstreams(self) -> list[str]:
@@ -72,6 +76,7 @@ class ProxyConfig:
     def from_env(cls, **overrides: Any) -> ProxyConfig:
         """Build a [`ProxyConfig`] reading container-friendly `CTXIR_*` environment variables."""
         env_port = os.environ.get("CTXIR_PORT")
+        env_health_int = os.environ.get("CTXIR_HEALTH_INTERVAL_S")
         env_strict = os.environ.get("CTXIR_STRICT_LINT", "").strip().lower() in ("1", "true", "yes")
         env_no_extract = os.environ.get("CTXIR_NO_EXTRACT_VOLATILE", "").strip().lower() in (
             "1",
@@ -95,6 +100,8 @@ class ProxyConfig:
             "extract_volatile_ephemerals": not env_no_extract,
             "strict_lint": env_strict,
             "anthropic_cache_ttl": os.environ.get("CTXIR_ANTHROPIC_TTL") or None,
+            "health_check_interval_s": float(env_health_int) if env_health_int else 0.0,
+            "health_check_path": os.environ.get("CTXIR_HEALTH_PATH", "/health"),
             "trace_recorder": recorder,
         }
         for key, value in overrides.items():
@@ -120,9 +127,23 @@ class ProxyMetrics:
     _unique_prefixes: set[str] = field(default_factory=set)
     _protocol_counts: dict[str, int] = field(default_factory=dict)
     _replica_counts: dict[str, int] = field(default_factory=dict)
+    _replica_health: dict[str, bool] = field(default_factory=dict)
     _recent_events: list[dict[str, Any]] = field(default_factory=list)
     last_stable_prefix_hash: str | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def init_replicas(self, urls: list[str]) -> None:
+        with self._lock:
+            for url in urls:
+                self._replica_health.setdefault(url, True)
+
+    def set_replica_health(self, url: str, healthy: bool) -> None:
+        with self._lock:
+            self._replica_health[url] = healthy
+
+    def replica_health_snapshot(self) -> dict[str, bool]:
+        with self._lock:
+            return dict(sorted(self._replica_health.items()))
 
     def record_healed(
         self,
@@ -192,6 +213,7 @@ class ProxyMetrics:
                 "unique_stable_prefixes": len(self._unique_prefixes),
                 "requests_by_protocol": dict(sorted(self._protocol_counts.items())),
                 "requests_by_replica": dict(sorted(self._replica_counts.items())),
+                "replica_health": dict(sorted(self._replica_health.items())),
                 "last_stable_prefix_hash": self.last_stable_prefix_hash,
                 "recent_events": list(self._recent_events),
             }
@@ -237,6 +259,15 @@ class ProxyMetrics:
         for replica, count in snap["requests_by_replica"].items():
             safe_rep = str(replica).replace("\\", "\\\\").replace('"', '\\"')
             lines.append(f'ctxir_proxy_requests_by_replica_total{{replica="{safe_rep}"}} {count}')
+        lines.append(
+            "# HELP ctxir_proxy_replica_healthy Active health status of each configured upstream replica (1=healthy, 0=unhealthy)."
+        )
+        lines.append("# TYPE ctxir_proxy_replica_healthy gauge")
+        for replica, healthy in snap["replica_health"].items():
+            safe_rep = str(replica).replace("\\", "\\\\").replace('"', '\\"')
+            lines.append(
+                f'ctxir_proxy_replica_healthy{{replica="{safe_rep}"}} {1 if healthy else 0}'
+            )
         return "\n".join(lines) + "\n"
 
 
@@ -361,6 +392,29 @@ def _join_upstream_url(base_url: str, request_path: str) -> str:
     return f"{base}{path}"
 
 
+def _probe_replica_once(replica_base: str, health_path: str, timeout_s: float = 2.0) -> bool:
+    """Return True if an upstream replica is reachable (TCP or HTTP status < 500)."""
+    if not health_path:
+        parsed = urllib.parse.urlparse(replica_base)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        try:
+            with socket.create_connection((host, port), timeout=timeout_s):
+                return True
+        except OSError:
+            return False
+
+    probe_url = _join_upstream_url(replica_base, health_path)
+    req = urllib.request.Request(probe_url, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            return int(resp.status) < 500
+    except urllib.error.HTTPError as exc:
+        return int(exc.code) < 500
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _build_handler_class(
     config: ProxyConfig,
     middleware: ContextMiddleware,
@@ -459,6 +513,7 @@ def _build_handler_class(
                         "engine": "python-stdlib",
                         "upstream": config.upstream_base_url,
                         "upstreams": config.effective_upstreams(),
+                        "replica_health": metrics.replica_health_snapshot(),
                     },
                 )
                 return
@@ -535,10 +590,15 @@ def _build_handler_class(
             else:
                 metrics.record_passthrough()
 
-            # Rank replicas via BLAKE3 Rendezvous Hashing (HRW) with automatic ordered failover
+            # Rank replicas via BLAKE3 Rendezvous Hashing (HRW), placing proactively-healthy
+            # replicas first and demoting known-unhealthy replicas to last-resort failover.
             upstreams = config.effective_upstreams()
             if len(upstreams) > 1:
-                candidate_replicas = rank_replicas_hrw(affinity_key or clean_path, upstreams)
+                ranked = rank_replicas_hrw(affinity_key or clean_path, upstreams)
+                health_map = metrics.replica_health_snapshot()
+                healthy_reps = [r for r in ranked if health_map.get(r, True)]
+                unhealthy_reps = [r for r in ranked if not health_map.get(r, True)]
+                candidate_replicas = healthy_reps + unhealthy_reps
             else:
                 candidate_replicas = upstreams
 
@@ -700,12 +760,31 @@ class CtxirProxyServer:
             trace_recorder=self.config.trace_recorder,
         )
         self.metrics = ProxyMetrics()
+        self.metrics.init_replicas(self.config.effective_upstreams())
         self._mw_lock = threading.Lock()
         handler_cls = _build_handler_class(
             self.config, self.middleware, self._mw_lock, self.metrics
         )
         self._httpd = ThreadingHTTPServer((self.config.host, self.config.port), handler_cls)
         self._thread: threading.Thread | None = None
+        self._probe_stop = threading.Event()
+        self._probe_thread: threading.Thread | None = None
+
+    def _run_probe_loop(self) -> None:
+        interval = self.config.health_check_interval_s
+        while not self._probe_stop.is_set():
+            for replica in self.config.effective_upstreams():
+                if self._probe_stop.is_set():
+                    break
+                ok = _probe_replica_once(replica, self.config.health_check_path)
+                self.metrics.set_replica_health(replica, ok)
+            self._probe_stop.wait(timeout=interval)
+
+    def _start_prober(self) -> None:
+        if self.config.health_check_interval_s > 0.0 and self._probe_thread is None:
+            self._probe_stop.clear()
+            self._probe_thread = threading.Thread(target=self._run_probe_loop, daemon=True)
+            self._probe_thread.start()
 
     @property
     def host(self) -> str:
@@ -720,7 +799,8 @@ class CtxirProxyServer:
         return f"http://{self.host}:{self.port}"
 
     def start(self) -> CtxirProxyServer:
-        """Start serving in a daemon background thread."""
+        """Start serving in a daemon background thread (and active health prober if enabled)."""
+        self._start_prober()
         if self._thread is None:
             self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
             self._thread.start()
@@ -728,15 +808,20 @@ class CtxirProxyServer:
 
     def serve_forever(self) -> None:
         """Serve synchronously until interrupted."""
+        self._start_prober()
         self._httpd.serve_forever()
 
     def shutdown(self) -> None:
-        """Stop the HTTP server and release the listening socket."""
+        """Stop the HTTP server, background health prober, and release the listening socket."""
+        self._probe_stop.set()
         self._httpd.shutdown()
         self._httpd.server_close()
         if self._thread is not None:
             self._thread.join(timeout=5.0)
             self._thread = None
+        if self._probe_thread is not None:
+            self._probe_thread.join(timeout=5.0)
+            self._probe_thread = None
 
     def __enter__(self) -> CtxirProxyServer:
         return self.start()

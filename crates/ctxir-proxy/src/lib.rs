@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -38,6 +38,10 @@ pub struct ProxyConfig {
     pub kv_capacity_tokens: usize,
     pub max_body_bytes: usize,
     pub timeout_secs: u64,
+    /// Optional active background health-check interval in milliseconds (`0` disables probing).
+    pub health_check_interval_ms: u64,
+    /// HTTP path probed on each upstream replica (e.g. `"/health"`). Empty uses TCP connect only.
+    pub health_check_path: String,
 }
 
 impl Default for ProxyConfig {
@@ -54,6 +58,8 @@ impl Default for ProxyConfig {
             kv_capacity_tokens: 500_000,
             max_body_bytes: 20 * 1024 * 1024,
             timeout_secs: 120,
+            health_check_interval_ms: 0,
+            health_check_path: "/health".to_owned(),
         }
     }
 }
@@ -110,6 +116,16 @@ impl ProxyConfig {
                 cfg.extract_volatile_ephemerals = false;
             }
         }
+        if let Ok(v) = std::env::var("CTXIR_HEALTH_INTERVAL_S") {
+            if let Ok(secs) = v.parse::<f64>() {
+                if secs > 0.0 {
+                    cfg.health_check_interval_ms = (secs * 1000.0).round() as u64;
+                }
+            }
+        }
+        if let Ok(v) = std::env::var("CTXIR_HEALTH_PATH") {
+            cfg.health_check_path = v;
+        }
         cfg
     }
 }
@@ -127,11 +143,29 @@ pub struct ProxyMetrics {
     unique_prefixes: HashSet<String>,
     protocol_counts: BTreeMap<String, u64>,
     replica_counts: BTreeMap<String, u64>,
+    replica_health: BTreeMap<String, bool>,
     recent_events: Vec<Value>,
     pub last_stable_prefix_hash: Option<String>,
 }
 
 impl ProxyMetrics {
+    pub fn init_replicas(&mut self, urls: &[String]) {
+        for url in urls {
+            self.replica_health.entry(url.clone()).or_insert(true);
+        }
+    }
+
+    pub fn set_replica_health(&mut self, url: &str, healthy: bool) {
+        self.replica_health.insert(url.to_owned(), healthy);
+    }
+
+    pub fn is_replica_healthy(&self, url: &str) -> bool {
+        self.replica_health.get(url).copied().unwrap_or(true)
+    }
+
+    pub fn replica_health_snapshot(&self) -> BTreeMap<String, bool> {
+        self.replica_health.clone()
+    }
     pub fn record_healed(
         &mut self,
         protocol: &str,
@@ -204,6 +238,7 @@ impl ProxyMetrics {
             "unique_stable_prefixes": self.unique_prefixes.len(),
             "requests_by_protocol": self.protocol_counts,
             "requests_by_replica": self.replica_counts,
+            "replica_health": self.replica_health,
             "last_stable_prefix_hash": self.last_stable_prefix_hash,
             "recent_events": self.recent_events,
         })
@@ -250,6 +285,15 @@ impl ProxyMetrics {
             let safe = replica.replace('\\', "\\\\").replace('"', "\\\"");
             lines.push(format!(
                 "ctxir_proxy_requests_by_replica_total{{replica=\"{safe}\"}} {count}"
+            ));
+        }
+        lines.push("# HELP ctxir_proxy_replica_healthy Active health status of each configured upstream replica (1=healthy, 0=unhealthy).".to_owned());
+        lines.push("# TYPE ctxir_proxy_replica_healthy gauge".to_owned());
+        for (replica, healthy) in &self.replica_health {
+            let safe = replica.replace('\\', "\\\\").replace('"', "\\\"");
+            let val = if *healthy { 1 } else { 0 };
+            lines.push(format!(
+                "ctxir_proxy_replica_healthy{{replica=\"{safe}\"}} {val}"
             ));
         }
         lines.push(String::new());
@@ -686,6 +730,46 @@ struct SharedState {
     metrics: Mutex<ProxyMetrics>,
 }
 
+fn probe_upstream_once(replica: &ParsedUpstream, health_path: &str) -> bool {
+    let probe_timeout = Duration::from_millis(500);
+    let mut addrs = match replica.connect_addr.to_socket_addrs() {
+        Ok(it) => it,
+        Err(_) => return false,
+    };
+    let Some(sock_addr) = addrs.next() else {
+        return false;
+    };
+    let mut stream = match TcpStream::connect_timeout(&sock_addr, probe_timeout) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    if health_path.is_empty() {
+        return true;
+    }
+    let timeout = Duration::from_secs(2);
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let path = join_upstream_path(&replica.base_path, health_path);
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        replica.host_header
+    );
+    if stream.write_all(req.as_bytes()).is_err() || stream.flush().is_err() {
+        return false;
+    }
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    if reader.read_line(&mut status_line).unwrap_or(0) == 0 {
+        return false;
+    }
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(500);
+    status_code < 500
+}
+
 fn write_simple_response(
     stream: &mut TcpStream,
     status: u16,
@@ -950,12 +1034,18 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
 
     if method == "GET" && clean_path == "/health" {
         let replicas: Vec<&str> = state.upstreams.iter().map(|u| u.raw_url.as_str()).collect();
+        let health_map = state
+            .metrics
+            .lock()
+            .map(|m| m.replica_health_snapshot())
+            .unwrap_or_default();
         let body = json!({
             "status": "ok",
             "version": env!("CARGO_PKG_VERSION"),
             "engine": "rust-native",
             "upstream": state.config.upstream_base_url,
             "upstreams": replicas,
+            "replica_health": health_map,
         })
         .to_string();
         let _ = write_simple_response(
@@ -1120,15 +1210,30 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
         m.record_passthrough();
     }
 
-    // Rank upstream replicas via BLAKE3 Rendezvous Hashing (HRW) and connect with ordered failover
+    // Rank upstream replicas via BLAKE3 Rendezvous Hashing (HRW), placing proactively-healthy
+    // replicas first and demoting known-unhealthy replicas to last-resort failover.
     let candidate_order: Vec<&ParsedUpstream> = if state.upstreams.len() > 1 {
         let key = affinity_key.as_deref().unwrap_or(clean_path);
         let urls: Vec<String> = state.upstreams.iter().map(|u| u.raw_url.clone()).collect();
         let ranked = rank_replicas_hrw(key, &urls);
-        ranked
-            .iter()
-            .filter_map(|u| state.upstreams.iter().find(|p| p.raw_url == *u))
-            .collect()
+        let health_snap = state
+            .metrics
+            .lock()
+            .map(|m| m.replica_health_snapshot())
+            .unwrap_or_default();
+        let mut healthy = Vec::new();
+        let mut unhealthy = Vec::new();
+        for url in &ranked {
+            if let Some(parsed) = state.upstreams.iter().find(|p| p.raw_url == *url) {
+                if health_snap.get(url).copied().unwrap_or(true) {
+                    healthy.push(parsed);
+                } else {
+                    unhealthy.push(parsed);
+                }
+            }
+        }
+        healthy.extend(unhealthy);
+        healthy
     } else {
         state.upstreams.iter().collect()
     };
@@ -1315,6 +1420,7 @@ pub struct ProxyServer {
     addr: SocketAddr,
     stop_flag: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
+    probe_handle: Option<thread::JoinHandle<()>>,
 }
 
 impl ProxyServer {
@@ -1334,14 +1440,41 @@ impl ProxyServer {
 
         let simulator =
             PrefixCacheSimulator::new(config.kv_capacity_tokens, PricingModel::vllm_cluster());
+        let mut metrics = ProxyMetrics::default();
+        let canonical_urls: Vec<String> = upstreams.iter().map(|u| u.raw_url.clone()).collect();
+        metrics.init_replicas(&canonical_urls);
+        let probe_interval_ms = config.health_check_interval_ms;
         let state = Arc::new(SharedState {
             config,
             upstreams,
             simulator: Mutex::new(simulator),
-            metrics: Mutex::new(ProxyMetrics::default()),
+            metrics: Mutex::new(metrics),
         });
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop_flag);
+
+        let probe_handle = if probe_interval_ms > 0 {
+            let probe_state = Arc::clone(&state);
+            let probe_stop = Arc::clone(&stop_flag);
+            Some(thread::spawn(move || {
+                while !probe_stop.load(Ordering::Relaxed) {
+                    for replica in &probe_state.upstreams {
+                        let ok = probe_upstream_once(replica, &probe_state.config.health_check_path);
+                        if let Ok(mut m) = probe_state.metrics.lock() {
+                            m.set_replica_health(&replica.raw_url, ok);
+                        }
+                    }
+                    let mut slept = 0u64;
+                    while slept < probe_interval_ms && !probe_stop.load(Ordering::Relaxed) {
+                        let step = (probe_interval_ms - slept).min(25);
+                        thread::sleep(Duration::from_millis(step));
+                        slept += step;
+                    }
+                }
+            }))
+        } else {
+            None
+        };
 
         let handle = thread::spawn(move || {
             while !stop_clone.load(Ordering::Relaxed) {
@@ -1363,6 +1496,7 @@ impl ProxyServer {
             addr,
             stop_flag,
             handle: Some(handle),
+            probe_handle,
         })
     }
 
@@ -1378,6 +1512,9 @@ impl ProxyServer {
         self.stop_flag.store(true, Ordering::Relaxed);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
+        }
+        if let Some(ph) = self.probe_handle.take() {
+            let _ = ph.join();
         }
     }
 }
@@ -1633,5 +1770,68 @@ mod tests {
         assert!(fo_resp.contains("200 OK"));
         assert!(fo_resp.contains(&format!("X-Ctxir-Target-Replica: http://{up1}")));
         fo_server.shutdown();
+    }
+
+    #[test]
+    fn rust_proxy_active_health_probe_demotes_dead_replica_proactively() {
+        let (up1, _seen1) = start_stub_upstream();
+        let dead_port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let dead_url = format!("http://127.0.0.1:{dead_port}");
+        let live_url = format!("http://{up1}");
+
+        let cfg = ProxyConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            upstream_base_url: dead_url.clone(),
+            upstream_base_urls: vec![dead_url.clone(), live_url.clone()],
+            health_check_interval_ms: 50,
+            health_check_path: String::new(),
+            ..ProxyConfig::default()
+        };
+        let mut server = ProxyServer::start(cfg).unwrap();
+        // Poll until first background probe sweep completes (Windows loopback RST can take ~500ms)
+        let expected_dead = format!("ctxir_proxy_replica_healthy{{replica=\"{dead_url}\"}} 0");
+        let expected_live = format!("ctxir_proxy_replica_healthy{{replica=\"{live_url}\"}} 1");
+        let mut prom = String::new();
+        for _ in 0..60 {
+            prom = http_request(
+                server.addr(),
+                "GET /metrics/prometheus HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            if prom.contains(&expected_dead) && prom.contains(&expected_live) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(prom.contains(&expected_dead), "missing dead health gauge in: {prom}");
+        assert!(prom.contains(&expected_live), "missing live health gauge in: {prom}");
+
+        // Request routes straight to live_url on first attempt -> 0 failover hops!
+        let body = json!({
+            "model": "gpt-4o",
+            "messages": [
+                {"role": "system", "content": "Proactive health test."},
+                {"role": "user", "content": "Hello"}
+            ]
+        })
+        .to_string();
+        let req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let resp = http_request(server.addr(), &req);
+        assert!(resp.contains("200 OK"));
+        assert!(resp.contains(&format!("X-Ctxir-Target-Replica: {live_url}")));
+
+        let prom2 = http_request(
+            server.addr(),
+            "GET /metrics/prometheus HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert!(prom2.contains("ctxir_proxy_failover_events_total 0"));
+        server.shutdown();
     }
 }

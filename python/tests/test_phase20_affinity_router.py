@@ -60,7 +60,8 @@ def _post_chat(base_url: str, messages: list[dict[str, Any]]) -> tuple[dict[str,
 
 
 def test_rank_replicas_hrw_determinism_and_minimal_churn() -> None:
-    assert ctxir.__version__ == "0.9.0"
+    major, minor, _ = (int(x) for x in ctxir.__version__.split(".")[:3])
+    assert (major, minor) >= (0, 9)
 
     replicas_4 = [f"http://gpu-{i}:8000" for i in range(4)]
     replicas_3 = replicas_4[:3]

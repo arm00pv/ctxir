@@ -9,11 +9,13 @@ fn usage() -> &'static str {
 
 USAGE:
   ctxir-proxy [--host <ip>] [--port <port>] [--upstream <http://host:port>]
-              [--upstreams <url1,url2,...>] [--anthropic-ttl 5m|1h]
+              [--upstreams <url1,url2,...>] [--health-interval <secs>]
+              [--health-path <path>] [--anthropic-ttl 5m|1h]
               [--strict-lint] [--no-extract-volatile]
 
 ENVIRONMENT VARIABLES:
   CTXIR_HOST, CTXIR_PORT, CTXIR_UPSTREAM, CTXIR_UPSTREAMS,
+  CTXIR_HEALTH_INTERVAL_S, CTXIR_HEALTH_PATH,
   CTXIR_ANTHROPIC_TTL, CTXIR_STRICT_LINT, CTXIR_NO_EXTRACT_VOLATILE
 
 ENDPOINTS:
@@ -91,6 +93,27 @@ fn main() -> ExitCode {
                     cfg.anthropic_cache_ttl = Some(v.clone());
                 } else {
                     eprintln!("error: --anthropic-ttl requires 5m or 1h");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--health-interval" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<f64>().ok()) {
+                    Some(secs) if secs >= 0.0 => {
+                        cfg.health_check_interval_ms = (secs * 1000.0).round() as u64;
+                    }
+                    _ => {
+                        eprintln!("error: --health-interval requires a non-negative number of seconds");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            "--health-path" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.health_check_path = v.clone();
+                } else {
+                    eprintln!("error: --health-path requires a path string");
                     return ExitCode::FAILURE;
                 }
             }
