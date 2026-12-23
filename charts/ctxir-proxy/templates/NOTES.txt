@@ -1,0 +1,12 @@
+ctxir-proxy has been deployed!
+
+1. Point your LLM clients inside the cluster to:
+   OPENAI_BASE_URL=http://{{ include "ctxir-proxy.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}/v1
+   ANTHROPIC_BASE_URL=http://{{ include "ctxir-proxy.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}
+
+2. Inspect the live Web UI & Prefix-Heal Playground locally:
+   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "ctxir-proxy.fullname" . }} 8787:{{ .Values.service.port }}
+   Open http://127.0.0.1:8787/ui
+
+3. Scrape Prometheus metrics at:
+   http://127.0.0.1:8787/metrics/prometheus

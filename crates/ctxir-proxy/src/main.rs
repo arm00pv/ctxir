@@ -10,12 +10,12 @@ fn usage() -> &'static str {
 USAGE:
   ctxir-proxy [--host <ip>] [--port <port>] [--upstream <http(s)://host[:port]>]
               [--upstreams <url1,url2,...>] [--health-interval <secs>]
-              [--health-path <path>] [--anthropic-ttl 5m|1h]
-              [--strict-lint] [--no-extract-volatile]
+              [--health-path <path>] [--ca-cert <pem-path>]
+              [--anthropic-ttl 5m|1h] [--strict-lint] [--no-extract-volatile]
 
 ENVIRONMENT VARIABLES:
   CTXIR_HOST, CTXIR_PORT, CTXIR_UPSTREAM, CTXIR_UPSTREAMS,
-  CTXIR_HEALTH_INTERVAL_S, CTXIR_HEALTH_PATH,
+  CTXIR_HEALTH_INTERVAL_S, CTXIR_HEALTH_PATH, CTXIR_CA_CERT,
   CTXIR_ANTHROPIC_TTL, CTXIR_STRICT_LINT, CTXIR_NO_EXTRACT_VOLATILE
 
 ENDPOINTS:
@@ -114,6 +114,15 @@ fn main() -> ExitCode {
                     cfg.health_check_path = v.clone();
                 } else {
                     eprintln!("error: --health-path requires a path string");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--ca-cert" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.ca_cert_path = Some(v.clone());
+                } else {
+                    eprintln!("error: --ca-cert requires a PEM file path");
                     return ExitCode::FAILURE;
                 }
             }

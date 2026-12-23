@@ -147,6 +147,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="HTTP path probed on each upstream replica (env: CTXIR_HEALTH_PATH, default: /health; empty=TCP only)",
     )
     p_proxy.add_argument(
+        "--ca-cert",
+        default=None,
+        help="Optional PEM CA certificate bundle for internal-PKI HTTPS upstreams (env: CTXIR_CA_CERT)",
+    )
+    p_proxy.add_argument(
         "--anthropic-ttl",
         choices=["5m", "1h"],
         default=None,
@@ -391,6 +396,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             anthropic_cache_ttl=args.anthropic_ttl,
             health_check_interval_s=args.health_interval,
             health_check_path=args.health_path,
+            ca_cert_path=args.ca_cert,
             trace_recorder=recorder,
         )
         server = CtxirProxyServer(cfg)

@@ -50,6 +50,8 @@ pub struct ProxyConfig {
     pub health_check_interval_ms: u64,
     /// HTTP path probed on each upstream replica (e.g. `"/health"`). Empty uses TCP connect only.
     pub health_check_path: String,
+    /// Optional path to a PEM-encoded custom CA certificate bundle for internal-PKI HTTPS upstreams.
+    pub ca_cert_path: Option<String>,
 }
 
 impl Default for ProxyConfig {
@@ -68,6 +70,7 @@ impl Default for ProxyConfig {
             timeout_secs: 120,
             health_check_interval_ms: 0,
             health_check_path: "/health".to_owned(),
+            ca_cert_path: None,
         }
     }
 }
@@ -133,6 +136,12 @@ impl ProxyConfig {
         }
         if let Ok(v) = std::env::var("CTXIR_HEALTH_PATH") {
             cfg.health_check_path = v;
+        }
+        if let Ok(v) = std::env::var("CTXIR_CA_CERT") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                cfg.ca_cert_path = Some(trimmed.to_owned());
+            }
         }
         cfg
     }
@@ -800,8 +809,83 @@ fn tls_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
 }
 
 #[cfg(feature = "tls")]
-fn build_default_tls_config() -> Result<Arc<ClientConfig>, String> {
-    let root_store = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+fn decode_base64_pem_body(input: &str) -> Result<Vec<u8>, String> {
+    let mut vals = Vec::with_capacity(input.len());
+    for b in input.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => 64,
+            b' ' | b'\t' | b'\r' | b'\n' => continue,
+            _ => return Err(format!("invalid base64 byte 0x{b:02x} in PEM certificate")),
+        };
+        vals.push(v);
+    }
+    if vals.len() % 4 != 0 {
+        return Err("invalid base64 length in PEM certificate".to_owned());
+    }
+    let mut out = Vec::with_capacity((vals.len() / 4) * 3);
+    let (chunks, _) = vals.as_chunks::<4>();
+    for chunk in chunks {
+        if chunk[0] == 64 || chunk[1] == 64 {
+            return Err("invalid base64 padding in PEM certificate".to_owned());
+        }
+        out.push((chunk[0] << 2) | (chunk[1] >> 4));
+        if chunk[2] != 64 {
+            out.push((chunk[1] << 4) | (chunk[2] >> 2));
+            if chunk[3] != 64 {
+                out.push((chunk[2] << 6) | chunk[3]);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Parse one or more `-----BEGIN CERTIFICATE-----` blocks from a PEM CA bundle without external crates.
+#[cfg(feature = "tls")]
+pub fn parse_pem_certificates(
+    pem_text: &str,
+) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>, String> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    let mut certs = Vec::new();
+    let mut rest = pem_text;
+    while let Some(start) = rest.find(BEGIN) {
+        let after_begin = &rest[start + BEGIN.len()..];
+        let Some(end) = after_begin.find(END) else {
+            return Err("unterminated PEM CERTIFICATE block".to_owned());
+        };
+        let der = decode_base64_pem_body(&after_begin[..end])?;
+        if der.is_empty() {
+            return Err("empty PEM CERTIFICATE block".to_owned());
+        }
+        certs.push(rustls::pki_types::CertificateDer::from(der));
+        rest = &after_begin[end + END.len()..];
+    }
+    if certs.is_empty() {
+        return Err("no `-----BEGIN CERTIFICATE-----` blocks found in CA bundle".to_owned());
+    }
+    Ok(certs)
+}
+
+#[cfg(feature = "tls")]
+fn build_tls_config(ca_cert_path: Option<&str>) -> Result<Arc<ClientConfig>, String> {
+    let mut root_store = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(path) = ca_cert_path {
+        let pem = std::fs::read_to_string(path)
+            .map_err(|e| format!("failed to read custom CA bundle `{path}`: {e}"))?;
+        let certs = parse_pem_certificates(&pem)
+            .map_err(|e| format!("invalid custom CA bundle `{path}`: {e}"))?;
+        let (added, _ignored) = root_store.add_parsable_certificates(certs);
+        if added == 0 {
+            return Err(format!(
+                "custom CA bundle `{path}` contained no valid X.509 certificates"
+            ));
+        }
+    }
     let mut cfg = ClientConfig::builder_with_provider(tls_crypto_provider())
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("failed to initialize rustls protocol versions: {e}"))?
@@ -964,6 +1048,7 @@ fn join_upstream_path(base_path: &str, req_path: &str) -> String {
 struct SharedState {
     config: ProxyConfig,
     upstreams: Vec<ParsedUpstream>,
+    custom_ca_loaded: bool,
     #[cfg(feature = "tls")]
     tls_config: Arc<ClientConfig>,
     simulator: Mutex<PrefixCacheSimulator>,
@@ -1285,6 +1370,7 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
             "version": env!("CARGO_PKG_VERSION"),
             "engine": "rust-native",
             "tls_enabled": cfg!(feature = "tls"),
+            "custom_ca_loaded": state.custom_ca_loaded,
             "upstream": state.config.upstream_base_url,
             "upstreams": replicas,
             "replica_health": health_map,
@@ -1684,10 +1770,19 @@ pub struct ProxyServer {
 
 impl ProxyServer {
     pub fn start(config: ProxyConfig) -> Result<Self, String> {
+        #[cfg(not(feature = "tls"))]
+        if config.ca_cert_path.is_some() {
+            return Err(
+                "ca_cert_path requires the `tls` feature; rebuild ctxir-proxy with default features"
+                    .to_owned(),
+            );
+        }
+        let custom_ca_loaded = config.ca_cert_path.is_some();
         #[cfg(feature = "tls")]
-        let tls_config = build_default_tls_config()?;
+        let tls_config = build_tls_config(config.ca_cert_path.as_deref())?;
         Self::start_inner(
             config,
+            custom_ca_loaded,
             #[cfg(feature = "tls")]
             tls_config,
         )
@@ -1698,11 +1793,13 @@ impl ProxyServer {
         config: ProxyConfig,
         tls_config: Arc<ClientConfig>,
     ) -> Result<Self, String> {
-        Self::start_inner(config, tls_config)
+        let custom_ca_loaded = config.ca_cert_path.is_some();
+        Self::start_inner(config, custom_ca_loaded, tls_config)
     }
 
     fn start_inner(
         config: ProxyConfig,
+        custom_ca_loaded: bool,
         #[cfg(feature = "tls")] tls_config: Arc<ClientConfig>,
     ) -> Result<Self, String> {
         let raw_upstreams = config.effective_upstreams();
@@ -1727,6 +1824,7 @@ impl ProxyServer {
         let state = Arc::new(SharedState {
             config,
             upstreams,
+            custom_ca_loaded,
             #[cfg(feature = "tls")]
             tls_config,
             simulator: Mutex::new(simulator),
@@ -2415,5 +2513,71 @@ mod tests {
         assert!(prom.contains("ctxir_proxy_healed_requests_total 2"));
 
         server.shutdown();
+
+        // 5. End-to-end custom PEM CA bundle (`--ca-cert` / `CTXIR_CA_CERT`) via normal `ProxyServer::start`
+        fn encode_base64(bytes: &[u8]) -> String {
+            const TABLE: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+            for chunk in bytes.chunks(3) {
+                let b0 = chunk[0] as u32;
+                let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+                let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+                let n = (b0 << 16) | (b1 << 8) | b2;
+                out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+                out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+                out.push(if chunk.len() > 1 {
+                    TABLE[((n >> 6) & 0x3f) as usize] as char
+                } else {
+                    '='
+                });
+                out.push(if chunk.len() > 2 {
+                    TABLE[(n & 0x3f) as usize] as char
+                } else {
+                    '='
+                });
+            }
+            out
+        }
+
+        let pem_path = std::env::temp_dir().join(format!(
+            "ctxir_test_ca_{}.pem",
+            std::process::id()
+        ));
+        let pem_contents = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            encode_base64(TEST_CA_DER)
+        );
+        std::fs::write(&pem_path, &pem_contents).unwrap();
+
+        // Invalid CA path fails fast at startup
+        let bad_cfg = ProxyConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            upstream_base_url: https_url.clone(),
+            ca_cert_path: Some(pem_path.with_extension("missing.pem").display().to_string()),
+            ..ProxyConfig::default()
+        };
+        assert!(ProxyServer::start(bad_cfg).is_err());
+
+        // Valid custom CA PEM trusts the loopback TLS server directly via `ProxyServer::start`
+        let ca_cfg = ProxyConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            upstream_base_url: https_url.clone(),
+            ca_cert_path: Some(pem_path.display().to_string()),
+            ..ProxyConfig::default()
+        };
+        let mut ca_server = ProxyServer::start(ca_cfg).unwrap();
+        let ca_health = http_request(
+            ca_server.addr(),
+            "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert!(ca_health.contains("\"custom_ca_loaded\":true"));
+        let ca_resp = http_request(ca_server.addr(), &req1);
+        assert!(ca_resp.contains("200 OK"), "custom CA forward failed: {ca_resp}");
+        assert!(ca_resp.contains("X-Ctxir-Auto-Healed: true"));
+        ca_server.shutdown();
+        let _ = std::fs::remove_file(&pem_path);
     }
 }

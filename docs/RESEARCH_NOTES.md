@@ -199,7 +199,7 @@ cmd /c "`"C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxili
 
 ---
 
-## 6. Post-`v1.1.0` Optional Enhancements
+## 6. Post-`v1.2.0` Optional Enhancements
 - Flip `ENABLE_PYPI_PUBLISH=true` (after registering PyPI Trusted Publisher on `pypi.org`) and/or publish `ctxir-core` / `ctxir-cli` / `ctxir-proxy` to `crates.io`.
-- Custom CA bundle (`--ca-cert` / `CTXIR_CA_CERT`) for enterprise internal-PKI HTTPS gateways in `ctxir-proxy`.
-- Kubernetes Helm chart wrapping `deploy/k8s-sidecar.yaml` and `deploy/grafana-dashboard.json`.
+- Publish the `charts/ctxir-proxy` Helm chart as an OCI artifact to `oci://ghcr.io/arm00pv/charts/ctxir-proxy` alongside container releases.
+- Optional OpenTelemetry OTLP span emission directly from native Rust `ctxir-proxy`.

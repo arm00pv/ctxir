@@ -1,0 +1,105 @@
+# Default values for ctxir-proxy Helm chart.
+replicaCount: 2
+
+image:
+  repository: ghcr.io/arm00pv/ctxir
+  pullPolicy: IfNotPresent
+  tag: "1.2.0"
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+proxy:
+  host: "0.0.0.0"
+  port: 8787
+  # Single upstream base URL (used when `upstreams` is empty).
+  upstream: "https://api.openai.com"
+  # Optional multi-replica list for BLAKE3 Rendezvous (HRW) KV-cache affinity routing & failover.
+  # Example:
+  #   upstreams:
+  #     - http://vllm-0.vllm-headless:8000
+  #     - http://vllm-1.vllm-headless:8000
+  upstreams: []
+  # Active background replica health probe interval in seconds (0 disables probing).
+  healthIntervalSeconds: 5
+  healthPath: "/health"
+  # Optional Anthropic extended prompt-cache TTL: "" | "5m" | "1h"
+  anthropicTtl: ""
+  strictLint: false
+  extractVolatile: true
+  # Optional enterprise internal-PKI CA bundle mounted at /etc/ctxir/certs/ca.pem -> CTXIR_CA_CERT.
+  customCa:
+    existingSecret: ""
+    existingConfigMap: ""
+    key: "ca.pem"
+
+service:
+  type: ClusterIP
+  port: 8787
+  annotations: {}
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+podAnnotations:
+  prometheus.io/scrape: "true"
+  prometheus.io/port: "8787"
+  prometheus.io/path: "/metrics/prometheus"
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 64Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi
+
+probes:
+  readiness:
+    initialDelaySeconds: 2
+    periodSeconds: 10
+    timeoutSeconds: 3
+  liveness:
+    initialDelaySeconds: 5
+    periodSeconds: 20
+    timeoutSeconds: 3
+
+serviceMonitor:
+  enabled: false
+  interval: 15s
+  scrapeTimeout: 10s
+  labels: {}
+
+podDisruptionBudget:
+  enabled: false
+  minAvailable: 1
+
+grafanaDashboard:
+  enabled: false
+  labelKey: grafana_dashboard
+  labelValue: "1"
+  namespace: ""
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

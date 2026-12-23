@@ -2,6 +2,16 @@
 
 All notable changes to `ctxir` are documented in this file.
 
+## [1.2.0] - 2026-12-22
+
+Enterprise custom PEM CA certificate bundle support (`--ca-cert` / `CTXIR_CA_CERT`) across both native Rust `ctxir-proxy` and Python `ctxir proxy`, plus a production-hardened Kubernetes Helm v3 chart (`charts/ctxir-proxy/`).
+
+### Added
+- **Phase 23 — Enterprise Custom CA Bundles (`--ca-cert` / `CTXIR_CA_CERT`) & Kubernetes Helm Chart**:
+  - Added zero-crate-bloat pure-Rust PEM certificate parser (`parse_pem_certificates`) and `--ca-cert <pem-path>` / `CTXIR_CA_CERT` support to `crates/ctxir-proxy`, extending `webpki-roots` with custom internal-PKI root CAs for enterprise LLM gateways.
+  - Added matching `--ca-cert <pem-path>` / `CTXIR_CA_CERT` `ssl.SSLContext` support (with fail-fast validation and HTTPS health-probe propagation) to Python `ctxir proxy`, and exposed `"custom_ca_loaded": true|false` in `GET /health` across both engines.
+  - Added production-hardened Kubernetes Helm v3 chart at `charts/ctxir-proxy/` supporting single upstream, multi-replica HRW `--upstreams` pools, active health probing, enterprise `customCa.existingSecret` / `existingConfigMap` mounts, optional Prometheus `ServiceMonitor`, `PodDisruptionBudget`, and sidecar-discoverable Grafana dashboard ConfigMap — automatically validated via `helm lint` + `helm template` in CI.
+
 ## [1.1.0] - 2026-12-22
 
 Native `rustls` HTTPS upstream support and full HTTP/1.1 `Transfer-Encoding: chunked` JSON & SSE response decoding in the standalone Rust `ctxir-proxy` binary, plus automated live GHCR container image publishing (`ghcr.io/arm00pv/ctxir`).

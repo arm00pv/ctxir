@@ -1,0 +1,156 @@
+{
+  "title": "ctxir — Prefix-Cache Proxy Observability",
+  "uid": "ctxir-proxy-kv-cache",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "tags": ["ctxir", "llm", "kv-cache", "prefix-caching"],
+  "timezone": "browser",
+  "editable": true,
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "type": "datasource",
+        "query": "prometheus",
+        "label": "Prometheus",
+        "refresh": 1
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "gauge",
+      "title": "Simulated KV-Cache Prefix Hit Ratio",
+      "gridPos": { "h": 6, "w": 6, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "yellow", "value": 0.5 },
+              { "color": "green", "value": 0.75 }
+            ]
+          }
+        }
+      },
+      "targets": [
+        {
+          "expr": "ctxir_proxy_avg_simulated_cache_hit_ratio",
+          "legendFormat": "Hit Ratio",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Total Proxy Requests",
+      "gridPos": { "h": 6, "w": 6, "x": 6, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "expr": "ctxir_proxy_requests_total",
+          "legendFormat": "Requests",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Auto-Healed Requests",
+      "gridPos": { "h": 6, "w": 6, "x": 12, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "expr": "ctxir_proxy_healed_requests_total",
+          "legendFormat": "Auto-Healed",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Volatile Lines Extracted",
+      "gridPos": { "h": 6, "w": 6, "x": 18, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "expr": "ctxir_proxy_volatile_lines_extracted_total",
+          "legendFormat": "Volatile Lines",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Requests Rate by Wire Protocol",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 6 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "expr": "rate(ctxir_proxy_requests_by_protocol_total[5m])",
+          "legendFormat": "{{protocol}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Unique Stable Prefixes vs Errors",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 6 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "expr": "ctxir_proxy_unique_stable_prefixes",
+          "legendFormat": "Unique Stable Prefixes",
+          "refId": "A"
+        },
+        {
+          "expr": "rate(ctxir_proxy_error_requests_total[5m])",
+          "legendFormat": "Error Rate",
+          "refId": "B"
+        },
+        {
+          "expr": "rate(ctxir_proxy_passthrough_requests_total[5m])",
+          "legendFormat": "Passthrough Rate",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Rendezvous Replica Traffic & Failovers",
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 14 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "expr": "rate(ctxir_proxy_requests_by_replica_total[5m])",
+          "legendFormat": "replica={{replica}}",
+          "refId": "A"
+        },
+        {
+          "expr": "ctxir_proxy_failover_events_total",
+          "legendFormat": "Failovers",
+          "refId": "B"
+        },
+        {
+          "expr": "ctxir_proxy_replica_healthy",
+          "legendFormat": "healthy={{replica}}",
+          "refId": "C"
+        }
+      ]
+    }
+  ]
+}

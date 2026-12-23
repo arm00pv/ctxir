@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import ssl
 import threading
 import urllib.error
 import urllib.parse
@@ -65,6 +66,7 @@ class ProxyConfig:
     max_body_bytes: int = 20 * 1024 * 1024
     health_check_interval_s: float = 0.0
     health_check_path: str = "/health"
+    ca_cert_path: str | None = None
     trace_recorder: TraceRecorder | None = None
 
     def effective_upstreams(self) -> list[str]:
@@ -102,6 +104,7 @@ class ProxyConfig:
             "anthropic_cache_ttl": os.environ.get("CTXIR_ANTHROPIC_TTL") or None,
             "health_check_interval_s": float(env_health_int) if env_health_int else 0.0,
             "health_check_path": os.environ.get("CTXIR_HEALTH_PATH", "/health"),
+            "ca_cert_path": (os.environ.get("CTXIR_CA_CERT") or "").strip() or None,
             "trace_recorder": recorder,
         }
         for key, value in overrides.items():
@@ -392,7 +395,26 @@ def _join_upstream_url(base_url: str, request_path: str) -> str:
     return f"{base}{path}"
 
 
-def _probe_replica_once(replica_base: str, health_path: str, timeout_s: float = 2.0) -> bool:
+def _build_ssl_context(ca_cert_path: str | None) -> ssl.SSLContext | None:
+    """Build an SSLContext loading system roots plus an optional custom PEM CA bundle."""
+    if not ca_cert_path:
+        return None
+    if not os.path.isfile(ca_cert_path):
+        raise ValueError(f"custom CA bundle not found: {ca_cert_path!r}")
+    ctx = ssl.create_default_context()
+    try:
+        ctx.load_verify_locations(cafile=ca_cert_path)
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"failed to load custom CA bundle {ca_cert_path!r}: {exc}") from exc
+    return ctx
+
+
+def _probe_replica_once(
+    replica_base: str,
+    health_path: str,
+    timeout_s: float = 2.0,
+    ssl_context: ssl.SSLContext | None = None,
+) -> bool:
     """Return True if an upstream replica is reachable (TCP or HTTP status < 500)."""
     if not health_path:
         parsed = urllib.parse.urlparse(replica_base)
@@ -407,7 +429,7 @@ def _probe_replica_once(replica_base: str, health_path: str, timeout_s: float = 
     probe_url = _join_upstream_url(replica_base, health_path)
     req = urllib.request.Request(probe_url, method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        with urllib.request.urlopen(req, timeout=timeout_s, context=ssl_context) as resp:
             return int(resp.status) < 500
     except urllib.error.HTTPError as exc:
         return int(exc.code) < 500
@@ -420,6 +442,7 @@ def _build_handler_class(
     middleware: ContextMiddleware,
     mw_lock: threading.Lock,
     metrics: ProxyMetrics,
+    ssl_context: ssl.SSLContext | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     class _CtxirProxyHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -512,6 +535,7 @@ def _build_handler_class(
                         "version": __version__,
                         "engine": "python-stdlib",
                         "tls_enabled": True,
+                        "custom_ca_loaded": ssl_context is not None,
                         "upstream": config.upstream_base_url,
                         "upstreams": config.effective_upstreams(),
                         "replica_health": metrics.replica_health_snapshot(),
@@ -630,7 +654,9 @@ def _build_handler_class(
                     method=method,
                 )
                 try:
-                    with urllib.request.urlopen(req, timeout=config.timeout_s) as upstream:
+                    with urllib.request.urlopen(
+                        req, timeout=config.timeout_s, context=ssl_context
+                    ) as upstream:
                         if attempt > 0:
                             metrics.record_failover()
                         ctxir_resp_headers["X-Ctxir-Target-Replica"] = replica_base
@@ -762,9 +788,14 @@ class CtxirProxyServer:
         )
         self.metrics = ProxyMetrics()
         self.metrics.init_replicas(self.config.effective_upstreams())
+        self._ssl_context = _build_ssl_context(self.config.ca_cert_path)
         self._mw_lock = threading.Lock()
         handler_cls = _build_handler_class(
-            self.config, self.middleware, self._mw_lock, self.metrics
+            self.config,
+            self.middleware,
+            self._mw_lock,
+            self.metrics,
+            ssl_context=self._ssl_context,
         )
         self._httpd = ThreadingHTTPServer((self.config.host, self.config.port), handler_cls)
         self._thread: threading.Thread | None = None
@@ -777,7 +808,9 @@ class CtxirProxyServer:
             for replica in self.config.effective_upstreams():
                 if self._probe_stop.is_set():
                     break
-                ok = _probe_replica_once(replica, self.config.health_check_path)
+                ok = _probe_replica_once(
+                    replica, self.config.health_check_path, ssl_context=self._ssl_context
+                )
                 self.metrics.set_replica_health(replica, ok)
             self._probe_stop.wait(timeout=interval)
 

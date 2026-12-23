@@ -1,0 +1,116 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "ctxir-proxy.fullname" . }}
+  labels:
+    {{- include "ctxir-proxy.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "ctxir-proxy.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      labels:
+        {{- include "ctxir-proxy.selectorLabels" . | nindent 8 }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "ctxir-proxy.serviceAccountName" . }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: ctxir-proxy
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.proxy.port }}
+              protocol: TCP
+          env:
+            - name: CTXIR_HOST
+              value: {{ .Values.proxy.host | quote }}
+            - name: CTXIR_PORT
+              value: {{ .Values.proxy.port | quote }}
+            {{- if .Values.proxy.upstreams }}
+            - name: CTXIR_UPSTREAMS
+              value: {{ join "," .Values.proxy.upstreams | quote }}
+            {{- else }}
+            - name: CTXIR_UPSTREAM
+              value: {{ .Values.proxy.upstream | quote }}
+            {{- end }}
+            {{- if gt (int .Values.proxy.healthIntervalSeconds) 0 }}
+            - name: CTXIR_HEALTH_INTERVAL_S
+              value: {{ .Values.proxy.healthIntervalSeconds | quote }}
+            {{- end }}
+            - name: CTXIR_HEALTH_PATH
+              value: {{ .Values.proxy.healthPath | quote }}
+            {{- if .Values.proxy.anthropicTtl }}
+            - name: CTXIR_ANTHROPIC_TTL
+              value: {{ .Values.proxy.anthropicTtl | quote }}
+            {{- end }}
+            {{- if .Values.proxy.strictLint }}
+            - name: CTXIR_STRICT_LINT
+              value: "true"
+            {{- end }}
+            {{- if not .Values.proxy.extractVolatile }}
+            - name: CTXIR_NO_EXTRACT_VOLATILE
+              value: "true"
+            {{- end }}
+            {{- if or .Values.proxy.customCa.existingSecret .Values.proxy.customCa.existingConfigMap }}
+            - name: CTXIR_CA_CERT
+              value: "/etc/ctxir/certs/{{ .Values.proxy.customCa.key }}"
+            {{- end }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: {{ .Values.probes.readiness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.readiness.timeoutSeconds }}
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: {{ .Values.probes.liveness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
+          {{- if or .Values.proxy.customCa.existingSecret .Values.proxy.customCa.existingConfigMap }}
+          volumeMounts:
+            - name: custom-ca
+              mountPath: /etc/ctxir/certs
+              readOnly: true
+          {{- end }}
+      {{- if or .Values.proxy.customCa.existingSecret .Values.proxy.customCa.existingConfigMap }}
+      volumes:
+        - name: custom-ca
+          {{- if .Values.proxy.customCa.existingSecret }}
+          secret:
+            secretName: {{ .Values.proxy.customCa.existingSecret }}
+          {{- else }}
+          configMap:
+            name: {{ .Values.proxy.customCa.existingConfigMap }}
+          {{- end }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

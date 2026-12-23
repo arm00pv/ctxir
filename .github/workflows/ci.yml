@@ -77,3 +77,13 @@ jobs:
       - name: Verify zero third-party Python runtime dependencies
         run: |
           python -c "import tomllib; data = tomllib.load(open('pyproject.toml', 'rb')); deps = data.get('project', {}).get('dependencies', []); assert deps == [], f'Unexpected runtime deps: {deps}'; print('Python runtime dependencies: 0 (verified)')"
+      - name: Lint & render Kubernetes Helm chart
+        run: |
+          helm lint charts/ctxir-proxy
+          helm template ctxir charts/ctxir-proxy \
+            --set 'proxy.upstreams={http://vllm-0:8000,http://vllm-1:8000}' \
+            --set proxy.customCa.existingSecret=corp-ca \
+            --set serviceMonitor.enabled=true \
+            --set podDisruptionBudget.enabled=true \
+            --set grafanaDashboard.enabled=true > /dev/null
+          echo "Helm chart lint + template passed!"

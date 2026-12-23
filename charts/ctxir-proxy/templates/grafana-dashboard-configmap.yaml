@@ -1,0 +1,15 @@
+{{- if .Values.grafanaDashboard.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "ctxir-proxy.fullname" . }}-grafana-dashboard
+  {{- if .Values.grafanaDashboard.namespace }}
+  namespace: {{ .Values.grafanaDashboard.namespace }}
+  {{- end }}
+  labels:
+    {{- include "ctxir-proxy.labels" . | nindent 4 }}
+    {{ .Values.grafanaDashboard.labelKey }}: {{ .Values.grafanaDashboard.labelValue | quote }}
+data:
+  ctxir-proxy-kv-cache.json: |-
+{{ .Files.Get "dashboards/grafana-dashboard.json" | indent 4 }}
+{{- end }}
