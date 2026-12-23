@@ -69,6 +69,10 @@ export interface MetricsSnapshot {
   requests_by_replica: Record<string, number>;
   replica_health: Record<string, boolean>;
   tenant_tokens_today?: Record<string, number>;
+  tenant_cost_usd_today?: Record<string, number>;
+  tenant_savings_usd_today?: Record<string, number>;
+  total_estimated_cost_usd_today?: number;
+  total_estimated_savings_usd_today?: number;
   last_stable_prefix_hash: string | null;
   recent_events: RecentEvent[];
 }
@@ -106,6 +110,8 @@ export interface CtxirResponseMeta {
   affinityKey: string | null;
   targetReplica: string | null;
   simCacheHit: number | null;
+  estimatedCostUsd: number | null;
+  estimatedSavingsUsd: number | null;
   rateLimit: RateLimitMeta | null;
   tenantQuota: TenantQuotaMeta | null;
 }
@@ -162,6 +168,8 @@ export interface TenantGovernanceStatus {
   daily_tokens_limit: number;
   tokens_remaining_today: number | null;
   quota_utilization_ratio: number | null;
+  estimated_cost_usd_today?: number;
+  estimated_savings_usd_today?: number;
   rpm_limit: number;
   burst_limit: number;
   allowed_models: string[];
@@ -171,6 +179,8 @@ export interface AdminTenantsResponse {
   utc_day_epoch: number;
   state_file_enabled: boolean;
   tenant_count: number;
+  total_estimated_cost_usd_today?: number;
+  total_estimated_savings_usd_today?: number;
   tenants: TenantGovernanceStatus[];
 }
 

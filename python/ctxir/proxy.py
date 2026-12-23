@@ -45,6 +45,7 @@ _CORS_ALLOW_HEADERS = (
 _CORS_EXPOSE_HEADERS = (
     "X-Ctxir-Auto-Healed, X-Ctxir-Extracted-Count, X-Ctxir-Stable-Prefix-Hash, "
     "X-Ctxir-Affinity-Key, X-Ctxir-Target-Replica, X-Ctxir-Sim-Cache-Hit, "
+    "X-Ctxir-Est-Cost-Usd, X-Ctxir-Est-Savings-Usd, "
     "X-RateLimit-Limit, X-RateLimit-Remaining, X-Ctxir-Tenant-Tokens-Used, "
     "X-Ctxir-Tenant-Tokens-Remaining, X-Ctxir-Tenant-Tokens-Limit, Retry-After"
 )
@@ -304,13 +305,15 @@ def _verify_proxy_auth(expected_key: str, headers: Any) -> bool:
 
 
 class _TenantDailyTokenQuota:
-    """Thread-safe per-tenant rolling UTC-day input token quota tracker with optional disk persistence."""
+    """Thread-safe per-tenant rolling UTC-day token & USD cost/savings tracker with optional disk persistence."""
 
     def __init__(self, daily_limit: int = 0, state_file: str | None = None) -> None:
         self.daily_limit = int(daily_limit)
         self.state_file = state_file
         self._day_epoch = int(time.time()) // 86_400
         self._usage: dict[str, int] = {}
+        self._cost_usd: dict[str, float] = {}
+        self._savings_usd: dict[str, float] = {}
         self._lock = threading.Lock()
         if self.state_file and os.path.isfile(self.state_file):
             try:
@@ -325,17 +328,32 @@ class _TenantDailyTokenQuota:
                         if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
                             if len(self._usage) < 4096:
                                 self._usage[str(tenant)] = int(val)
+                saved_cost = parsed.get("tenant_cost_usd_today")
+                if isinstance(saved_cost, dict):
+                    for tenant, val in saved_cost.items():
+                        if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
+                            if len(self._cost_usd) < 4096:
+                                self._cost_usd[str(tenant)] = round(float(val), 6)
+                saved_sav = parsed.get("tenant_savings_usd_today")
+                if isinstance(saved_sav, dict):
+                    for tenant, val in saved_sav.items():
+                        if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
+                            if len(self._savings_usd) < 4096:
+                                self._savings_usd[str(tenant)] = round(float(val), 6)
 
-    def usage_snapshot(self) -> dict[str, int]:
-        with self._lock:
-            return dict(self._usage)
-
-    def day_and_usage_snapshot(self) -> tuple[int, dict[str, int]]:
+    def full_snapshot(
+        self,
+    ) -> tuple[int, dict[str, int], dict[str, float], dict[str, float]]:
         today = int(time.time()) // 86_400
         with self._lock:
             if today != self._day_epoch:
-                return today, {}
-            return self._day_epoch, dict(self._usage)
+                return today, {}, {}, {}
+            return (
+                self._day_epoch,
+                dict(self._usage),
+                dict(self._cost_usd),
+                dict(self._savings_usd),
+            )
 
     def _persist_locked(self) -> None:
         if not self.state_file:
@@ -344,9 +362,11 @@ class _TenantDailyTokenQuota:
         if parent:
             os.makedirs(parent, exist_ok=True)
         payload = {
-            "version": 1,
+            "version": 2,
             "day_epoch": self._day_epoch,
             "tenant_tokens_today": self._usage,
+            "tenant_cost_usd_today": self._cost_usd,
+            "tenant_savings_usd_today": self._savings_usd,
         }
         raw = json.dumps(payload).encode("utf-8")
         tmp_path = f"{self.state_file}.tmp.{os.getpid()}"
@@ -370,20 +390,25 @@ class _TenantDailyTokenQuota:
         with self._lock:
             self._persist_locked()
 
+    def _rollover_locked(self) -> tuple[int, bool]:
+        now_s = int(time.time())
+        today = now_s // 86_400
+        secs_left = max(1, 86_400 - (now_s % 86_400))
+        if today != self._day_epoch:
+            self._day_epoch = today
+            self._usage.clear()
+            self._cost_usd.clear()
+            self._savings_usd.clear()
+            return secs_left, True
+        return secs_left, False
+
     def try_consume(
         self, tenant: str, tokens: int, *, daily_limit: int | None = None
     ) -> tuple[bool, int, int, int, bool]:
         """Return `(allowed, used, remaining, retry_after_secs, day_rolled)`."""
         eff_limit = int(self.daily_limit if daily_limit is None else daily_limit)
-        now_s = int(time.time())
-        today = now_s // 86_400
-        secs_left = max(1, 86_400 - (now_s % 86_400))
         with self._lock:
-            rolled = False
-            if today != self._day_epoch:
-                self._day_epoch = today
-                self._usage.clear()
-                rolled = True
+            secs_left, rolled = self._rollover_locked()
             current = self._usage.get(tenant, 0)
             nxt = current + max(0, int(tokens))
             if nxt > eff_limit:
@@ -392,6 +417,22 @@ class _TenantDailyTokenQuota:
                 self._usage[tenant] = nxt
             self._persist_locked()
             return True, nxt, max(0, eff_limit - nxt), 0, rolled
+
+    def record_cost(
+        self, tenant: str, cost_delta: float, savings_delta: float
+    ) -> tuple[float, float, bool]:
+        """Record estimated USD cost & KV-cache savings for a tenant on the current UTC day."""
+        with self._lock:
+            _, rolled = self._rollover_locked()
+            cur_cost = self._cost_usd.get(tenant, 0.0)
+            cur_sav = self._savings_usd.get(tenant, 0.0)
+            nxt_cost = round(cur_cost + max(0.0, float(cost_delta)), 6)
+            nxt_sav = round(cur_sav + max(0.0, float(savings_delta)), 6)
+            if len(self._cost_usd) < 4096 or tenant in self._cost_usd:
+                self._cost_usd[tenant] = nxt_cost
+                self._savings_usd[tenant] = nxt_sav
+            self._persist_locked()
+            return nxt_cost, nxt_sav, rolled
 
 
 @dataclass
@@ -521,6 +562,8 @@ class ProxyMetrics:
     _replica_counts: dict[str, int] = field(default_factory=dict)
     _replica_health: dict[str, bool] = field(default_factory=dict)
     _tenant_tokens_today: dict[str, int] = field(default_factory=dict)
+    _tenant_cost_usd_today: dict[str, float] = field(default_factory=dict)
+    _tenant_savings_usd_today: dict[str, float] = field(default_factory=dict)
     _recent_events: list[dict[str, Any]] = field(default_factory=list)
     last_stable_prefix_hash: str | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
@@ -623,9 +666,21 @@ class ProxyMetrics:
                 return
             self._tenant_tokens_today[tenant] = int(used)
 
+    def set_tenant_cost_today(self, tenant: str, cost_usd: float, savings_usd: float) -> None:
+        with self._lock:
+            if (
+                len(self._tenant_cost_usd_today) >= 4096
+                and tenant not in self._tenant_cost_usd_today
+            ):
+                return
+            self._tenant_cost_usd_today[tenant] = round(float(cost_usd), 6)
+            self._tenant_savings_usd_today[tenant] = round(float(savings_usd), 6)
+
     def reset_tenant_tokens_today(self) -> None:
         with self._lock:
             self._tenant_tokens_today.clear()
+            self._tenant_cost_usd_today.clear()
+            self._tenant_savings_usd_today.clear()
 
     def record_otlp_exported(self) -> None:
         with self._lock:
@@ -673,6 +728,14 @@ class ProxyMetrics:
                 "requests_by_replica": dict(sorted(self._replica_counts.items())),
                 "replica_health": dict(sorted(self._replica_health.items())),
                 "tenant_tokens_today": dict(sorted(self._tenant_tokens_today.items())),
+                "tenant_cost_usd_today": dict(sorted(self._tenant_cost_usd_today.items())),
+                "tenant_savings_usd_today": dict(sorted(self._tenant_savings_usd_today.items())),
+                "total_estimated_cost_usd_today": round(
+                    sum(self._tenant_cost_usd_today.values()), 6
+                ),
+                "total_estimated_savings_usd_today": round(
+                    sum(self._tenant_savings_usd_today.values()), 6
+                ),
                 "last_stable_prefix_hash": self.last_stable_prefix_hash,
                 "recent_events": list(self._recent_events),
             }
@@ -764,6 +827,34 @@ class ProxyMetrics:
         for tenant, used in snap["tenant_tokens_today"].items():
             safe_t = str(tenant).replace("\\", "\\\\").replace('"', '\\"')
             lines.append(f'ctxir_proxy_tenant_tokens_today{{tenant="{safe_t}"}} {used}')
+        lines.append(
+            "# HELP ctxir_proxy_total_cost_usd_today Total estimated LLM input cost (USD) across all tenants in the current UTC day."
+        )
+        lines.append("# TYPE ctxir_proxy_total_cost_usd_today gauge")
+        lines.append(
+            f"ctxir_proxy_total_cost_usd_today {snap['total_estimated_cost_usd_today']:.6f}"
+        )
+        lines.append(
+            "# HELP ctxir_proxy_total_savings_usd_today Total estimated KV-cache prefix savings (USD) across all tenants in the current UTC day."
+        )
+        lines.append("# TYPE ctxir_proxy_total_savings_usd_today gauge")
+        lines.append(
+            f"ctxir_proxy_total_savings_usd_today {snap['total_estimated_savings_usd_today']:.6f}"
+        )
+        lines.append(
+            "# HELP ctxir_proxy_tenant_cost_usd_today Estimated LLM input cost (USD) attributed to each tenant in the current UTC day."
+        )
+        lines.append("# TYPE ctxir_proxy_tenant_cost_usd_today gauge")
+        for tenant, cost in snap["tenant_cost_usd_today"].items():
+            safe_t = str(tenant).replace("\\", "\\\\").replace('"', '\\"')
+            lines.append(f'ctxir_proxy_tenant_cost_usd_today{{tenant="{safe_t}"}} {cost:.6f}')
+        lines.append(
+            "# HELP ctxir_proxy_tenant_savings_usd_today Estimated KV-cache prefix savings (USD) attributed to each tenant in the current UTC day."
+        )
+        lines.append("# TYPE ctxir_proxy_tenant_savings_usd_today gauge")
+        for tenant, saved in snap["tenant_savings_usd_today"].items():
+            safe_t = str(tenant).replace("\\", "\\\\").replace('"', '\\"')
+            lines.append(f'ctxir_proxy_tenant_savings_usd_today{{tenant="{safe_t}"}} {saved:.6f}')
         return "\n".join(lines) + "\n"
 
 
@@ -1269,19 +1360,25 @@ def _build_handler_class(
                     )
                     return
 
-                utc_day, usage_map = (
-                    daily_quota.day_and_usage_snapshot()
+                utc_day, usage_map, cost_map, savings_map = (
+                    daily_quota.full_snapshot()
                     if daily_quota is not None
-                    else (int(time.time()) // 86_400, {})
+                    else (int(time.time()) // 86_400, {}, {}, {})
                 )
                 pol = policy_state.snapshot() if policy_state else None
-                all_ids = set(usage_map.keys())
+                all_ids = set(usage_map.keys()) | set(cost_map.keys())
                 if pol is not None:
                     all_ids.update(pol.tenants.keys())
                 rows: list[dict[str, Any]] = []
+                total_cost = 0.0
+                total_savings = 0.0
                 for tid in sorted(all_ids):
                     resolved = _resolve_policy(tid)
                     used = int(usage_map.get(tid, 0))
+                    cost = round(float(cost_map.get(tid, 0.0)), 6)
+                    saved = round(float(savings_map.get(tid, 0.0)), 6)
+                    total_cost += cost
+                    total_savings += saved
                     if resolved.daily_tokens > 0:
                         rem: int | None = max(0, resolved.daily_tokens - used)
                         util: float | None = round(used / resolved.daily_tokens, 4)
@@ -1295,6 +1392,8 @@ def _build_handler_class(
                             "daily_tokens_limit": resolved.daily_tokens,
                             "tokens_remaining_today": rem,
                             "quota_utilization_ratio": util,
+                            "estimated_cost_usd_today": cost,
+                            "estimated_savings_usd_today": saved,
                             "rpm_limit": resolved.rpm,
                             "burst_limit": resolved.burst,
                             "allowed_models": resolved.allowed_models,
@@ -1306,6 +1405,8 @@ def _build_handler_class(
                         "utc_day_epoch": utc_day,
                         "state_file_enabled": bool(config.state_file),
                         "tenant_count": len(rows),
+                        "total_estimated_cost_usd_today": round(total_cost, 6),
+                        "total_estimated_savings_usd_today": round(total_savings, 6),
                         "tenants": rows,
                     },
                 )
@@ -1576,6 +1677,21 @@ def _build_handler_class(
                             ctxir_resp_headers["X-Ctxir-Tenant-Tokens-Limit"] = str(
                                 resolved_policy.daily_tokens
                             )
+                        if daily_quota is not None:
+                            t_cost, t_saved, c_rolled = daily_quota.record_cost(
+                                tenant_key,
+                                audit.estimated_cost_usd,
+                                audit.estimated_savings_usd,
+                            )
+                            if c_rolled:
+                                metrics.reset_tenant_tokens_today()
+                            metrics.set_tenant_cost_today(tenant_key, t_cost, t_saved)
+                        ctxir_resp_headers["X-Ctxir-Est-Cost-Usd"] = (
+                            f"{audit.estimated_cost_usd:.6f}"
+                        )
+                        ctxir_resp_headers["X-Ctxir-Est-Savings-Usd"] = (
+                            f"{audit.estimated_savings_usd:.6f}"
+                        )
                         outgoing_body = json.dumps(healed_body).encode("utf-8")
                         forward_headers["Content-Type"] = "application/json"
                         for hk, hv in extra_hdrs.items():
@@ -1830,8 +1946,13 @@ class CtxirProxyServer:
         self._daily_quota = _TenantDailyTokenQuota(
             self.config.tenant_daily_tokens, state_file=self.config.state_file
         )
-        for tenant_id, used_tokens in self._daily_quota.usage_snapshot().items():
+        _, restored_usage, restored_cost, restored_savings = self._daily_quota.full_snapshot()
+        for tenant_id, used_tokens in restored_usage.items():
             self.metrics.set_tenant_tokens_today(tenant_id, used_tokens)
+        for tenant_id, cost_val in restored_cost.items():
+            self.metrics.set_tenant_cost_today(
+                tenant_id, cost_val, restored_savings.get(tenant_id, 0.0)
+            )
         self._mw_lock = threading.Lock()
         handler_cls = _build_handler_class(
             self.config,

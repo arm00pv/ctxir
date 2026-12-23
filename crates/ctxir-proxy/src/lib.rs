@@ -36,7 +36,7 @@ const OPENAPI_JSON: &str = include_str!("openapi.json");
 const DASHBOARD_CSP: &str = "default-src 'self' 'unsafe-inline'; connect-src 'self' https://api.github.com; frame-ancestors 'none'";
 const CORS_ALLOW_METHODS: &str = "GET, POST, PUT, DELETE, OPTIONS";
 const CORS_ALLOW_HEADERS: &str = "Authorization, Content-Type, X-Ctxir-Api-Key, X-Ctxir-Tenant, X-Tenant-Id, x-api-key, anthropic-version, anthropic-beta";
-const CORS_EXPOSE_HEADERS: &str = "X-Ctxir-Auto-Healed, X-Ctxir-Extracted-Count, X-Ctxir-Stable-Prefix-Hash, X-Ctxir-Affinity-Key, X-Ctxir-Target-Replica, X-Ctxir-Sim-Cache-Hit, X-RateLimit-Limit, X-RateLimit-Remaining, X-Ctxir-Tenant-Tokens-Used, X-Ctxir-Tenant-Tokens-Remaining, X-Ctxir-Tenant-Tokens-Limit, Retry-After";
+const CORS_EXPOSE_HEADERS: &str = "X-Ctxir-Auto-Healed, X-Ctxir-Extracted-Count, X-Ctxir-Stable-Prefix-Hash, X-Ctxir-Affinity-Key, X-Ctxir-Target-Replica, X-Ctxir-Sim-Cache-Hit, X-Ctxir-Est-Cost-Usd, X-Ctxir-Est-Savings-Usd, X-RateLimit-Limit, X-RateLimit-Remaining, X-Ctxir-Tenant-Tokens-Used, X-Ctxir-Tenant-Tokens-Remaining, X-Ctxir-Tenant-Tokens-Limit, Retry-After";
 
 #[derive(Debug, Clone)]
 pub struct ProxyConfig {
@@ -605,6 +605,8 @@ pub struct ProxyMetrics {
     replica_counts: BTreeMap<String, u64>,
     replica_health: BTreeMap<String, bool>,
     tenant_tokens_today: BTreeMap<String, u64>,
+    tenant_cost_usd_today: BTreeMap<String, f64>,
+    tenant_savings_usd_today: BTreeMap<String, f64>,
     recent_events: Vec<Value>,
     pub last_stable_prefix_hash: Option<String>,
 }
@@ -713,8 +715,22 @@ impl ProxyMetrics {
         self.tenant_tokens_today.insert(tenant.to_owned(), used);
     }
 
+    pub fn set_tenant_cost_today(&mut self, tenant: &str, cost_usd: f64, savings_usd: f64) {
+        if self.tenant_cost_usd_today.len() >= 4096
+            && !self.tenant_cost_usd_today.contains_key(tenant)
+        {
+            return;
+        }
+        self.tenant_cost_usd_today
+            .insert(tenant.to_owned(), round_usd(cost_usd));
+        self.tenant_savings_usd_today
+            .insert(tenant.to_owned(), round_usd(savings_usd));
+    }
+
     pub fn reset_tenant_tokens_today(&mut self) {
         self.tenant_tokens_today.clear();
+        self.tenant_cost_usd_today.clear();
+        self.tenant_savings_usd_today.clear();
     }
 
     pub fn record_otlp_exported(&mut self) {
@@ -744,6 +760,8 @@ impl ProxyMetrics {
     }
 
     pub fn snapshot_json(&self) -> Value {
+        let total_cost = round_usd(self.tenant_cost_usd_today.values().sum());
+        let total_savings = round_usd(self.tenant_savings_usd_today.values().sum());
         json!({
             "requests_total": self.requests_total,
             "healed_requests": self.healed_requests,
@@ -767,6 +785,10 @@ impl ProxyMetrics {
             "requests_by_replica": self.replica_counts,
             "replica_health": self.replica_health,
             "tenant_tokens_today": self.tenant_tokens_today,
+            "tenant_cost_usd_today": self.tenant_cost_usd_today,
+            "tenant_savings_usd_today": self.tenant_savings_usd_today,
+            "total_estimated_cost_usd_today": total_cost,
+            "total_estimated_savings_usd_today": total_savings,
             "last_stable_prefix_hash": self.last_stable_prefix_hash,
             "recent_events": self.recent_events,
         })
@@ -862,9 +884,39 @@ impl ProxyMetrics {
                 "ctxir_proxy_tenant_tokens_today{{tenant=\"{safe}\"}} {used}"
             ));
         }
+        let total_cost = round_usd(self.tenant_cost_usd_today.values().sum());
+        let total_savings = round_usd(self.tenant_savings_usd_today.values().sum());
+        lines.push("# HELP ctxir_proxy_total_cost_usd_today Total estimated LLM input cost (USD) across all tenants in the current UTC day.".to_owned());
+        lines.push("# TYPE ctxir_proxy_total_cost_usd_today gauge".to_owned());
+        lines.push(format!("ctxir_proxy_total_cost_usd_today {total_cost:.6}"));
+        lines.push("# HELP ctxir_proxy_total_savings_usd_today Total estimated KV-cache prefix savings (USD) across all tenants in the current UTC day.".to_owned());
+        lines.push("# TYPE ctxir_proxy_total_savings_usd_today gauge".to_owned());
+        lines.push(format!(
+            "ctxir_proxy_total_savings_usd_today {total_savings:.6}"
+        ));
+        lines.push("# HELP ctxir_proxy_tenant_cost_usd_today Estimated LLM input cost (USD) attributed to each tenant in the current UTC day.".to_owned());
+        lines.push("# TYPE ctxir_proxy_tenant_cost_usd_today gauge".to_owned());
+        for (tenant, cost) in &self.tenant_cost_usd_today {
+            let safe = tenant.replace('\\', "\\\\").replace('"', "\\\"");
+            lines.push(format!(
+                "ctxir_proxy_tenant_cost_usd_today{{tenant=\"{safe}\"}} {cost:.6}"
+            ));
+        }
+        lines.push("# HELP ctxir_proxy_tenant_savings_usd_today Estimated KV-cache prefix savings (USD) attributed to each tenant in the current UTC day.".to_owned());
+        lines.push("# TYPE ctxir_proxy_tenant_savings_usd_today gauge".to_owned());
+        for (tenant, saved) in &self.tenant_savings_usd_today {
+            let safe = tenant.replace('\\', "\\\\").replace('"', "\\\"");
+            lines.push(format!(
+                "ctxir_proxy_tenant_savings_usd_today{{tenant=\"{safe}\"}} {saved:.6}"
+            ));
+        }
         lines.push(String::new());
         lines.join("\n")
     }
+}
+
+fn round_usd(v: f64) -> f64 {
+    (v * 1_000_000.0).round() / 1_000_000.0
 }
 
 #[derive(Debug, Clone)]
@@ -879,6 +931,8 @@ pub struct HealOutcome {
     pub affinity_key: Option<String>,
     pub stable_prefix_hash: Option<String>,
     pub simulated_cache_hit_ratio: f64,
+    pub estimated_cost_usd: f64,
+    pub estimated_savings_usd: f64,
 }
 
 pub fn detect_route_protocol(path: &str) -> Option<&'static str> {
@@ -1218,6 +1272,8 @@ pub fn heal_proxy_payload(
         affinity_key,
         stable_prefix_hash: frame.stable_prefix_hash(),
         simulated_cache_hit_ratio: sim_res.cache_hit_ratio,
+        estimated_cost_usd: sim_res.actual_cost_usd,
+        estimated_savings_usd: sim_res.saved_usd,
     }))
 }
 
@@ -1845,9 +1901,18 @@ fn current_utc_day_and_remaining_secs() -> (u64, u64) {
     (day, remaining)
 }
 
+struct QuotaStateSnapshot {
+    day_epoch: u64,
+    usage: BTreeMap<String, u64>,
+    cost_usd: BTreeMap<String, f64>,
+    savings_usd: BTreeMap<String, f64>,
+}
+
 struct TenantDailyTokenQuota {
     day_epoch: u64,
     usage: BTreeMap<String, u64>,
+    cost_usd: BTreeMap<String, f64>,
+    savings_usd: BTreeMap<String, f64>,
     state_file: Option<String>,
 }
 
@@ -1855,6 +1920,8 @@ impl TenantDailyTokenQuota {
     fn new(state_file: Option<String>) -> Result<Self, String> {
         let (today, _) = current_utc_day_and_remaining_secs();
         let mut usage = BTreeMap::new();
+        let mut cost_usd = BTreeMap::new();
+        let mut savings_usd = BTreeMap::new();
         if let Some(ref path) = state_file {
             if Path::new(path).is_file() {
                 let raw = std::fs::read_to_string(path)
@@ -1875,26 +1942,58 @@ impl TenantDailyTokenQuota {
                             }
                         }
                     }
+                    if let Some(map) = parsed
+                        .get("tenant_cost_usd_today")
+                        .and_then(|v| v.as_object())
+                    {
+                        for (tenant, val) in map {
+                            if let Some(f) = val.as_f64() {
+                                if f >= 0.0 && cost_usd.len() < 4096 {
+                                    cost_usd.insert(tenant.clone(), round_usd(f));
+                                }
+                            }
+                        }
+                    }
+                    if let Some(map) = parsed
+                        .get("tenant_savings_usd_today")
+                        .and_then(|v| v.as_object())
+                    {
+                        for (tenant, val) in map {
+                            if let Some(f) = val.as_f64() {
+                                if f >= 0.0 && savings_usd.len() < 4096 {
+                                    savings_usd.insert(tenant.clone(), round_usd(f));
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
         Ok(Self {
             day_epoch: today,
             usage,
+            cost_usd,
+            savings_usd,
             state_file,
         })
     }
 
-    fn usage_snapshot(&self) -> BTreeMap<String, u64> {
-        self.usage.clone()
-    }
-
-    fn day_and_usage_snapshot(&self) -> (u64, BTreeMap<String, u64>) {
+    fn full_snapshot(&self) -> QuotaStateSnapshot {
         let (today, _) = current_utc_day_and_remaining_secs();
         if today != self.day_epoch {
-            (today, BTreeMap::new())
+            QuotaStateSnapshot {
+                day_epoch: today,
+                usage: BTreeMap::new(),
+                cost_usd: BTreeMap::new(),
+                savings_usd: BTreeMap::new(),
+            }
         } else {
-            (self.day_epoch, self.usage.clone())
+            QuotaStateSnapshot {
+                day_epoch: self.day_epoch,
+                usage: self.usage.clone(),
+                cost_usd: self.cost_usd.clone(),
+                savings_usd: self.savings_usd.clone(),
+            }
         }
     }
 
@@ -1909,9 +2008,11 @@ impl TenantDailyTokenQuota {
             }
         }
         let payload = json!({
-            "version": 1,
+            "version": 2,
             "day_epoch": self.day_epoch,
             "tenant_tokens_today": self.usage,
+            "tenant_cost_usd_today": self.cost_usd,
+            "tenant_savings_usd_today": self.savings_usd,
         });
         let Ok(bytes) = serde_json::to_vec(&payload) else {
             return;
@@ -1923,6 +2024,19 @@ impl TenantDailyTokenQuota {
         }
     }
 
+    fn rollover_if_needed(&mut self) -> (u64, bool) {
+        let (today, secs_left) = current_utc_day_and_remaining_secs();
+        if today != self.day_epoch {
+            self.day_epoch = today;
+            self.usage.clear();
+            self.cost_usd.clear();
+            self.savings_usd.clear();
+            (secs_left, true)
+        } else {
+            (secs_left, false)
+        }
+    }
+
     /// Returns `Ok((used, remaining, day_rolled))` or `Err((used, retry_after_secs))`.
     fn try_consume_with_limit(
         &mut self,
@@ -1930,13 +2044,7 @@ impl TenantDailyTokenQuota {
         tokens: u64,
         daily_limit: u64,
     ) -> Result<(u64, u64, bool), (u64, u64)> {
-        let (today, secs_left) = current_utc_day_and_remaining_secs();
-        let mut rolled = false;
-        if today != self.day_epoch {
-            self.day_epoch = today;
-            self.usage.clear();
-            rolled = true;
-        }
+        let (secs_left, rolled) = self.rollover_if_needed();
         let current = self.usage.get(tenant).copied().unwrap_or(0);
         let next = current.saturating_add(tokens);
         if next > daily_limit {
@@ -1947,6 +2055,21 @@ impl TenantDailyTokenQuota {
         }
         self.persist();
         Ok((next, daily_limit.saturating_sub(next), rolled))
+    }
+
+    /// Record estimated USD cost and KV-cache savings for a tenant on the current UTC day.
+    fn record_cost(&mut self, tenant: &str, cost_delta: f64, savings_delta: f64) -> (f64, f64, bool) {
+        let (_, rolled) = self.rollover_if_needed();
+        let cur_cost = self.cost_usd.get(tenant).copied().unwrap_or(0.0);
+        let cur_sav = self.savings_usd.get(tenant).copied().unwrap_or(0.0);
+        let next_cost = round_usd(cur_cost + cost_delta.max(0.0));
+        let next_sav = round_usd(cur_sav + savings_delta.max(0.0));
+        if self.cost_usd.len() < 4096 || self.cost_usd.contains_key(tenant) {
+            self.cost_usd.insert(tenant.to_owned(), next_cost);
+            self.savings_usd.insert(tenant.to_owned(), next_sav);
+        }
+        self.persist();
+        (next_cost, next_sav, rolled)
     }
 }
 
@@ -2082,12 +2205,18 @@ impl SharedState {
     }
 
     fn admin_tenants_json(&self) -> Value {
-        let (utc_day_epoch, usage_map) = self
+        let snap = self
             .daily_quota
             .lock()
-            .map(|q| q.day_and_usage_snapshot())
-            .unwrap_or_else(|_| (current_utc_day_and_remaining_secs().0, BTreeMap::new()));
-        let mut all_ids: std::collections::BTreeSet<String> = usage_map.keys().cloned().collect();
+            .map(|q| q.full_snapshot())
+            .unwrap_or_else(|_| QuotaStateSnapshot {
+                day_epoch: current_utc_day_and_remaining_secs().0,
+                usage: BTreeMap::new(),
+                cost_usd: BTreeMap::new(),
+                savings_usd: BTreeMap::new(),
+            });
+        let mut all_ids: std::collections::BTreeSet<String> = snap.usage.keys().cloned().collect();
+        all_ids.extend(snap.cost_usd.keys().cloned());
         if let Ok(guard) = self.policy.read() {
             if let Some(ref p) = *guard {
                 for tid in p.tenants.keys() {
@@ -2096,9 +2225,15 @@ impl SharedState {
             }
         }
         let mut rows = Vec::with_capacity(all_ids.len());
+        let mut total_cost = 0.0f64;
+        let mut total_savings = 0.0f64;
         for tid in all_ids {
             let resolved = self.resolve_policy(&tid);
-            let used = usage_map.get(&tid).copied().unwrap_or(0);
+            let used = snap.usage.get(&tid).copied().unwrap_or(0);
+            let cost = round_usd(snap.cost_usd.get(&tid).copied().unwrap_or(0.0));
+            let saved = round_usd(snap.savings_usd.get(&tid).copied().unwrap_or(0.0));
+            total_cost += cost;
+            total_savings += saved;
             let (remaining, utilization) = if resolved.daily_tokens > 0 {
                 let rem = resolved.daily_tokens.saturating_sub(used);
                 let ratio =
@@ -2113,15 +2248,19 @@ impl SharedState {
                 "daily_tokens_limit": resolved.daily_tokens,
                 "tokens_remaining_today": remaining,
                 "quota_utilization_ratio": utilization,
+                "estimated_cost_usd_today": cost,
+                "estimated_savings_usd_today": saved,
                 "rpm_limit": resolved.rpm,
                 "burst_limit": resolved.burst,
                 "allowed_models": resolved.allowed_models,
             }));
         }
         json!({
-            "utc_day_epoch": utc_day_epoch,
+            "utc_day_epoch": snap.day_epoch,
             "state_file_enabled": self.config.state_file.is_some(),
             "tenant_count": rows.len(),
+            "total_estimated_cost_usd_today": round_usd(total_cost),
+            "total_estimated_savings_usd_today": round_usd(total_savings),
             "tenants": rows,
         })
     }
@@ -2987,6 +3126,27 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
                         Err(_) => {}
                     }
                 }
+                if let Ok(mut q) = state.daily_quota.lock() {
+                    let (t_cost, t_saved, rolled) = q.record_cost(
+                        &tenant_key,
+                        outcome.estimated_cost_usd,
+                        outcome.estimated_savings_usd,
+                    );
+                    if let Ok(mut m) = state.metrics.lock() {
+                        if rolled {
+                            m.reset_tenant_tokens_today();
+                        }
+                        m.set_tenant_cost_today(&tenant_key, t_cost, t_saved);
+                    }
+                }
+                ctxir_resp_headers.push((
+                    "X-Ctxir-Est-Cost-Usd".to_owned(),
+                    format!("{:.6}", outcome.estimated_cost_usd),
+                ));
+                ctxir_resp_headers.push((
+                    "X-Ctxir-Est-Savings-Usd".to_owned(),
+                    format!("{:.6}", outcome.estimated_savings_usd),
+                ));
                 outgoing_body = serde_json::to_vec(&outcome.body).unwrap_or_default();
                 if !forward_headers
                     .iter()
@@ -3435,7 +3595,7 @@ impl ProxyServer {
         let otlp_stop_tx = otlp_tx.clone();
         let rate_limiter = Mutex::new(TenantRateLimiter::new());
         let quota_tracker = TenantDailyTokenQuota::new(config.state_file.clone())?;
-        let restored_usage = quota_tracker.usage_snapshot();
+        let restored = quota_tracker.full_snapshot();
         let daily_quota = Mutex::new(quota_tracker);
 
         let simulator =
@@ -3443,8 +3603,12 @@ impl ProxyServer {
         let mut metrics = ProxyMetrics::default();
         let canonical_urls: Vec<String> = upstreams.iter().map(|u| u.raw_url.clone()).collect();
         metrics.init_replicas(&canonical_urls);
-        for (tenant, used) in restored_usage {
+        for (tenant, used) in restored.usage {
             metrics.set_tenant_tokens_today(&tenant, used);
+        }
+        for (tenant, cost) in restored.cost_usd {
+            let saved = restored.savings_usd.get(&tenant).copied().unwrap_or(0.0);
+            metrics.set_tenant_cost_today(&tenant, cost, saved);
         }
         let probe_interval_ms = config.health_check_interval_ms;
         let policy_watch_interval_ms = config.policy_watch_interval_ms;
@@ -5066,5 +5230,92 @@ mod tests {
 
         server.shutdown();
         let _ = std::fs::remove_file(&policy_path);
+    }
+
+    #[test]
+    fn rust_proxy_attributes_per_tenant_usd_cost_and_cache_savings_across_restarts() {
+        let (up_addr, _seen) = start_stub_upstream();
+        let uniq = unix_time_nanos();
+        let state_path = std::env::temp_dir().join(format!("ctxir_cost_state_{uniq}.json"));
+        let cfg = ProxyConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            upstream_base_url: format!("http://{up_addr}"),
+            state_file: Some(state_path.to_string_lossy().into_owned()),
+            ..ProxyConfig::default()
+        };
+        let mut server = ProxyServer::start(cfg.clone()).unwrap();
+        let addr = server.addr();
+
+        // Large repeated system prompt (>16 tokens) so turn 2 achieves strong KV-cache dollar savings!
+        let long_sys = "You are a deterministic enterprise cloud infrastructure assistant. ".repeat(12);
+        let turn1 = json!({
+            "model": "gpt-4o",
+            "messages": [
+                {"role": "system", "content": format!("{long_sys}\nrequest_id: req-cost-1")},
+                {"role": "user", "content": "Turn 1 check."}
+            ]
+        })
+        .to_string();
+        let turn2 = json!({
+            "model": "gpt-4o",
+            "messages": [
+                {"role": "system", "content": format!("{long_sys}\nrequest_id: req-cost-2")},
+                {"role": "user", "content": "Turn 2 follow-up."}
+            ]
+        })
+        .to_string();
+
+        for body in [&turn1, &turn2] {
+            let req = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nX-Ctxir-Tenant: acme-finops\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let resp = http_request(addr, &req);
+            assert!(resp.contains("200 OK"), "got: {resp}");
+            assert!(resp.contains("X-Ctxir-Est-Cost-Usd:"));
+            assert!(resp.contains("X-Ctxir-Est-Savings-Usd:"));
+        }
+
+        // Verify /admin/tenants reports positive USD cost & cache savings for acme-finops
+        let ten_resp = http_request(addr, "GET /admin/tenants HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let (_, ten_body) = ten_resp.split_once("\r\n\r\n").unwrap();
+        let ten_json: Value = serde_json::from_str(ten_body).unwrap();
+        assert_eq!(ten_json["tenant_count"], 1);
+        let row = &ten_json["tenants"][0];
+        assert_eq!(row["tenant"], "acme-finops");
+        let cost = row["estimated_cost_usd_today"].as_f64().unwrap();
+        let saved = row["estimated_savings_usd_today"].as_f64().unwrap();
+        assert!(cost > 0.0, "expected positive cost, got {cost}");
+        assert!(saved > 0.0, "expected positive cache savings on turn 2, got {saved}");
+        assert_eq!(ten_json["total_estimated_cost_usd_today"].as_f64(), Some(cost));
+        assert_eq!(ten_json["total_estimated_savings_usd_today"].as_f64(), Some(saved));
+
+        // Verify Prometheus exposes per-tenant and total USD gauges
+        let prom = http_request(addr, "GET /metrics/prometheus HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(prom.contains("ctxir_proxy_total_cost_usd_today "));
+        assert!(prom.contains("ctxir_proxy_total_savings_usd_today "));
+        assert!(prom.contains("ctxir_proxy_tenant_cost_usd_today{tenant=\"acme-finops\"}"));
+        assert!(prom.contains("ctxir_proxy_tenant_savings_usd_today{tenant=\"acme-finops\"}"));
+
+        server.shutdown();
+
+        // Restart brand-new server -> USD cost & savings restored from state_file!
+        let mut server2 = ProxyServer::start(cfg).unwrap();
+        let addr2 = server2.addr();
+        let ten_resp2 = http_request(addr2, "GET /admin/tenants HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let (_, ten_body2) = ten_resp2.split_once("\r\n\r\n").unwrap();
+        let ten_json2: Value = serde_json::from_str(ten_body2).unwrap();
+        assert_eq!(
+            ten_json2["tenants"][0]["estimated_cost_usd_today"].as_f64(),
+            Some(cost)
+        );
+        assert_eq!(
+            ten_json2["tenants"][0]["estimated_savings_usd_today"].as_f64(),
+            Some(saved)
+        );
+        server2.shutdown();
+        let _ = std::fs::remove_file(&state_path);
     }
 }

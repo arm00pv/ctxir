@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "ctxir Prefix-Cache Reverse Proxy API",
-    "version": "1.9.0",
+    "version": "1.10.0",
     "summary": "Prefix-cache-safe LLM reverse proxy, multi-replica HRW affinity router, and multi-tenant gateway",
     "description": "Language-agnostic HTTP/HTTPS reverse proxy that automatically heals cache-busting volatile metadata out of system prompts, canonicalizes tool/MCP schemas, routes multi-turn sessions via BLAKE3 Rendezvous (HRW) hashing, enforces per-tenant policy tiers (RPM, token quotas, model allowlists), and emits HMAC-SHA256 signed governance webhooks.",
     "license": {
@@ -62,6 +62,14 @@
       },
       "X-Ctxir-Sim-Cache-Hit": {
         "description": "Simulated KV-cache prefix hit ratio (0.0000-1.0000).",
+        "schema": { "type": "string" }
+      },
+      "X-Ctxir-Est-Cost-Usd": {
+        "description": "Estimated LLM input cost in USD for this request after prefix-cache discounts.",
+        "schema": { "type": "string" }
+      },
+      "X-Ctxir-Est-Savings-Usd": {
+        "description": "Estimated KV-cache prefix dollar savings in USD for this request.",
         "schema": { "type": "string" }
       },
       "X-RateLimit-Limit": {
@@ -149,6 +157,10 @@
           "requests_by_replica": { "type": "object", "additionalProperties": { "type": "integer" } },
           "replica_health": { "type": "object", "additionalProperties": { "type": "boolean" } },
           "tenant_tokens_today": { "type": "object", "additionalProperties": { "type": "integer" } },
+          "tenant_cost_usd_today": { "type": "object", "additionalProperties": { "type": "number" } },
+          "tenant_savings_usd_today": { "type": "object", "additionalProperties": { "type": "number" } },
+          "total_estimated_cost_usd_today": { "type": "number" },
+          "total_estimated_savings_usd_today": { "type": "number" },
           "last_stable_prefix_hash": { "type": ["string", "null"] },
           "recent_events": { "type": "array", "items": { "$ref": "#/components/schemas/RecentEvent" } }
         }
@@ -235,6 +247,8 @@
           "daily_tokens_limit": { "type": "integer" },
           "tokens_remaining_today": { "type": ["integer", "null"] },
           "quota_utilization_ratio": { "type": ["number", "null"] },
+          "estimated_cost_usd_today": { "type": "number" },
+          "estimated_savings_usd_today": { "type": "number" },
           "rpm_limit": { "type": "integer" },
           "burst_limit": { "type": "integer" },
           "allowed_models": { "type": "array", "items": { "type": "string" } }
@@ -247,6 +261,8 @@
           "utc_day_epoch": { "type": "integer" },
           "state_file_enabled": { "type": "boolean" },
           "tenant_count": { "type": "integer" },
+          "total_estimated_cost_usd_today": { "type": "number" },
+          "total_estimated_savings_usd_today": { "type": "number" },
           "tenants": { "type": "array", "items": { "$ref": "#/components/schemas/TenantGovernanceStatus" } }
         }
       },

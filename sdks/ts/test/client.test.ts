@@ -22,7 +22,7 @@ test("CtxirClient calls health, openapi, inspect, chatCompletions, SSE stream, a
       res.end(
         JSON.stringify({
           status: "ok",
-          version: "1.9.0",
+          version: "1.10.0",
           engine: "rust-native",
           tls_enabled: true,
           cors_enabled: true,
@@ -77,6 +77,8 @@ test("CtxirClient calls health, openapi, inspect, chatCompletions, SSE stream, a
           utc_day_epoch: 20810,
           state_file_enabled: true,
           tenant_count: 1,
+          total_estimated_cost_usd_today: 0.00012,
+          total_estimated_savings_usd_today: 0.000095,
           tenants: [
             {
               tenant: "acme",
@@ -84,6 +86,8 @@ test("CtxirClient calls health, openapi, inspect, chatCompletions, SSE stream, a
               daily_tokens_limit: 50000,
               tokens_remaining_today: 49960,
               quota_utilization_ratio: 0.0008,
+              estimated_cost_usd_today: 0.00012,
+              estimated_savings_usd_today: 0.000095,
               rpm_limit: 600,
               burst_limit: 10,
               allowed_models: [],
@@ -159,6 +163,8 @@ test("CtxirClient calls health, openapi, inspect, chatCompletions, SSE stream, a
         "X-Ctxir-Affinity-Key": "aff-xyz",
         "X-Ctxir-Target-Replica": "http://gpu-1:8000",
         "X-Ctxir-Sim-Cache-Hit": "0.9500",
+        "X-Ctxir-Est-Cost-Usd": "0.000120",
+        "X-Ctxir-Est-Savings-Usd": "0.000095",
         "X-RateLimit-Limit": "60",
         "X-RateLimit-Remaining": "59",
         "X-Ctxir-Tenant-Tokens-Used": "40",
@@ -196,7 +202,7 @@ test("CtxirClient calls health, openapi, inspect, chatCompletions, SSE stream, a
     });
 
     const health = await client.health();
-    assert.equal(health.version, "1.9.0");
+    assert.equal(health.version, "1.10.0");
     assert.equal(health.cors_enabled, true);
     assert.equal(health.policy_loaded, true);
     assert.equal(health.policy_watch_enabled, true);
@@ -209,8 +215,11 @@ test("CtxirClient calls health, openapi, inspect, chatCompletions, SSE stream, a
 
     const tenants = await client.getTenants();
     assert.equal(tenants.tenant_count, 1);
+    assert.equal(tenants.total_estimated_cost_usd_today, 0.00012);
+    assert.equal(tenants.total_estimated_savings_usd_today, 0.000095);
     assert.equal(tenants.tenants[0]?.tenant, "acme");
     assert.equal(tenants.tenants[0]?.tokens_used_today, 40);
+    assert.equal(tenants.tenants[0]?.estimated_savings_usd_today, 0.000095);
 
     const reloaded = await client.reloadPolicy();
     assert.equal(reloaded.reloaded, true);
@@ -233,6 +242,8 @@ test("CtxirClient calls health, openapi, inspect, chatCompletions, SSE stream, a
     assert.equal(res.meta.extractedCount, 2);
     assert.equal(res.meta.targetReplica, "http://gpu-1:8000");
     assert.equal(res.meta.simCacheHit, 0.95);
+    assert.equal(res.meta.estimatedCostUsd, 0.00012);
+    assert.equal(res.meta.estimatedSavingsUsd, 0.000095);
     assert.deepEqual(res.meta.rateLimit, { limit: 60, remaining: 59 });
     assert.deepEqual(res.meta.tenantQuota, { used: 40, remaining: 960, limit: 1000 });
 

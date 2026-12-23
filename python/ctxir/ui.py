@@ -131,8 +131,8 @@ _EMBEDDED_DASHBOARD_HTML = r"""<!doctype html>
       </div>
       <div style="overflow-x:auto;">
         <table>
-          <thead><tr><th>Tenant</th><th>Daily Tokens Used / Limit</th><th>Utilization</th><th>RPM / Burst</th><th>Allowed Models</th></tr></thead>
-          <tbody id="tenants-body"><tr><td colspan="5" class="muted">No tenant quota or policy tiers loaded yet.</td></tr></tbody>
+          <thead><tr><th>Tenant</th><th>Daily Tokens Used / Limit</th><th>Utilization</th><th>Est. Cost / Saved ($)</th><th>RPM / Burst</th><th>Allowed Models</th></tr></thead>
+          <tbody id="tenants-body"><tr><td colspan="6" class="muted">No tenant quota or policy tiers loaded yet.</td></tr></tbody>
         </table>
       </div>
     </section>
@@ -207,8 +207,8 @@ _EMBEDDED_DASHBOARD_HTML = r"""<!doctype html>
         if (res.status === 401) { s.textContent = "Proxy auth enabled — enter X-Ctxir-Api-Key to view tenants or reload policy."; return; }
         if (!res.ok) { s.textContent = "Governance API HTTP " + res.status; return; }
         const data = await res.json(), rows = data.tenants || [];
-        s.textContent = `Tenants: ${rows.length} · State file: ${data.state_file_enabled ? "on" : "off"}`;
-        tb.innerHTML = rows.length ? rows.map(t => { const lim = t.daily_tokens_limit > 0 ? String(t.daily_tokens_limit) : "unlimited"; const pct = t.quota_utilization_ratio != null ? Math.min(100, Math.round(Number(t.quota_utilization_ratio)*100)) : 0; const pl = t.quota_utilization_ratio != null ? (Number(t.quota_utilization_ratio)*100).toFixed(1)+"%" : "—"; const mods = (t.allowed_models && t.allowed_models.length) ? t.allowed_models.join(", ") : "* (all)"; return `<tr><td>${esc(t.tenant)}</td><td>${esc(t.tokens_used_today)} / ${esc(lim)}</td><td><div class="bar-track" style="width:110px;display:inline-block;vertical-align:middle;margin-right:6px;"><div class="bar-fill" style="width:${pct}%"></div></div>${esc(pl)}</td><td>${esc(t.rpm_limit||"∞")} / ${esc(t.burst_limit||"—")}</td><td>${esc(mods)}</td></tr>`; }).join("") : '<tr><td colspan="5" class="muted">No tenant usage or per-tenant policy overrides recorded yet.</td></tr>';
+        s.textContent = `Tenants: ${rows.length} · Spend: $${Number(data.total_estimated_cost_usd_today||0).toFixed(4)} · Saved: $${Number(data.total_estimated_savings_usd_today||0).toFixed(4)} · State file: ${data.state_file_enabled ? "on" : "off"}`;
+        tb.innerHTML = rows.length ? rows.map(t => { const lim = t.daily_tokens_limit > 0 ? String(t.daily_tokens_limit) : "unlimited"; const pct = t.quota_utilization_ratio != null ? Math.min(100, Math.round(Number(t.quota_utilization_ratio)*100)) : 0; const pl = t.quota_utilization_ratio != null ? (Number(t.quota_utilization_ratio)*100).toFixed(1)+"%" : "—"; const cs = "$" + Number(t.estimated_cost_usd_today||0).toFixed(4), ss = "$" + Number(t.estimated_savings_usd_today||0).toFixed(4); const mods = (t.allowed_models && t.allowed_models.length) ? t.allowed_models.join(", ") : "* (all)"; return `<tr><td>${esc(t.tenant)}</td><td>${esc(t.tokens_used_today)} / ${esc(lim)}</td><td><div class="bar-track" style="width:110px;display:inline-block;vertical-align:middle;margin-right:6px;"><div class="bar-fill" style="width:${pct}%"></div></div>${esc(pl)}</td><td>${esc(cs)} <span style="color:var(--good)">(${esc(ss)} saved)</span></td><td>${esc(t.rpm_limit||"∞")} / ${esc(t.burst_limit||"—")}</td><td>${esc(mods)}</td></tr>`; }).join("") : '<tr><td colspan="6" class="muted">No tenant usage or per-tenant policy overrides recorded yet.</td></tr>';
       } catch (_) {}
     }
     async function reloadPolicy() {

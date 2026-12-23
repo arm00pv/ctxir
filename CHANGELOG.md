@@ -2,6 +2,16 @@
 
 All notable changes to `ctxir` are documented in this file.
 
+## [1.10.0] - 2026-12-23
+
+FinOps showback & chargeback attribution: real-time per-tenant USD cost and KV-cache prefix savings tracking (`X-Ctxir-Est-Cost-Usd`, `X-Ctxir-Est-Savings-Usd`, `GET /admin/tenants`, `GET /metrics`, Prometheus gauges, v2 persistent `--state-file` snapshots, `/ui` Governance Panel, OpenAPI 3.1, and `@ctxir/sdk`).
+
+### Added
+- **Phase 31 — Per-Tenant Dollar Cost & KV-Cache Savings Attribution**:
+  - Surfaced per-request `estimated_cost_usd` & `estimated_savings_usd` directly from `ctxir-core`'s `PrefixCacheSimulator` (`PricingModel`) in Rust `HealOutcome` and Python `MiddlewareAudit`, emitted on every healed response via `X-Ctxir-Est-Cost-Usd` and `X-Ctxir-Est-Savings-Usd` (exposed through CORS).
+  - Tracked rolling UTC-day per-tenant spend and KV-cache savings in both Rust `ctxir-proxy` and Python `ctxir proxy`, persisted atomically in `--state-file` v2 snapshots (backwards-compatible with v1 state files), and exposed in `GET /admin/tenants` (`estimated_cost_usd_today`, `estimated_savings_usd_today`, `total_estimated_cost_usd_today`, `total_estimated_savings_usd_today`), `GET /metrics`, and Prometheus (`ctxir_proxy_total_cost_usd_today`, `ctxir_proxy_total_savings_usd_today`, `ctxir_proxy_tenant_cost_usd_today{tenant="..."}`, `ctxir_proxy_tenant_savings_usd_today{tenant="..."}`).
+  - Added live **Est. Cost / Saved ($)** column and fleet totals to the built-in `/ui` Web Dashboard Governance Panel, updated OpenAPI 3.1.0, and parsed `meta.estimatedCostUsd` / `meta.estimatedSavingsUsd` in `@ctxir/sdk`.
+
 ## [1.9.0] - 2026-12-23
 
 Governance introspection & live control-plane UI: authenticated `GET /admin/policy` and `GET /admin/tenants` endpoints across Rust `ctxir-proxy` and Python `ctxir proxy`, live Tenant Governance & One-Click Policy Reload panel in the built-in `/ui` Web Dashboard, OpenAPI 3.1.0 schemas, and typed `client.getPolicy()` / `client.getTenants()` methods in `@ctxir/sdk`.

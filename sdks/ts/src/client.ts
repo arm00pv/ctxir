@@ -113,6 +113,8 @@ export function extractCtxirMeta(headers: Headers): CtxirResponseMeta {
     affinityKey: headers.get("x-ctxir-affinity-key"),
     targetReplica: headers.get("x-ctxir-target-replica"),
     simCacheHit: parseOptionalFloat(headers.get("x-ctxir-sim-cache-hit")),
+    estimatedCostUsd: parseOptionalFloat(headers.get("x-ctxir-est-cost-usd")),
+    estimatedSavingsUsd: parseOptionalFloat(headers.get("x-ctxir-est-savings-usd")),
     rateLimit:
       rlLimit !== null && rlRem !== null ? { limit: rlLimit, remaining: rlRem } : null,
     tenantQuota:

@@ -166,6 +166,8 @@ class MiddlewareAudit:
     extracted_volatile_lines: list[str]
     compaction: CompactionResult | None
     simulated_cache_hit_ratio: float
+    estimated_cost_usd: float = 0.0
+    estimated_savings_usd: float = 0.0
 
 
 class ContextMiddleware:
@@ -266,6 +268,8 @@ class ContextMiddleware:
             extracted_volatile_lines=extracted,
             compaction=compaction,
             simulated_cache_hit_ratio=sim_res.cache_hit_ratio,
+            estimated_cost_usd=float(sim_res.actual_cost_usd),
+            estimated_savings_usd=float(sim_res.saved_usd),
         )
 
     def invoke(

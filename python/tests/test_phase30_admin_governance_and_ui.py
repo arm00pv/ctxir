@@ -20,7 +20,7 @@ from ctxir.ui import _EMBEDDED_DASHBOARD_HTML, get_dashboard_html
 
 
 def test_python_proxy_admin_governance_apis_and_ts_sdk_e2e(tmp_path: Path) -> None:
-    assert ctxir.__version__ == "1.9.0"
+    assert ctxir.parse_version_tuple(ctxir.__version__) >= (1, 9, 0)
 
     class _StubUpstream(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"

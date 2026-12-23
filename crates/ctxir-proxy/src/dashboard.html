@@ -247,12 +247,13 @@
               <th>Tenant</th>
               <th>Daily Tokens Used / Limit</th>
               <th>Utilization</th>
+              <th>Est. Cost / Saved ($)</th>
               <th>RPM / Burst</th>
               <th>Allowed Models</th>
             </tr>
           </thead>
           <tbody id="tenants-body">
-            <tr><td colspan="5" class="muted">No tenant quota or policy tiers loaded yet.</td></tr>
+            <tr><td colspan="6" class="muted">No tenant quota or policy tiers loaded yet.</td></tr>
           </tbody>
         </table>
       </div>
@@ -413,9 +414,11 @@
         }
         const data = await res.json();
         const rows = data.tenants || [];
-        statusEl.textContent = `Tenants: ${rows.length} · State file: ${data.state_file_enabled ? "on" : "off"}`;
+        const totCost = Number(data.total_estimated_cost_usd_today || 0).toFixed(4);
+        const totSav = Number(data.total_estimated_savings_usd_today || 0).toFixed(4);
+        statusEl.textContent = `Tenants: ${rows.length} · Spend: $${totCost} · Saved: $${totSav} · State file: ${data.state_file_enabled ? "on" : "off"}`;
         if (rows.length === 0) {
-          tbody.innerHTML = '<tr><td colspan="5" class="muted">No tenant usage or per-tenant policy overrides recorded yet.</td></tr>';
+          tbody.innerHTML = '<tr><td colspan="6" class="muted">No tenant usage or per-tenant policy overrides recorded yet.</td></tr>';
           return;
         }
         tbody.innerHTML = rows.map(t => {
@@ -426,11 +429,14 @@
           const pctLabel = t.quota_utilization_ratio !== null && t.quota_utilization_ratio !== undefined
             ? (Number(t.quota_utilization_ratio) * 100).toFixed(1) + "%"
             : "—";
+          const costStr = "$" + Number(t.estimated_cost_usd_today || 0).toFixed(4);
+          const savStr = "$" + Number(t.estimated_savings_usd_today || 0).toFixed(4);
           const models = (t.allowed_models && t.allowed_models.length) ? t.allowed_models.join(", ") : "* (all)";
           return `<tr>
             <td>${escapeHtml(t.tenant)}</td>
             <td>${escapeHtml(t.tokens_used_today)} / ${escapeHtml(lim)}</td>
             <td><div class="bar-track" style="width:110px;display:inline-block;vertical-align:middle;margin-right:6px;"><div class="bar-fill" style="width:${pct}%"></div></div>${escapeHtml(pctLabel)}</td>
+            <td>${escapeHtml(costStr)} <span style="color:var(--good)">(${escapeHtml(savStr)} saved)</span></td>
             <td>${escapeHtml(t.rpm_limit || "∞")} / ${escapeHtml(t.burst_limit || "—")}</td>
             <td>${escapeHtml(models)}</td>
           </tr>`;
