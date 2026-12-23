@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import http from "node:http";
 import test from "node:test";
-import { CtxirClient, CtxirHttpError, extractCtxirMeta } from "../src/index.ts";
+import {
+  CtxirClient,
+  CtxirHttpError,
+  extractCtxirMeta,
+  verifyWebhookSignature,
+} from "../src/index.ts";
 
 test("CtxirClient calls health, openapi, inspect, chatCompletions, SSE stream, and SDK fetch", async () => {
   const seenHeaders: Array<http.IncomingHttpHeaders> = [];
@@ -17,10 +22,12 @@ test("CtxirClient calls health, openapi, inspect, chatCompletions, SSE stream, a
       res.end(
         JSON.stringify({
           status: "ok",
-          version: "1.6.0",
+          version: "1.7.0",
           engine: "rust-native",
           tls_enabled: true,
           cors_enabled: true,
+          policy_loaded: true,
+          webhook_enabled: true,
           upstream: "http://127.0.0.1:11434",
           upstreams: ["http://127.0.0.1:11434"],
           replica_health: { "http://127.0.0.1:11434": true },
@@ -57,7 +64,23 @@ test("CtxirClient calls health, openapi, inspect, chatCompletions, SSE stream, a
         res.end(JSON.stringify({ error: "unauthorized" }));
         return;
       }
-      const parsed = JSON.parse(rawBody) as { stream?: boolean; triggerQuota?: boolean };
+      const parsed = JSON.parse(rawBody) as {
+        stream?: boolean;
+        triggerQuota?: boolean;
+        triggerPolicyDeny?: boolean;
+      };
+      if (parsed.triggerPolicyDeny) {
+        res.writeHead(403, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            error: "model not allowed for tenant policy",
+            tenant: "acme",
+            model: "gpt-4o",
+            allowed_models: ["gpt-4o-mini"],
+          }),
+        );
+        return;
+      }
       if (parsed.triggerQuota) {
         res.writeHead(429, {
           "Content-Type": "application/json",
@@ -110,8 +133,10 @@ test("CtxirClient calls health, openapi, inspect, chatCompletions, SSE stream, a
     });
 
     const health = await client.health();
-    assert.equal(health.version, "1.6.0");
+    assert.equal(health.version, "1.7.0");
     assert.equal(health.cors_enabled, true);
+    assert.equal(health.policy_loaded, true);
+    assert.equal(health.webhook_enabled, true);
 
     const spec = await client.openApi();
     assert.equal(spec.openapi, "3.1.0");
@@ -162,6 +187,17 @@ test("CtxirClient calls health, openapi, inspect, chatCompletions, SSE stream, a
     assert.equal(lastHdrs?.["x-ctxir-tenant"], "sdk-tenant");
     assert.equal(lastHdrs?.authorization, "Bearer sk-real-openai");
 
+    // Typed CtxirHttpError flags policy denied (HTTP 403)
+    await assert.rejects(
+      () => client.chatCompletions({ triggerPolicyDeny: true }),
+      (err: unknown) => {
+        assert.ok(err instanceof CtxirHttpError);
+        assert.equal(err.status, 403);
+        assert.equal(err.isPolicyDenied, true);
+        return true;
+      },
+    );
+
     // Typed CtxirHttpError flags quota exceeded + Retry-After
     await assert.rejects(
       () => client.chatCompletions({ triggerQuota: true }),
@@ -182,4 +218,30 @@ test("CtxirClient calls health, openapi, inspect, chatCompletions, SSE stream, a
   } finally {
     await new Promise<void>((resolve) => srv.close(() => resolve()));
   }
+});
+
+test("verifyWebhookSignature validates RFC 4231 HMAC-SHA256 signatures and rejects tampering", async () => {
+  const valid = await verifyWebhookSignature(
+    "what do ya want for nothing?",
+    "sha256=5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+    "Jefe",
+  );
+  assert.equal(valid, true);
+
+  const tamperedBody = await verifyWebhookSignature(
+    "what do ya want for something?",
+    "sha256=5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+    "Jefe",
+  );
+  assert.equal(tamperedBody, false);
+
+  const wrongSecret = await verifyWebhookSignature(
+    "what do ya want for nothing?",
+    "sha256=5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+    "WrongSecret",
+  );
+  assert.equal(wrongSecret, false);
+
+  const malformed = await verifyWebhookSignature("hello", "sha256=not-hex", "secret");
+  assert.equal(malformed, false);
 });

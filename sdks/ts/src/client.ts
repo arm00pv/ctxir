@@ -28,6 +28,10 @@ export class CtxirHttpError extends Error {
     return this.status === 401;
   }
 
+  get isPolicyDenied(): boolean {
+    return this.status === 403;
+  }
+
   get isRateLimited(): boolean {
     return this.status === 429 && !this.isQuotaExceeded;
   }
@@ -51,6 +55,44 @@ function parseOptionalFloat(val: string | null): number | null {
   if (val === null || val.trim() === "") return null;
   const n = Number.parseFloat(val);
   return Number.isNaN(n) ? null : n;
+}
+
+/**
+ * Verify a ctxir `X-Ctxir-Signature-256: sha256=<hex>` webhook signature using
+ * standard WebCrypto (`crypto.subtle`, works in Node >=18, Deno, Bun, Cloudflare Workers, and browsers).
+ */
+export async function verifyWebhookSignature(
+  payload: string | Uint8Array,
+  signatureHeader: string | null | undefined,
+  secret: string,
+): Promise<boolean> {
+  if (!signatureHeader || !secret) return false;
+  const trimmed = signatureHeader.trim();
+  const hexPart = trimmed.startsWith("sha256=") ? trimmed.slice(7) : trimmed;
+  if (hexPart.length !== 64 || !/^[0-9a-fA-F]{64}$/.test(hexPart)) {
+    return false;
+  }
+  const encoder = new TextEncoder();
+  const keyBytes = encoder.encode(secret);
+  const bodyBytes = typeof payload === "string" ? encoder.encode(payload) : payload;
+  const cryptoKey = await globalThis.crypto.subtle.importKey(
+    "raw",
+    keyBytes,
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const sigBuf = await globalThis.crypto.subtle.sign("HMAC", cryptoKey, bodyBytes);
+  const expected = new Uint8Array(sigBuf);
+  const provided = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) {
+    provided[i] = Number.parseInt(hexPart.slice(i * 2, i * 2 + 2), 16);
+  }
+  let diff = 0;
+  for (let i = 0; i < 32; i++) {
+    diff |= (expected[i] ?? 0) ^ (provided[i] ?? 0);
+  }
+  return diff === 0;
 }
 
 /** Extract structured `X-Ctxir-*`, `X-RateLimit-*`, and tenant quota headers from a proxy `Response`. */

@@ -90,6 +90,9 @@ jobs:
             --set proxy.proxyApiKeySecret.existingSecret=proxy-auth \
             --set proxy.tenantDailyTokens=1000000 \
             --set proxy.corsOrigin=https://app.example.com \
+            --set proxy.policyConfigMap.existingConfigMap=tenant-policies \
+            --set proxy.webhookUrl=https://hooks.example.com/ctxir \
+            --set proxy.webhookSecret.existingSecret=webhook-secret \
             --set serviceMonitor.enabled=true \
             --set podDisruptionBudget.enabled=true \
             --set grafanaDashboard.enabled=true > /dev/null

@@ -84,19 +84,169 @@ def parse_otlp_headers(raw: str) -> dict[str, str]:
     return out
 
 
+def hmac_sha256_hex(secret: bytes | str, message: bytes) -> str:
+    """Compute RFC 2104 HMAC-SHA256 lowercase hex digest using stdlib hmac+hashlib."""
+    key_bytes = secret.encode("utf-8") if isinstance(secret, str) else secret
+    return hmac.new(key_bytes, message, hashlib.sha256).hexdigest()
+
+
+@dataclass
+class TenantPolicy:
+    """Per-tenant governance tier (omitted fields inherit from `default`, then global CLI/env)."""
+
+    rpm: int | None = None
+    burst: int | None = None
+    daily_tokens: int | None = None
+    allowed_models: list[str] | None = None
+
+
+@dataclass
+class ResolvedTenantPolicy:
+    """Effective resolved governance policy for a specific tenant."""
+
+    rpm: int = 0
+    burst: int = 0
+    daily_tokens: int = 0
+    allowed_models: list[str] = field(default_factory=list)
+
+    def is_model_allowed(self, model: str) -> bool:
+        if not self.allowed_models:
+            return True
+        for pat in self.allowed_models:
+            if pat == "*":
+                return True
+            if pat.endswith("*"):
+                if model.startswith(pat[:-1]):
+                    return True
+            elif pat == model:
+                return True
+        return False
+
+
+@dataclass
+class PolicyConfig:
+    """JSON-backed multi-tenant policy configuration (`default` + per-tenant overrides)."""
+
+    default: TenantPolicy = field(default_factory=TenantPolicy)
+    tenants: dict[str, TenantPolicy] = field(default_factory=dict)
+
+    @staticmethod
+    def _parse_tier(raw: Any, ctx: str) -> TenantPolicy:
+        if not isinstance(raw, dict):
+            raise ValueError(f"policy `{ctx}` must be a JSON object")
+        tier = TenantPolicy()
+        if "rpm" in raw:
+            val = raw["rpm"]
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                raise ValueError(f"policy `{ctx}.rpm` must be a non-negative integer")
+            tier.rpm = int(val)
+        if "burst" in raw:
+            val = raw["burst"]
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                raise ValueError(f"policy `{ctx}.burst` must be a non-negative integer")
+            tier.burst = int(val)
+        if "daily_tokens" in raw:
+            val = raw["daily_tokens"]
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                raise ValueError(f"policy `{ctx}.daily_tokens` must be a non-negative integer")
+            tier.daily_tokens = int(val)
+        if "allowed_models" in raw:
+            val = raw["allowed_models"]
+            if not isinstance(val, list):
+                raise ValueError(f"policy `{ctx}.allowed_models` must be a list of strings")
+            models: list[str] = []
+            for item in val:
+                if not isinstance(item, str):
+                    raise ValueError(f"policy `{ctx}.allowed_models` entries must be strings")
+                trimmed = item.strip()
+                if trimmed:
+                    models.append(trimmed)
+            tier.allowed_models = models
+        return tier
+
+    @classmethod
+    def from_dict(cls, data: Any) -> PolicyConfig:
+        if not isinstance(data, dict):
+            raise ValueError("policy file root must be a JSON object")
+        default = cls._parse_tier(data["default"], "default") if "default" in data else TenantPolicy()
+        tenants: dict[str, TenantPolicy] = {}
+        if "tenants" in data:
+            raw_tenants = data["tenants"]
+            if not isinstance(raw_tenants, dict):
+                raise ValueError("policy `tenants` must be a JSON object mapping tenant IDs to tiers")
+            for tid, tval in raw_tenants.items():
+                tenants[str(tid)] = cls._parse_tier(tval, f"tenants.{tid}")
+        return cls(default=default, tenants=tenants)
+
+    @classmethod
+    def from_json_file(cls, path: str) -> PolicyConfig:
+        if not os.path.isfile(path):
+            raise ValueError(f"policy file not found: {path!r}")
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(f"failed to parse policy file {path!r}: {exc}") from exc
+        return cls.from_dict(data)
+
+    def resolve(
+        self,
+        tenant: str,
+        fallback_rpm: int = 0,
+        fallback_burst: int = 0,
+        fallback_daily_tokens: int = 0,
+    ) -> ResolvedTenantPolicy:
+        tier = self.tenants.get(tenant)
+        rpm = (
+            tier.rpm
+            if (tier is not None and tier.rpm is not None)
+            else (self.default.rpm if self.default.rpm is not None else fallback_rpm)
+        )
+        burst = (
+            tier.burst
+            if (tier is not None and tier.burst is not None)
+            else (self.default.burst if self.default.burst is not None else fallback_burst)
+        )
+        daily_tokens = (
+            tier.daily_tokens
+            if (tier is not None and tier.daily_tokens is not None)
+            else (
+                self.default.daily_tokens
+                if self.default.daily_tokens is not None
+                else fallback_daily_tokens
+            )
+        )
+        if tier is not None and tier.allowed_models is not None:
+            allowed_models = list(tier.allowed_models)
+        elif self.default.allowed_models is not None:
+            allowed_models = list(self.default.allowed_models)
+        else:
+            allowed_models = []
+        return ResolvedTenantPolicy(
+            rpm=int(rpm),
+            burst=int(burst),
+            daily_tokens=int(daily_tokens),
+            allowed_models=allowed_models,
+        )
+
+
 class _TenantRateLimiter:
     """Thread-safe per-tenant continuous token-bucket rate limiter."""
 
-    def __init__(self, rpm: int, burst: int = 0) -> None:
+    def __init__(self, rpm: int = 0, burst: int = 0) -> None:
         self.rpm = int(rpm)
         self.burst = int(burst)
         self._buckets: dict[str, list[float]] = {}
         self._lock = threading.Lock()
 
-    def check(self, tenant: str) -> tuple[bool, int, int]:
+    def check(
+        self, tenant: str, *, rpm: int | None = None, burst: int | None = None
+    ) -> tuple[bool, int, int]:
         """Return `(allowed, remaining_or_0, retry_after_seconds)`."""
-        cap = float(max(1, self.burst if self.burst > 0 else self.rpm))
-        rate_per_sec = float(self.rpm) / 60.0
+        eff_rpm = int(self.rpm if rpm is None else rpm)
+        eff_burst = int(self.burst if burst is None else burst)
+        cap = float(max(1, eff_burst if eff_burst > 0 else eff_rpm))
+        rate_per_sec = float(eff_rpm) / 60.0
         now = time.monotonic()
         with self._lock:
             if tenant not in self._buckets and len(self._buckets) >= 4096:
@@ -148,14 +298,17 @@ def _verify_proxy_auth(expected_key: str, headers: Any) -> bool:
 class _TenantDailyTokenQuota:
     """Thread-safe per-tenant rolling UTC-day input token quota tracker."""
 
-    def __init__(self, daily_limit: int) -> None:
+    def __init__(self, daily_limit: int = 0) -> None:
         self.daily_limit = int(daily_limit)
         self._day_epoch = int(time.time()) // 86_400
         self._usage: dict[str, int] = {}
         self._lock = threading.Lock()
 
-    def try_consume(self, tenant: str, tokens: int) -> tuple[bool, int, int, int, bool]:
+    def try_consume(
+        self, tenant: str, tokens: int, *, daily_limit: int | None = None
+    ) -> tuple[bool, int, int, int, bool]:
         """Return `(allowed, used, remaining, retry_after_secs, day_rolled)`."""
+        eff_limit = int(self.daily_limit if daily_limit is None else daily_limit)
         now_s = int(time.time())
         today = now_s // 86_400
         secs_left = max(1, 86_400 - (now_s % 86_400))
@@ -167,11 +320,11 @@ class _TenantDailyTokenQuota:
                 rolled = True
             current = self._usage.get(tenant, 0)
             nxt = current + max(0, int(tokens))
-            if nxt > self.daily_limit:
+            if nxt > eff_limit:
                 return False, current, 0, secs_left, rolled
             if len(self._usage) < 4096 or tenant in self._usage:
                 self._usage[tenant] = nxt
-            return True, nxt, max(0, self.daily_limit - nxt), 0, rolled
+            return True, nxt, max(0, eff_limit - nxt), 0, rolled
 
 
 @dataclass
@@ -200,6 +353,9 @@ class ProxyConfig:
     proxy_api_key: str | None = None
     tenant_daily_tokens: int = 0
     cors_allow_origin: str | None = None
+    policy_file: str | None = None
+    webhook_url: str | None = None
+    webhook_secret: str | None = None
     trace_recorder: TraceRecorder | None = None
 
     def effective_upstreams(self) -> list[str]:
@@ -252,6 +408,9 @@ class ProxyConfig:
                 (os.environ.get("CTXIR_CORS_ORIGIN") or "").replace("\r", "").replace("\n", "").strip()
                 or None
             ),
+            "policy_file": (os.environ.get("CTXIR_POLICY_FILE") or "").strip() or None,
+            "webhook_url": (os.environ.get("CTXIR_WEBHOOK_URL") or "").strip() or None,
+            "webhook_secret": (os.environ.get("CTXIR_WEBHOOK_SECRET") or "").strip() or None,
             "trace_recorder": recorder,
         }
         for key, value in overrides.items():
@@ -275,8 +434,11 @@ class ProxyMetrics:
     rate_limited_requests: int = 0
     unauthorized_requests: int = 0
     quota_exceeded_requests: int = 0
+    policy_denied_requests: int = 0
     otlp_spans_exported: int = 0
     otlp_export_errors: int = 0
+    webhooks_delivered: int = 0
+    webhook_errors: int = 0
     _sim_hit_sum: float = 0.0
     _sim_hit_count: int = 0
     _unique_prefixes: set[str] = field(default_factory=set)
@@ -358,6 +520,19 @@ class ProxyMetrics:
             self.requests_total += 1
             self.quota_exceeded_requests += 1
 
+    def record_policy_denied(self) -> None:
+        with self._lock:
+            self.requests_total += 1
+            self.policy_denied_requests += 1
+
+    def record_webhook_delivered(self) -> None:
+        with self._lock:
+            self.webhooks_delivered += 1
+
+    def record_webhook_error(self) -> None:
+        with self._lock:
+            self.webhook_errors += 1
+
     def set_tenant_tokens_today(self, tenant: str, used: int) -> None:
         with self._lock:
             if len(self._tenant_tokens_today) >= 4096 and tenant not in self._tenant_tokens_today:
@@ -401,8 +576,11 @@ class ProxyMetrics:
                 "rate_limited_requests": self.rate_limited_requests,
                 "unauthorized_requests": self.unauthorized_requests,
                 "quota_exceeded_requests": self.quota_exceeded_requests,
+                "policy_denied_requests": self.policy_denied_requests,
                 "otlp_spans_exported": self.otlp_spans_exported,
                 "otlp_export_errors": self.otlp_export_errors,
+                "webhooks_delivered": self.webhooks_delivered,
+                "webhook_errors": self.webhook_errors,
                 "avg_simulated_cache_hit_ratio": round(avg_hit, 6),
                 "unique_stable_prefixes": len(self._unique_prefixes),
                 "requests_by_protocol": dict(sorted(self._protocol_counts.items())),
@@ -444,12 +622,21 @@ class ProxyMetrics:
             "# HELP ctxir_proxy_quota_exceeded_requests_total Requests rejected with HTTP 429 by per-tenant daily input token quota.",
             "# TYPE ctxir_proxy_quota_exceeded_requests_total counter",
             f"ctxir_proxy_quota_exceeded_requests_total {snap['quota_exceeded_requests']}",
+            "# HELP ctxir_proxy_policy_denied_requests_total Requests rejected with HTTP 403 by per-tenant model allowlist policy.",
+            "# TYPE ctxir_proxy_policy_denied_requests_total counter",
+            f"ctxir_proxy_policy_denied_requests_total {snap['policy_denied_requests']}",
             "# HELP ctxir_proxy_otlp_spans_exported_total OpenTelemetry OTLP/JSON spans successfully pushed to the configured collector.",
             "# TYPE ctxir_proxy_otlp_spans_exported_total counter",
             f"ctxir_proxy_otlp_spans_exported_total {snap['otlp_spans_exported']}",
             "# HELP ctxir_proxy_otlp_export_errors_total Failed OpenTelemetry OTLP/JSON span export attempts.",
             "# TYPE ctxir_proxy_otlp_export_errors_total counter",
             f"ctxir_proxy_otlp_export_errors_total {snap['otlp_export_errors']}",
+            "# HELP ctxir_proxy_webhooks_delivered_total Governance webhook events successfully delivered to the configured endpoint.",
+            "# TYPE ctxir_proxy_webhooks_delivered_total counter",
+            f"ctxir_proxy_webhooks_delivered_total {snap['webhooks_delivered']}",
+            "# HELP ctxir_proxy_webhook_errors_total Failed governance webhook delivery attempts.",
+            "# TYPE ctxir_proxy_webhook_errors_total counter",
+            f"ctxir_proxy_webhook_errors_total {snap['webhook_errors']}",
             "# HELP ctxir_proxy_avg_simulated_cache_hit_ratio Rolling average simulated KV-cache prefix hit ratio (0.0-1.0).",
             "# TYPE ctxir_proxy_avg_simulated_cache_hit_ratio gauge",
             f"ctxir_proxy_avg_simulated_cache_hit_ratio {snap['avg_simulated_cache_hit_ratio']}",
@@ -726,9 +913,42 @@ def _build_handler_class(
     metrics: ProxyMetrics,
     ssl_context: ssl.SSLContext | None = None,
     otlp_queue: queue.Queue[dict[str, Any] | None] | None = None,
+    webhook_queue: queue.Queue[tuple[str, dict[str, Any]] | None] | None = None,
+    policy: PolicyConfig | None = None,
     rate_limiter: _TenantRateLimiter | None = None,
     daily_quota: _TenantDailyTokenQuota | None = None,
 ) -> type[BaseHTTPRequestHandler]:
+    def _resolve_policy(tenant: str) -> ResolvedTenantPolicy:
+        if policy is not None:
+            return policy.resolve(
+                tenant,
+                fallback_rpm=config.rate_limit_rpm,
+                fallback_burst=config.rate_limit_burst,
+                fallback_daily_tokens=config.tenant_daily_tokens,
+            )
+        return ResolvedTenantPolicy(
+            rpm=config.rate_limit_rpm,
+            burst=config.rate_limit_burst,
+            daily_tokens=config.tenant_daily_tokens,
+            allowed_models=[],
+        )
+
+    def _emit_webhook(event_type: str, data: dict[str, Any]) -> None:
+        if webhook_queue is None:
+            return
+        from ctxir import __version__
+
+        envelope = {
+            "event": event_type,
+            "timestamp_unix_ms": int(time.time() * 1000),
+            "service": config.otlp_service_name,
+            "version": __version__,
+            "data": data,
+        }
+        try:
+            webhook_queue.put_nowait((event_type, envelope))
+        except queue.Full:
+            pass
     class _CtxirProxyHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -878,6 +1098,8 @@ def _build_handler_class(
                         "otlp_enabled": otlp_queue is not None,
                         "proxy_auth_enabled": bool(config.proxy_api_key),
                         "cors_enabled": bool(config.cors_allow_origin),
+                        "policy_loaded": policy is not None,
+                        "webhook_enabled": webhook_queue is not None,
                         "rate_limit_rpm": config.rate_limit_rpm,
                         "tenant_daily_tokens": config.tenant_daily_tokens,
                         "upstream": config.upstream_base_url,
@@ -916,6 +1138,8 @@ def _build_handler_class(
                 ).encode("utf-8")
                 self.send_response(401)
                 self.send_header("Content-Type", "application/json")
+                for hk, hv in self._cors_headers().items():
+                    self.send_header(hk, hv)
                 self.send_header("WWW-Authenticate", 'Bearer realm="ctxir-proxy"')
                 self.send_header("Content-Length", str(len(raw)))
                 self.send_header("Connection", "close")
@@ -927,30 +1151,49 @@ def _build_handler_class(
                 if k.lower() not in _HOP_BY_HOP_HEADERS:
                     forward_headers[k] = v
             tenant_key = _extract_tenant_key(forward_headers)
+            resolved_policy = _resolve_policy(tenant_key)
 
             ctxir_resp_headers: dict[str, str] = self._cors_headers()
             if (
                 rate_limiter is not None
+                and resolved_policy.rpm > 0
                 and method == "POST"
                 and _detect_route_protocol(self.path) is not None
             ):
-                allowed, remaining, retry_after = rate_limiter.check(tenant_key)
+                allowed, remaining, retry_after = rate_limiter.check(
+                    tenant_key, rpm=resolved_policy.rpm, burst=resolved_policy.burst
+                )
                 if not allowed:
                     metrics.record_rate_limited()
+                    _emit_webhook(
+                        "rate_limited",
+                        {
+                            "tenant": tenant_key,
+                            "path": clean_path,
+                            "rpm_limit": resolved_policy.rpm,
+                            "retry_after_seconds": retry_after,
+                        },
+                    )
                     raw = json.dumps(
-                        {"error": "rate limit exceeded", "retry_after_seconds": retry_after}
+                        {
+                            "error": "rate limit exceeded",
+                            "tenant": tenant_key,
+                            "retry_after_seconds": retry_after,
+                        }
                     ).encode("utf-8")
                     self.send_response(429)
                     self.send_header("Content-Type", "application/json")
+                    for hk, hv in self._cors_headers().items():
+                        self.send_header(hk, hv)
                     self.send_header("Retry-After", str(retry_after))
-                    self.send_header("X-RateLimit-Limit", str(config.rate_limit_rpm))
+                    self.send_header("X-RateLimit-Limit", str(resolved_policy.rpm))
                     self.send_header("X-RateLimit-Remaining", "0")
                     self.send_header("Content-Length", str(len(raw)))
                     self.send_header("Connection", "close")
                     self.end_headers()
                     self.wfile.write(raw)
                     return
-                ctxir_resp_headers["X-RateLimit-Limit"] = str(config.rate_limit_rpm)
+                ctxir_resp_headers["X-RateLimit-Limit"] = str(resolved_policy.rpm)
                 ctxir_resp_headers["X-RateLimit-Remaining"] = str(remaining)
 
             audit: MiddlewareAudit | None = None
@@ -979,29 +1222,69 @@ def _build_handler_class(
                         return
 
                     if audit is not None:
-                        if daily_quota is not None:
+                        if not resolved_policy.is_model_allowed(audit.compiled.model):
+                            metrics.record_policy_denied()
+                            _emit_webhook(
+                                "policy_denied",
+                                {
+                                    "tenant": tenant_key,
+                                    "path": clean_path,
+                                    "model": audit.compiled.model,
+                                    "allowed_models": resolved_policy.allowed_models,
+                                },
+                            )
+                            self._send_json(
+                                403,
+                                {
+                                    "error": "model not allowed for tenant policy",
+                                    "tenant": tenant_key,
+                                    "model": audit.compiled.model,
+                                    "allowed_models": resolved_policy.allowed_models,
+                                },
+                            )
+                            return
+
+                        if daily_quota is not None and resolved_policy.daily_tokens > 0:
                             req_tokens = int(audit.frame.estimated_tokens())
                             q_ok, q_used, q_rem, q_retry, q_rolled = daily_quota.try_consume(
-                                tenant_key, req_tokens
+                                tenant_key,
+                                req_tokens,
+                                daily_limit=resolved_policy.daily_tokens,
                             )
                             if not q_ok:
                                 metrics.record_quota_exceeded()
+                                _emit_webhook(
+                                    "quota_exceeded",
+                                    {
+                                        "tenant": tenant_key,
+                                        "path": clean_path,
+                                        "model": audit.compiled.model,
+                                        "tokens_used": q_used,
+                                        "tokens_requested": req_tokens,
+                                        "tokens_limit": resolved_policy.daily_tokens,
+                                        "retry_after_seconds": q_retry,
+                                    },
+                                )
                                 raw = json.dumps(
                                     {
                                         "error": "tenant daily token quota exceeded",
+                                        "tenant": tenant_key,
                                         "tokens_used": q_used,
                                         "tokens_requested": req_tokens,
-                                        "tokens_limit": config.tenant_daily_tokens,
+                                        "tokens_limit": resolved_policy.daily_tokens,
                                         "retry_after_seconds": q_retry,
                                     }
                                 ).encode("utf-8")
                                 self.send_response(429)
                                 self.send_header("Content-Type", "application/json")
+                                for hk, hv in self._cors_headers().items():
+                                    self.send_header(hk, hv)
                                 self.send_header("Retry-After", str(q_retry))
                                 self.send_header("X-Ctxir-Tenant-Tokens-Used", str(q_used))
                                 self.send_header("X-Ctxir-Tenant-Tokens-Remaining", "0")
                                 self.send_header(
-                                    "X-Ctxir-Tenant-Tokens-Limit", str(config.tenant_daily_tokens)
+                                    "X-Ctxir-Tenant-Tokens-Limit",
+                                    str(resolved_policy.daily_tokens),
                                 )
                                 self.send_header("Content-Length", str(len(raw)))
                                 self.send_header("Connection", "close")
@@ -1014,7 +1297,7 @@ def _build_handler_class(
                             ctxir_resp_headers["X-Ctxir-Tenant-Tokens-Used"] = str(q_used)
                             ctxir_resp_headers["X-Ctxir-Tenant-Tokens-Remaining"] = str(q_rem)
                             ctxir_resp_headers["X-Ctxir-Tenant-Tokens-Limit"] = str(
-                                config.tenant_daily_tokens
+                                resolved_policy.daily_tokens
                             )
                         outgoing_body = json.dumps(healed_body).encode("utf-8")
                         forward_headers["Content-Type"] = "application/json"
@@ -1079,6 +1362,16 @@ def _build_handler_class(
                     ) as upstream:
                         if attempt > 0:
                             metrics.record_failover()
+                            _emit_webhook(
+                                "replica_failover",
+                                {
+                                    "tenant": tenant_key,
+                                    "path": clean_path,
+                                    "selected_replica": replica_base,
+                                    "failed_attempt_count": attempt,
+                                    "last_error": str(last_connect_exc or ""),
+                                },
+                            )
                         ctxir_resp_headers["X-Ctxir-Target-Replica"] = replica_base
                         if audit is not None:
                             metrics.record_healed(
@@ -1232,21 +1525,24 @@ class CtxirProxyServer:
         self.metrics = ProxyMetrics()
         self.metrics.init_replicas(self.config.effective_upstreams())
         self._ssl_context = _build_ssl_context(self.config.ca_cert_path)
+        self._policy = (
+            PolicyConfig.from_json_file(self.config.policy_file)
+            if self.config.policy_file
+            else None
+        )
         self._otlp_queue: queue.Queue[dict[str, Any] | None] | None = (
             queue.Queue(maxsize=1024) if self.config.otlp_endpoint else None
         )
         self._otlp_thread: threading.Thread | None = None
         self._otlp_span_seq = 0
-        self._rate_limiter = (
-            _TenantRateLimiter(self.config.rate_limit_rpm, self.config.rate_limit_burst)
-            if self.config.rate_limit_rpm > 0
-            else None
+        self._webhook_queue: queue.Queue[tuple[str, dict[str, Any]] | None] | None = (
+            queue.Queue(maxsize=1024) if self.config.webhook_url else None
         )
-        self._daily_quota = (
-            _TenantDailyTokenQuota(self.config.tenant_daily_tokens)
-            if self.config.tenant_daily_tokens > 0
-            else None
+        self._webhook_thread: threading.Thread | None = None
+        self._rate_limiter = _TenantRateLimiter(
+            self.config.rate_limit_rpm, self.config.rate_limit_burst
         )
+        self._daily_quota = _TenantDailyTokenQuota(self.config.tenant_daily_tokens)
         self._mw_lock = threading.Lock()
         handler_cls = _build_handler_class(
             self.config,
@@ -1255,6 +1551,8 @@ class CtxirProxyServer:
             self.metrics,
             ssl_context=self._ssl_context,
             otlp_queue=self._otlp_queue,
+            webhook_queue=self._webhook_queue,
+            policy=self._policy,
             rate_limiter=self._rate_limiter,
             daily_quota=self._daily_quota,
         )
@@ -1301,6 +1599,42 @@ class CtxirProxyServer:
             self._otlp_thread = threading.Thread(target=self._run_otlp_loop, daemon=True)
             self._otlp_thread.start()
 
+    def _run_webhook_loop(self) -> None:
+        assert self._webhook_queue is not None and self.config.webhook_url
+        target_url = self.config.webhook_url.strip()
+        while True:
+            item = self._webhook_queue.get()
+            if item is None:
+                break
+            event_type, envelope = item
+            body_bytes = json.dumps(envelope).encode("utf-8")
+            hdrs = {
+                "Content-Type": "application/json",
+                "X-Ctxir-Event": event_type,
+            }
+            if self.config.webhook_secret:
+                sig = hmac_sha256_hex(self.config.webhook_secret, body_bytes)
+                hdrs["X-Ctxir-Signature-256"] = f"sha256={sig}"
+            req = urllib.request.Request(
+                target_url,
+                data=body_bytes,
+                headers=hdrs,
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=5.0, context=self._ssl_context) as resp:
+                    if 200 <= int(resp.status) < 300:
+                        self.metrics.record_webhook_delivered()
+                    else:
+                        self.metrics.record_webhook_error()
+            except Exception:  # noqa: BLE001
+                self.metrics.record_webhook_error()
+
+    def _start_webhook_worker(self) -> None:
+        if self._webhook_queue is not None and self._webhook_thread is None:
+            self._webhook_thread = threading.Thread(target=self._run_webhook_loop, daemon=True)
+            self._webhook_thread.start()
+
     def _run_probe_loop(self) -> None:
         interval = self.config.health_check_interval_s
         while not self._probe_stop.is_set():
@@ -1334,6 +1668,7 @@ class CtxirProxyServer:
     def start(self) -> CtxirProxyServer:
         """Start serving in a daemon background thread (and active health prober if enabled)."""
         self._start_otlp_worker()
+        self._start_webhook_worker()
         self._start_prober()
         if self._thread is None:
             self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
@@ -1343,11 +1678,12 @@ class CtxirProxyServer:
     def serve_forever(self) -> None:
         """Serve synchronously until interrupted."""
         self._start_otlp_worker()
+        self._start_webhook_worker()
         self._start_prober()
         self._httpd.serve_forever()
 
     def shutdown(self) -> None:
-        """Stop the HTTP server, background health prober, OTLP worker, and release socket."""
+        """Stop the HTTP server, background health prober, OTLP & webhook workers, and release socket."""
         self._probe_stop.set()
         self._httpd.shutdown()
         self._httpd.server_close()
@@ -1364,6 +1700,13 @@ class CtxirProxyServer:
                 pass
             self._otlp_thread.join(timeout=5.0)
             self._otlp_thread = None
+        if self._webhook_queue is not None and self._webhook_thread is not None:
+            try:
+                self._webhook_queue.put_nowait(None)
+            except queue.Full:
+                pass
+            self._webhook_thread.join(timeout=5.0)
+            self._webhook_thread = None
 
     def __enter__(self) -> CtxirProxyServer:
         return self.start()
@@ -1374,8 +1717,12 @@ class CtxirProxyServer:
 
 __all__ = [
     "CtxirProxyServer",
+    "PolicyConfig",
     "ProxyConfig",
     "ProxyMetrics",
+    "ResolvedTenantPolicy",
+    "TenantPolicy",
     "heal_proxy_payload",
+    "hmac_sha256_hex",
     "parse_otlp_headers",
 ]

@@ -196,6 +196,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Optional CORS Access-Control-Allow-Origin for browser/IDE extensions (env: CTXIR_CORS_ORIGIN)",
     )
     p_proxy.add_argument(
+        "--policy-file",
+        default=None,
+        help="Optional JSON file defining per-tenant policy tiers (rpm, burst, daily_tokens, allowed_models; env: CTXIR_POLICY_FILE)",
+    )
+    p_proxy.add_argument(
+        "--webhook-url",
+        default=None,
+        help="Optional HTTP(S) webhook URL for non-blocking governance events (env: CTXIR_WEBHOOK_URL)",
+    )
+    p_proxy.add_argument(
+        "--webhook-secret",
+        default=None,
+        help="Optional HMAC-SHA256 signing secret for X-Ctxir-Signature-256 webhook headers (env: CTXIR_WEBHOOK_SECRET)",
+    )
+    p_proxy.add_argument(
         "--anthropic-ttl",
         choices=["5m", "1h"],
         default=None,
@@ -449,6 +464,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             proxy_api_key=args.proxy_api_key,
             tenant_daily_tokens=args.tenant_daily_tokens,
             cors_allow_origin=args.cors_origin,
+            policy_file=args.policy_file,
+            webhook_url=args.webhook_url,
+            webhook_secret=args.webhook_secret,
             trace_recorder=recorder,
         )
         server = CtxirProxyServer(cfg)

@@ -200,6 +200,11 @@ cmd /c "`"C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxili
 
 ---
 
-## 6. Post-`v1.6.0` Product & Extension Platform Enhancements
-- **Dynamic Per-Tenant Policy Tiers & Event Webhooks (`v1.7.0`)**: Load per-tenant JSON policy tiers (`--policy-file` for `free`/`pro`/`enterprise` RPM, burst, and daily token quotas) and emit non-blocking signed JSON webhooks (`--webhook-url`, HMAC-SHA256 signature) on quota breach or replica failover for downstream SaaS billing & alerting pipelines.
-- **PyPI, npm (`@ctxir/sdk`) & `crates.io` Registry Publishing** once registry credentials / OIDC Trusted Publishers are configured.
+## 6. Phase 28 (`v1.7.0`) & Next Product / Extension Platform Milestones
+- **Phase 28 (`v1.7.0`, Done)**: Implemented per-tenant JSON policy tiers (`--policy-file` / `CTXIR_POLICY_FILE` supporting `default` + `tenants` overrides for `rpm`, `burst`, `daily_tokens`, and `allowed_models` with exact/trailing-`*` wildcards and HTTP `403 Forbidden`) and non-blocking background governance webhooks (`--webhook-url`, `--webhook-secret`) signed via zero-crate pure-Rust FIPS 180-4 SHA-256 / RFC 2104 HMAC-SHA256 (`X-Ctxir-Signature-256: sha256=<hex>`, `X-Ctxir-Event: quota_exceeded|rate_limited|policy_denied|replica_failover`), mirrored in Python `ctxir proxy`, Helm (`proxy.policyConfigMap`, `proxy.webhookUrl`, `proxy.webhookSecret`), OpenAPI 3.1, and `@ctxir/sdk` (`verifyWebhookSignature` using WebCrypto `crypto.subtle` + `CtxirHttpError.isPolicyDenied`).
+- **Design Invariants Noted in Phase 28**:
+  - Represent `TenantPolicy.allowed_models` as `Option<Vec<String>>` (Rust) / `list[str] | None` (Python) so an enterprise tenant specifying `"allowed_models": []` explicitly overrides a restricted `default.allowed_models` back to unrestricted, whereas omitting the field inherits `default`.
+  - Include CORS response headers on `401`, `403`, and `429` error responses so browser and IDE extensions can inspect structured error JSON (`error`, `model`, `allowed_models`, `retry_after_seconds`) without opaque CORS failures.
+- **Next Milestones**:
+  - **Live Policy Hot-Reload (`SIGHUP` / mtime watch or authenticated `POST /admin/policy/reload`)** + **Persistent Quota / Usage Snapshots** so SaaS deployments can update tenant plans without restarting pods or losing intraday token counts.
+  - **PyPI, npm (`@ctxir/sdk`) & `crates.io` Registry Publishing** once registry credentials / OIDC Trusted Publishers are configured.

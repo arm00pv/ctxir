@@ -1,4 +1,9 @@
-export { CtxirClient, CtxirHttpError, extractCtxirMeta } from "./client.ts";
+export {
+  CtxirClient,
+  CtxirHttpError,
+  extractCtxirMeta,
+  verifyWebhookSignature,
+} from "./client.ts";
 export type {
   CtxirClientOptions,
   CtxirResponseMeta,
@@ -13,4 +18,6 @@ export type {
   RequestCallOptions,
   SdkFetchOptions,
   TenantQuotaMeta,
+  WebhookEventName,
+  WebhookEventPayload,
 } from "./types.ts";

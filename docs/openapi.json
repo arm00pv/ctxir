@@ -2,9 +2,9 @@
   "openapi": "3.1.0",
   "info": {
     "title": "ctxir Prefix-Cache Reverse Proxy API",
-    "version": "1.6.0",
+    "version": "1.7.0",
     "summary": "Prefix-cache-safe LLM reverse proxy, multi-replica HRW affinity router, and multi-tenant gateway",
-    "description": "Language-agnostic HTTP/HTTPS reverse proxy that automatically heals cache-busting volatile metadata out of system prompts, canonicalizes tool/MCP schemas, routes multi-turn sessions via BLAKE3 Rendezvous (HRW) hashing, and enforces per-tenant auth, rate limits, and daily token quotas.",
+    "description": "Language-agnostic HTTP/HTTPS reverse proxy that automatically heals cache-busting volatile metadata out of system prompts, canonicalizes tool/MCP schemas, routes multi-turn sessions via BLAKE3 Rendezvous (HRW) hashing, enforces per-tenant policy tiers (RPM, token quotas, model allowlists), and emits HMAC-SHA256 signed governance webhooks.",
     "license": {
       "name": "Apache-2.0",
       "url": "https://www.apache.org/licenses/LICENSE-2.0.html"
@@ -98,6 +98,8 @@
           "otlp_enabled": { "type": "boolean" },
           "proxy_auth_enabled": { "type": "boolean" },
           "cors_enabled": { "type": "boolean" },
+          "policy_loaded": { "type": "boolean" },
+          "webhook_enabled": { "type": "boolean" },
           "rate_limit_rpm": { "type": "integer" },
           "tenant_daily_tokens": { "type": "integer" },
           "upstream": { "type": "string" },
@@ -132,8 +134,11 @@
           "rate_limited_requests": { "type": "integer" },
           "unauthorized_requests": { "type": "integer" },
           "quota_exceeded_requests": { "type": "integer" },
+          "policy_denied_requests": { "type": "integer" },
           "otlp_spans_exported": { "type": "integer" },
           "otlp_export_errors": { "type": "integer" },
+          "webhooks_delivered": { "type": "integer" },
+          "webhook_errors": { "type": "integer" },
           "avg_simulated_cache_hit_ratio": { "type": "number" },
           "unique_stable_prefixes": { "type": "integer" },
           "requests_by_protocol": { "type": "object", "additionalProperties": { "type": "integer" } },
@@ -173,10 +178,27 @@
         "required": ["error"],
         "properties": {
           "error": { "type": "string" },
+          "tenant": { "type": "string" },
+          "model": { "type": "string" },
+          "allowed_models": { "type": "array", "items": { "type": "string" } },
           "retry_after_seconds": { "type": "integer" },
           "tokens_used": { "type": "integer" },
           "tokens_requested": { "type": "integer" },
           "tokens_limit": { "type": "integer" }
+        }
+      },
+      "WebhookEvent": {
+        "type": "object",
+        "required": ["event", "timestamp_unix_ms", "service", "version", "data"],
+        "properties": {
+          "event": {
+            "type": "string",
+            "enum": ["quota_exceeded", "rate_limited", "policy_denied", "replica_failover"]
+          },
+          "timestamp_unix_ms": { "type": "integer" },
+          "service": { "type": "string" },
+          "version": { "type": "string" },
+          "data": { "type": "object" }
         }
       }
     }
@@ -310,6 +332,7 @@
             }
           },
           "401": { "description": "Unauthorized", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "403": { "description": "Model denied by per-tenant policy allowlist", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
           "422": { "description": "Strict lint violation", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
           "429": { "description": "Rate limit or daily tenant token quota exceeded", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
           "502": { "description": "Upstream gateway error", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
@@ -335,6 +358,7 @@
             }
           },
           "401": { "description": "Unauthorized", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "403": { "description": "Model denied by per-tenant policy allowlist", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
           "429": { "description": "Rate limit or daily tenant token quota exceeded", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
         }
       }
@@ -358,6 +382,7 @@
             }
           },
           "401": { "description": "Unauthorized", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "403": { "description": "Model denied by per-tenant policy allowlist", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
           "429": { "description": "Rate limit or daily tenant token quota exceeded", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
         }
       }

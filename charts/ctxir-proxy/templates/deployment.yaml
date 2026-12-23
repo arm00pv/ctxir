@@ -103,6 +103,21 @@ spec:
             - name: CTXIR_CORS_ORIGIN
               value: {{ .Values.proxy.corsOrigin | quote }}
             {{- end }}
+            {{- if .Values.proxy.policyConfigMap.existingConfigMap }}
+            - name: CTXIR_POLICY_FILE
+              value: "/etc/ctxir/policy/{{ .Values.proxy.policyConfigMap.key | default "policy.json" }}"
+            {{- end }}
+            {{- if .Values.proxy.webhookUrl }}
+            - name: CTXIR_WEBHOOK_URL
+              value: {{ .Values.proxy.webhookUrl | quote }}
+            {{- end }}
+            {{- if .Values.proxy.webhookSecret.existingSecret }}
+            - name: CTXIR_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.proxy.webhookSecret.existingSecret }}
+                  key: {{ .Values.proxy.webhookSecret.key | default "webhook-secret" }}
+            {{- end }}
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
           resources:
@@ -121,14 +136,26 @@ spec:
             initialDelaySeconds: {{ .Values.probes.liveness.initialDelaySeconds }}
             periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
             timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
-          {{- if or .Values.proxy.customCa.existingSecret .Values.proxy.customCa.existingConfigMap }}
+          {{- $hasCa := or .Values.proxy.customCa.existingSecret .Values.proxy.customCa.existingConfigMap }}
+          {{- $hasPolicy := .Values.proxy.policyConfigMap.existingConfigMap }}
+          {{- if or $hasCa $hasPolicy }}
           volumeMounts:
+            {{- if $hasCa }}
             - name: custom-ca
               mountPath: /etc/ctxir/certs
               readOnly: true
+            {{- end }}
+            {{- if $hasPolicy }}
+            - name: tenant-policy
+              mountPath: /etc/ctxir/policy
+              readOnly: true
+            {{- end }}
           {{- end }}
-      {{- if or .Values.proxy.customCa.existingSecret .Values.proxy.customCa.existingConfigMap }}
+      {{- $hasCaVol := or .Values.proxy.customCa.existingSecret .Values.proxy.customCa.existingConfigMap }}
+      {{- $hasPolicyVol := .Values.proxy.policyConfigMap.existingConfigMap }}
+      {{- if or $hasCaVol $hasPolicyVol }}
       volumes:
+        {{- if $hasCaVol }}
         - name: custom-ca
           {{- if .Values.proxy.customCa.existingSecret }}
           secret:
@@ -137,6 +164,12 @@ spec:
           configMap:
             name: {{ .Values.proxy.customCa.existingConfigMap }}
           {{- end }}
+        {{- end }}
+        {{- if $hasPolicyVol }}
+        - name: tenant-policy
+          configMap:
+            name: {{ .Values.proxy.policyConfigMap.existingConfigMap }}
+        {{- end }}
       {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:

@@ -25,6 +25,8 @@ export interface HealthResponse {
   otlp_enabled?: boolean;
   proxy_auth_enabled?: boolean;
   cors_enabled?: boolean;
+  policy_loaded?: boolean;
+  webhook_enabled?: boolean;
   rate_limit_rpm?: number;
   tenant_daily_tokens?: number;
   upstream: string;
@@ -52,8 +54,11 @@ export interface MetricsSnapshot {
   rate_limited_requests?: number;
   unauthorized_requests?: number;
   quota_exceeded_requests?: number;
+  policy_denied_requests?: number;
   otlp_spans_exported?: number;
   otlp_export_errors?: number;
+  webhooks_delivered?: number;
+  webhook_errors?: number;
   avg_simulated_cache_hit_ratio: number;
   unique_stable_prefixes: number;
   requests_by_protocol: Record<string, number>;
@@ -117,4 +122,18 @@ export interface ProxyCallResult<T = Record<string, unknown>> {
 export interface SdkFetchOptions {
   tenant?: string;
   onMeta?: (meta: CtxirResponseMeta, response: Response) => void;
+}
+
+export type WebhookEventName =
+  | "quota_exceeded"
+  | "rate_limited"
+  | "policy_denied"
+  | "replica_failover";
+
+export interface WebhookEventPayload<T = Record<string, unknown>> {
+  event: WebhookEventName | string;
+  timestamp_unix_ms: number;
+  service: string;
+  version: string;
+  data: T;
 }

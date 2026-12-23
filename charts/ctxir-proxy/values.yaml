@@ -4,7 +4,7 @@ replicaCount: 2
 image:
   repository: ghcr.io/arm00pv/ctxir
   pullPolicy: IfNotPresent
-  tag: "1.6.0"
+  tag: "1.7.0"
 
 imagePullSecrets: []
 nameOverride: ""
@@ -51,6 +51,16 @@ proxy:
   tenantDailyTokens: 0
   # Optional CORS Access-Control-Allow-Origin for browser/IDE extensions ("" disables).
   corsOrigin: ""
+  # Optional Kubernetes ConfigMap holding JSON per-tenant policy tiers mounted at /etc/ctxir/policy/<key> -> CTXIR_POLICY_FILE.
+  policyConfigMap:
+    existingConfigMap: ""
+    key: "policy.json"
+  # Optional HTTP(S) webhook URL for non-blocking signed governance events (quota_exceeded, rate_limited, policy_denied, replica_failover).
+  webhookUrl: ""
+  # Optional Kubernetes Secret holding `CTXIR_WEBHOOK_SECRET` for HMAC-SHA256 `X-Ctxir-Signature-256` signing.
+  webhookSecret:
+    existingSecret: ""
+    key: "webhook-secret"
 
 service:
   type: ClusterIP

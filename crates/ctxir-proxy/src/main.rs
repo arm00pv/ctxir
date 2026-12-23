@@ -15,7 +15,8 @@ USAGE:
               [--otlp-service-name <name>] [--otlp-headers <k=v,k2=v2>]
               [--rate-limit-rpm <n>] [--rate-limit-burst <n>]
               [--proxy-api-key <key>] [--tenant-daily-tokens <n>]
-              [--cors-origin <origin>]
+              [--cors-origin <origin>] [--policy-file <json-path>]
+              [--webhook-url <http(s)://...>] [--webhook-secret <secret>]
               [--anthropic-ttl 5m|1h] [--strict-lint] [--no-extract-volatile]
 
 ENVIRONMENT VARIABLES:
@@ -24,6 +25,7 @@ ENVIRONMENT VARIABLES:
   CTXIR_OTLP_ENDPOINT, CTXIR_OTLP_SERVICE_NAME, CTXIR_OTLP_HEADERS,
   CTXIR_RATE_LIMIT_RPM, CTXIR_RATE_LIMIT_BURST,
   CTXIR_PROXY_API_KEY, CTXIR_TENANT_DAILY_TOKENS, CTXIR_CORS_ORIGIN,
+  CTXIR_POLICY_FILE, CTXIR_WEBHOOK_URL, CTXIR_WEBHOOK_SECRET,
   CTXIR_ANTHROPIC_TTL, CTXIR_STRICT_LINT, CTXIR_NO_EXTRACT_VOLATILE
 
 ENDPOINTS:
@@ -211,6 +213,39 @@ fn main() -> ExitCode {
                     }
                 } else {
                     eprintln!("error: --cors-origin requires an allowed origin string");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--policy-file" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    if !v.is_empty() {
+                        cfg.policy_file = Some(v.clone());
+                    }
+                } else {
+                    eprintln!("error: --policy-file requires a JSON file path");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--webhook-url" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    if !v.is_empty() {
+                        cfg.webhook_url = Some(v.clone());
+                    }
+                } else {
+                    eprintln!("error: --webhook-url requires an HTTP(S) URL");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--webhook-secret" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    if !v.is_empty() {
+                        cfg.webhook_secret = Some(v.clone());
+                    }
+                } else {
+                    eprintln!("error: --webhook-secret requires a non-empty signing secret");
                     return ExitCode::FAILURE;
                 }
             }

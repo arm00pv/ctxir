@@ -68,9 +68,13 @@ from ctxir.orchestrator import (
 )
 from ctxir.proxy import (
     CtxirProxyServer,
+    PolicyConfig,
     ProxyConfig,
     ProxyMetrics,
+    ResolvedTenantPolicy,
+    TenantPolicy,
     heal_proxy_payload,
+    hmac_sha256_hex,
     parse_otlp_headers,
 )
 from ctxir.runtime import (
@@ -139,6 +143,7 @@ __all__ = [
     "MiddlewareAudit",
     "MockHttpTransport",
     "ModelCandidate",
+    "PolicyConfig",
     "PrefixCacheSimulator",
     "PrefixEntry",
     "PrefixMatch",
@@ -149,6 +154,7 @@ __all__ = [
     "ProxyConfig",
     "ProxyMetrics",
     "RequestSimResult",
+    "ResolvedTenantPolicy",
     "RoutingDecision",
     "SequenceLintReport",
     "SessionStepResult",
@@ -160,6 +166,7 @@ __all__ = [
     "SubAgentResult",
     "SubAgentTask",
     "TaskSignals",
+    "TenantPolicy",
     "TokenCountReport",
     "TokenizerProfile",
     "ToolCall",
@@ -183,6 +190,7 @@ __all__ = [
     "export_mcp_tools",
     "fan_out_subagents",
     "heal_proxy_payload",
+    "hmac_sha256_hex",
     "langchain_messages_to_dicts",
     "lint_sequence",
     "messages_to_frame",
@@ -199,4 +207,4 @@ __all__ = [
     "wrap_openai_client",
 ]
 
-__version__ = "1.6.0"
+__version__ = "1.7.0"

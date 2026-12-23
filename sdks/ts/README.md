@@ -52,7 +52,19 @@ const { data, meta } = await client.chatCompletions({
 console.log(data, meta.targetReplica, meta.tenantQuota);
 ```
 
-### 3. Browser / IDE Extensions (CORS)
+### 3. Verify Signed Governance Webhooks (`X-Ctxir-Signature-256`)
+```ts
+import { verifyWebhookSignature } from "@ctxir/sdk";
+
+const ok = await verifyWebhookSignature(
+  rawRequestBody,
+  req.headers.get("x-ctxir-signature-256"),
+  process.env.CTXIR_WEBHOOK_SECRET!,
+);
+if (!ok) return new Response("Invalid signature", { status: 401 });
+```
+
+### 4. Browser / IDE Extensions (CORS)
 Start `ctxir-proxy` with `--cors-origin https://your-app.example.com` (or `CTXIR_CORS_ORIGIN`) so browser and VS Code/Chrome extensions can read `X-Ctxir-*` and `X-RateLimit-*` headers directly.
 
 ## Run Tests (Zero Dependencies)

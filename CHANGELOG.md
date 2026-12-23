@@ -2,6 +2,16 @@
 
 All notable changes to `ctxir` are documented in this file.
 
+## [1.7.0] - 2026-12-23
+
+Multi-tenant product governance & billing/alerting integration: per-tenant JSON policy tiers (`--policy-file` / `CTXIR_POLICY_FILE`) with per-tenant RPM, burst, daily token quotas, and model allowlists (HTTP `403 Forbidden`), plus non-blocking HMAC-SHA256 signed event webhooks (`--webhook-url` / `CTXIR_WEBHOOK_URL`, `--webhook-secret` / `CTXIR_WEBHOOK_SECRET`) across Rust `ctxir-proxy`, Python `ctxir proxy`, Helm chart, OpenAPI 3.1 contract, and `@ctxir/sdk`.
+
+### Added
+- **Phase 28 — Per-Tenant Policy Tiers & HMAC-SHA256 Signed Event Webhooks**:
+  - Added JSON-backed per-tenant policy tiers (`PolicyConfig`, `TenantPolicy`, `ResolvedTenantPolicy`, `--policy-file` / `CTXIR_POLICY_FILE`) supporting `default` + `tenants` overrides for `rpm`, `burst`, `daily_tokens`, and `allowed_models` (exact match or trailing `*` prefix wildcard, with empty `[]` overriding default to unrestricted). Disallowed models return HTTP `403 Forbidden` with structured JSON details and `ctxir_proxy_policy_denied_requests_total`.
+  - Added bounded non-blocking background governance webhooks (`--webhook-url` / `CTXIR_WEBHOOK_URL`, `--webhook-secret` / `CTXIR_WEBHOOK_SECRET`) emitting `quota_exceeded`, `rate_limited`, `policy_denied`, and `replica_failover` JSON events with `X-Ctxir-Event` and pure-Rust FIPS 180-4 / RFC 2104 `X-Ctxir-Signature-256: sha256=<hex>` headers (zero new Rust crates, verified against RFC 4231 test vectors).
+  - Exposed `policy_loaded` & `webhook_enabled` in `GET /health`, `policy_denied_requests` / `webhooks_delivered` / `webhook_errors` in `GET /metrics` & Prometheus, ConfigMap + Secret wiring (`proxy.policyConfigMap`, `proxy.webhookUrl`, `proxy.webhookSecret`) in `charts/ctxir-proxy`, and WebCrypto `verifyWebhookSignature()` + `CtxirHttpError.isPolicyDenied` in `@ctxir/sdk`.
+
 ## [1.6.0] - 2026-12-23
 
 Extension & product integration layer: machine-readable OpenAPI 3.1.0 contract (`GET /openapi.json` + `docs/openapi.json`), optional browser/IDE extension CORS (`--cors-origin` / `CTXIR_CORS_ORIGIN`), and the zero-dependency TypeScript/JavaScript SDK (`sdks/ts/` -> `@ctxir/sdk`).

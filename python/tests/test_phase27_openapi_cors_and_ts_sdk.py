@@ -20,7 +20,7 @@ from ctxir import CtxirProxyServer, ProxyConfig
 def test_python_proxy_serves_openapi_31_and_optional_cors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    assert ctxir.__version__ == "1.6.0"
+    assert ctxir.parse_version_tuple(ctxir.__version__) >= (1, 6, 0)
 
     monkeypatch.setenv("CTXIR_CORS_ORIGIN", "https://ext.example.com")
     cfg = ProxyConfig.from_env(upstream_base_url="http://127.0.0.1:11434", host="127.0.0.1", port=0)

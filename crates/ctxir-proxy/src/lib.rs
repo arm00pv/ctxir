@@ -74,6 +74,12 @@ pub struct ProxyConfig {
     pub tenant_daily_tokens: u64,
     /// Optional CORS `Access-Control-Allow-Origin` header for browser/IDE extensions (`None` disables CORS).
     pub cors_allow_origin: Option<String>,
+    /// Optional path to a JSON file defining per-tenant policy tiers (`rpm`, `burst`, `daily_tokens`, `allowed_models`).
+    pub policy_file: Option<String>,
+    /// Optional HTTP(S) webhook URL for non-blocking signed governance events (`quota_exceeded`, `rate_limited`, `policy_denied`, `replica_failover`).
+    pub webhook_url: Option<String>,
+    /// Optional HMAC-SHA256 signing secret for `X-Ctxir-Signature-256: sha256=<hex>` webhook headers (never logged or exposed).
+    pub webhook_secret: Option<String>,
 }
 
 impl Default for ProxyConfig {
@@ -101,8 +107,281 @@ impl Default for ProxyConfig {
             proxy_api_key: None,
             tenant_daily_tokens: 0,
             cors_allow_origin: None,
+            policy_file: None,
+            webhook_url: None,
+            webhook_secret: None,
         }
     }
+}
+
+/// Per-tenant governance policy tier (fields omitted inherit from `default`, then global CLI/env defaults).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TenantPolicy {
+    pub rpm: Option<u32>,
+    pub burst: Option<u32>,
+    pub daily_tokens: Option<u64>,
+    pub allowed_models: Option<Vec<String>>,
+}
+
+/// Effective resolved policy for a specific tenant on a request.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResolvedTenantPolicy {
+    pub rpm: u32,
+    pub burst: u32,
+    pub daily_tokens: u64,
+    pub allowed_models: Vec<String>,
+}
+
+impl ResolvedTenantPolicy {
+    /// Returns `true` when `allowed_models` is empty or matches `model` (exact or trailing `*` prefix wildcard).
+    pub fn is_model_allowed(&self, model: &str) -> bool {
+        if self.allowed_models.is_empty() {
+            return true;
+        }
+        self.allowed_models.iter().any(|pat| {
+            if pat == "*" {
+                true
+            } else if let Some(prefix) = pat.strip_suffix('*') {
+                model.starts_with(prefix)
+            } else {
+                pat == model
+            }
+        })
+    }
+}
+
+/// JSON-backed multi-tenant policy configuration (`default` + per-tenant overrides).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PolicyConfig {
+    pub default: TenantPolicy,
+    pub tenants: BTreeMap<String, TenantPolicy>,
+}
+
+impl PolicyConfig {
+    fn parse_tier(val: &Value, ctx: &str) -> Result<TenantPolicy, String> {
+        let Some(obj) = val.as_object() else {
+            return Err(format!("policy `{ctx}` must be a JSON object"));
+        };
+        let mut tier = TenantPolicy::default();
+        if let Some(v) = obj.get("rpm") {
+            let Some(n) = v.as_u64().and_then(|n| u32::try_from(n).ok()) else {
+                return Err(format!("policy `{ctx}.rpm` must be a non-negative u32 integer"));
+            };
+            tier.rpm = Some(n);
+        }
+        if let Some(v) = obj.get("burst") {
+            let Some(n) = v.as_u64().and_then(|n| u32::try_from(n).ok()) else {
+                return Err(format!("policy `{ctx}.burst` must be a non-negative u32 integer"));
+            };
+            tier.burst = Some(n);
+        }
+        if let Some(v) = obj.get("daily_tokens") {
+            let Some(n) = v.as_u64() else {
+                return Err(format!(
+                    "policy `{ctx}.daily_tokens` must be a non-negative u64 integer"
+                ));
+            };
+            tier.daily_tokens = Some(n);
+        }
+        if let Some(v) = obj.get("allowed_models") {
+            let Some(arr) = v.as_array() else {
+                return Err(format!(
+                    "policy `{ctx}.allowed_models` must be an array of model strings"
+                ));
+            };
+            let mut models = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    return Err(format!(
+                        "policy `{ctx}.allowed_models` entries must be strings"
+                    ));
+                };
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    models.push(trimmed.to_owned());
+                }
+            }
+            tier.allowed_models = Some(models);
+        }
+        Ok(tier)
+    }
+
+    pub fn from_json_str(raw: &str) -> Result<Self, String> {
+        let root: Value =
+            serde_json::from_str(raw).map_err(|e| format!("invalid policy JSON: {e}"))?;
+        let Some(obj) = root.as_object() else {
+            return Err("policy file root must be a JSON object".to_owned());
+        };
+        let default = match obj.get("default") {
+            Some(v) => Self::parse_tier(v, "default")?,
+            None => TenantPolicy::default(),
+        };
+        let mut tenants = BTreeMap::new();
+        if let Some(t_val) = obj.get("tenants") {
+            let Some(t_obj) = t_val.as_object() else {
+                return Err("policy `tenants` must be a JSON object mapping tenant IDs to tiers".to_owned());
+            };
+            for (tenant_id, tier_val) in t_obj {
+                let tier = Self::parse_tier(tier_val, &format!("tenants.{tenant_id}"))?;
+                tenants.insert(tenant_id.clone(), tier);
+            }
+        }
+        Ok(Self { default, tenants })
+    }
+
+    pub fn from_json_file(path: &str) -> Result<Self, String> {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("failed to read policy file `{path}`: {e}"))?;
+        Self::from_json_str(&raw)
+    }
+
+    pub fn resolve(
+        &self,
+        tenant: &str,
+        fallback_rpm: u32,
+        fallback_burst: u32,
+        fallback_daily_tokens: u64,
+    ) -> ResolvedTenantPolicy {
+        let tier = self.tenants.get(tenant);
+        let rpm = tier
+            .and_then(|t| t.rpm)
+            .or(self.default.rpm)
+            .unwrap_or(fallback_rpm);
+        let burst = tier
+            .and_then(|t| t.burst)
+            .or(self.default.burst)
+            .unwrap_or(fallback_burst);
+        let daily_tokens = tier
+            .and_then(|t| t.daily_tokens)
+            .or(self.default.daily_tokens)
+            .unwrap_or(fallback_daily_tokens);
+        let allowed_models = tier
+            .and_then(|t| t.allowed_models.clone())
+            .or_else(|| self.default.allowed_models.clone())
+            .unwrap_or_default();
+        ResolvedTenantPolicy {
+            rpm,
+            burst,
+            daily_tokens,
+            allowed_models,
+        }
+    }
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 digest (zero external crates).
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(data.len() + 72);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let (blocks, _) = padded.as_chunks::<64>();
+    for block in blocks {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// Pure-Rust RFC 2104 HMAC-SHA256 lowercase hex digest (zero external crates).
+pub fn hmac_sha256_hex(secret: &[u8], message: &[u8]) -> String {
+    let mut key_block = [0u8; 64];
+    if secret.len() > 64 {
+        let hashed = sha256(secret);
+        key_block[..32].copy_from_slice(&hashed);
+    } else {
+        key_block[..secret.len()].copy_from_slice(secret);
+    }
+    let mut inner_buf = Vec::with_capacity(64 + message.len());
+    for b in &key_block {
+        inner_buf.push(b ^ 0x36);
+    }
+    inner_buf.extend_from_slice(message);
+    let inner_hash = sha256(&inner_buf);
+
+    let mut outer_buf = [0u8; 96];
+    for (i, b) in key_block.iter().enumerate() {
+        outer_buf[i] = b ^ 0x5c;
+    }
+    outer_buf[64..].copy_from_slice(&inner_hash);
+    let digest = sha256(&outer_buf);
+
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
 }
 
 /// Parse comma-separated `Key=Value` OTLP header specifications (standard OTEL format).
@@ -248,6 +527,24 @@ impl ProxyConfig {
                 cfg.cors_allow_origin = Some(trimmed);
             }
         }
+        if let Ok(v) = std::env::var("CTXIR_POLICY_FILE") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                cfg.policy_file = Some(trimmed.to_owned());
+            }
+        }
+        if let Ok(v) = std::env::var("CTXIR_WEBHOOK_URL") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                cfg.webhook_url = Some(trimmed.to_owned());
+            }
+        }
+        if let Ok(v) = std::env::var("CTXIR_WEBHOOK_SECRET") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                cfg.webhook_secret = Some(trimmed.to_owned());
+            }
+        }
         cfg
     }
 }
@@ -263,8 +560,11 @@ pub struct ProxyMetrics {
     pub rate_limited_requests: u64,
     pub unauthorized_requests: u64,
     pub quota_exceeded_requests: u64,
+    pub policy_denied_requests: u64,
     pub otlp_spans_exported: u64,
     pub otlp_export_errors: u64,
+    pub webhooks_delivered: u64,
+    pub webhook_errors: u64,
     sim_hit_sum: f64,
     sim_hit_count: u64,
     unique_prefixes: HashSet<String>,
@@ -351,6 +651,19 @@ impl ProxyMetrics {
         self.quota_exceeded_requests += 1;
     }
 
+    pub fn record_policy_denied(&mut self) {
+        self.requests_total += 1;
+        self.policy_denied_requests += 1;
+    }
+
+    pub fn record_webhook_delivered(&mut self) {
+        self.webhooks_delivered += 1;
+    }
+
+    pub fn record_webhook_error(&mut self) {
+        self.webhook_errors += 1;
+    }
+
     pub fn set_tenant_tokens_today(&mut self, tenant: &str, used: u64) {
         if self.tenant_tokens_today.len() >= 4096 && !self.tenant_tokens_today.contains_key(tenant) {
             return;
@@ -399,8 +712,11 @@ impl ProxyMetrics {
             "rate_limited_requests": self.rate_limited_requests,
             "unauthorized_requests": self.unauthorized_requests,
             "quota_exceeded_requests": self.quota_exceeded_requests,
+            "policy_denied_requests": self.policy_denied_requests,
             "otlp_spans_exported": self.otlp_spans_exported,
             "otlp_export_errors": self.otlp_export_errors,
+            "webhooks_delivered": self.webhooks_delivered,
+            "webhook_errors": self.webhook_errors,
             "avg_simulated_cache_hit_ratio": self.avg_sim_hit_ratio(),
             "unique_stable_prefixes": self.unique_prefixes.len(),
             "requests_by_protocol": self.protocol_counts,
@@ -441,12 +757,21 @@ impl ProxyMetrics {
             "# HELP ctxir_proxy_quota_exceeded_requests_total Requests rejected with HTTP 429 by per-tenant daily input token quota.".to_owned(),
             "# TYPE ctxir_proxy_quota_exceeded_requests_total counter".to_owned(),
             format!("ctxir_proxy_quota_exceeded_requests_total {}", self.quota_exceeded_requests),
+            "# HELP ctxir_proxy_policy_denied_requests_total Requests rejected with HTTP 403 by per-tenant model allowlist policy.".to_owned(),
+            "# TYPE ctxir_proxy_policy_denied_requests_total counter".to_owned(),
+            format!("ctxir_proxy_policy_denied_requests_total {}", self.policy_denied_requests),
             "# HELP ctxir_proxy_otlp_spans_exported_total OpenTelemetry OTLP/JSON spans successfully pushed to the configured collector.".to_owned(),
             "# TYPE ctxir_proxy_otlp_spans_exported_total counter".to_owned(),
             format!("ctxir_proxy_otlp_spans_exported_total {}", self.otlp_spans_exported),
             "# HELP ctxir_proxy_otlp_export_errors_total Failed OpenTelemetry OTLP/JSON span export attempts.".to_owned(),
             "# TYPE ctxir_proxy_otlp_export_errors_total counter".to_owned(),
             format!("ctxir_proxy_otlp_export_errors_total {}", self.otlp_export_errors),
+            "# HELP ctxir_proxy_webhooks_delivered_total Governance webhook events successfully delivered to the configured endpoint.".to_owned(),
+            "# TYPE ctxir_proxy_webhooks_delivered_total counter".to_owned(),
+            format!("ctxir_proxy_webhooks_delivered_total {}", self.webhooks_delivered),
+            "# HELP ctxir_proxy_webhook_errors_total Failed governance webhook delivery attempts.".to_owned(),
+            "# TYPE ctxir_proxy_webhook_errors_total counter".to_owned(),
+            format!("ctxir_proxy_webhook_errors_total {}", self.webhook_errors),
             "# HELP ctxir_proxy_avg_simulated_cache_hit_ratio Rolling average simulated KV-cache prefix hit ratio (0.0-1.0).".to_owned(),
             "# TYPE ctxir_proxy_avg_simulated_cache_hit_ratio gauge".to_owned(),
             format!("ctxir_proxy_avg_simulated_cache_hit_ratio {}", self.avg_sim_hit_ratio()),
@@ -1352,23 +1677,19 @@ fn export_otlp_span_once(
 }
 
 struct TenantRateLimiter {
-    rpm: u32,
-    burst: u32,
     buckets: HashMap<String, (f64, Instant)>,
 }
 
 impl TenantRateLimiter {
-    fn new(rpm: u32, burst: u32) -> Self {
+    fn new() -> Self {
         Self {
-            rpm,
-            burst,
             buckets: HashMap::new(),
         }
     }
 
-    fn check(&mut self, tenant: &str) -> Result<u32, u64> {
-        let cap = (if self.burst > 0 { self.burst } else { self.rpm }).max(1) as f64;
-        let rate_per_sec = (self.rpm as f64) / 60.0;
+    fn check_with_limits(&mut self, tenant: &str, rpm: u32, burst: u32) -> Result<u32, u64> {
+        let cap = (if burst > 0 { burst } else { rpm }).max(1) as f64;
+        let rate_per_sec = (rpm as f64) / 60.0;
         let now = Instant::now();
         if !self.buckets.contains_key(tenant) && self.buckets.len() >= 4096 {
             if let Some(oldest_key) = self
@@ -1475,23 +1796,26 @@ fn current_utc_day_and_remaining_secs() -> (u64, u64) {
 }
 
 struct TenantDailyTokenQuota {
-    daily_limit: u64,
     day_epoch: u64,
     usage: BTreeMap<String, u64>,
 }
 
 impl TenantDailyTokenQuota {
-    fn new(daily_limit: u64) -> Self {
+    fn new() -> Self {
         let (day, _) = current_utc_day_and_remaining_secs();
         Self {
-            daily_limit,
             day_epoch: day,
             usage: BTreeMap::new(),
         }
     }
 
     /// Returns `Ok((used, remaining, day_rolled))` or `Err((used, retry_after_secs))`.
-    fn try_consume(&mut self, tenant: &str, tokens: u64) -> Result<(u64, u64, bool), (u64, u64)> {
+    fn try_consume_with_limit(
+        &mut self,
+        tenant: &str,
+        tokens: u64,
+        daily_limit: u64,
+    ) -> Result<(u64, u64, bool), (u64, u64)> {
         let (today, secs_left) = current_utc_day_and_remaining_secs();
         let mut rolled = false;
         if today != self.day_epoch {
@@ -1501,14 +1825,66 @@ impl TenantDailyTokenQuota {
         }
         let current = self.usage.get(tenant).copied().unwrap_or(0);
         let next = current.saturating_add(tokens);
-        if next > self.daily_limit {
+        if next > daily_limit {
             return Err((current, secs_left));
         }
         if self.usage.len() < 4096 || self.usage.contains_key(tenant) {
             self.usage.insert(tenant.to_owned(), next);
         }
-        Ok((next, self.daily_limit.saturating_sub(next), rolled))
+        Ok((next, daily_limit.saturating_sub(next), rolled))
     }
+}
+
+struct WebhookEventRecord {
+    event_type: &'static str,
+    payload: Value,
+}
+
+fn deliver_webhook_once(
+    target: &ParsedUpstream,
+    webhook_path: &str,
+    webhook_secret: Option<&str>,
+    event_type: &str,
+    body_bytes: &[u8],
+    #[cfg(feature = "tls")] tls_config: &Arc<ClientConfig>,
+) -> bool {
+    let mut stream = match connect_upstream(
+        target,
+        Some(Duration::from_secs(2)),
+        Duration::from_secs(5),
+        #[cfg(feature = "tls")]
+        tls_config,
+    ) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    let mut head = format!(
+        "POST {webhook_path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-Ctxir-Event: {event_type}\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
+        target.host_header,
+        body_bytes.len()
+    );
+    if let Some(secret) = webhook_secret {
+        let sig = hmac_sha256_hex(secret.as_bytes(), body_bytes);
+        head.push_str(&format!("X-Ctxir-Signature-256: sha256={sig}\r\n"));
+    }
+    head.push_str("\r\n");
+    if stream.write_all(head.as_bytes()).is_err()
+        || stream.write_all(body_bytes).is_err()
+        || stream.flush().is_err()
+    {
+        return false;
+    }
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    if reader.read_line(&mut status_line).unwrap_or(0) == 0 {
+        return false;
+    }
+    let code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(500);
+    (200..300).contains(&code)
 }
 
 struct SharedState {
@@ -1517,13 +1893,56 @@ struct SharedState {
     custom_ca_loaded: bool,
     otlp_enabled: bool,
     otlp_tx: Option<SyncSender<Option<OtlpSpanRecord>>>,
+    webhook_enabled: bool,
+    webhook_tx: Option<SyncSender<Option<WebhookEventRecord>>>,
     next_span_id: AtomicU64,
-    rate_limiter: Option<Mutex<TenantRateLimiter>>,
-    daily_quota: Option<Mutex<TenantDailyTokenQuota>>,
+    policy: Option<PolicyConfig>,
+    rate_limiter: Mutex<TenantRateLimiter>,
+    daily_quota: Mutex<TenantDailyTokenQuota>,
     #[cfg(feature = "tls")]
     tls_config: Arc<ClientConfig>,
     simulator: Mutex<PrefixCacheSimulator>,
     metrics: Mutex<ProxyMetrics>,
+}
+
+impl SharedState {
+    fn resolve_policy(&self, tenant: &str) -> ResolvedTenantPolicy {
+        match &self.policy {
+            Some(p) => p.resolve(
+                tenant,
+                self.config.rate_limit_rpm,
+                self.config.rate_limit_burst,
+                self.config.tenant_daily_tokens,
+            ),
+            None => ResolvedTenantPolicy {
+                rpm: self.config.rate_limit_rpm,
+                burst: self.config.rate_limit_burst,
+                daily_tokens: self.config.tenant_daily_tokens,
+                allowed_models: Vec::new(),
+            },
+        }
+    }
+
+    fn emit_webhook(&self, event_type: &'static str, data: Value) {
+        let Some(ref tx) = self.webhook_tx else {
+            return;
+        };
+        let ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let payload = json!({
+            "event": event_type,
+            "timestamp_unix_ms": ts_ms,
+            "service": self.config.otlp_service_name,
+            "version": env!("CARGO_PKG_VERSION"),
+            "data": data,
+        });
+        let _ = tx.try_send(Some(WebhookEventRecord {
+            event_type,
+            payload,
+        }));
+    }
 }
 
 fn probe_upstream_once(
@@ -1924,6 +2343,8 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
             "otlp_enabled": state.otlp_enabled,
             "proxy_auth_enabled": state.config.proxy_api_key.is_some(),
             "cors_enabled": cors_origin.is_some(),
+            "policy_loaded": state.policy.is_some(),
+            "webhook_enabled": state.webhook_enabled,
             "rate_limit_rpm": state.config.rate_limit_rpm,
             "tenant_daily_tokens": state.config.tenant_daily_tokens,
             "upstream": state.config.upstream_base_url,
@@ -1984,10 +2405,11 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
             if let Ok(mut m) = state.metrics.lock() {
                 m.record_unauthorized();
             }
-            let auth_hdrs = vec![(
+            let mut auth_hdrs = cors_headers_for(cors_origin, false);
+            auth_hdrs.push((
                 "WWW-Authenticate".to_owned(),
                 "Bearer realm=\"ctxir-proxy\"".to_owned(),
-            )];
+            ));
             let err_json = json!({"error": "unauthorized: valid X-Ctxir-Api-Key or Bearer token required"}).to_string();
             let _ = write_simple_response(
                 &mut client,
@@ -2006,6 +2428,7 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
         .filter(|(k, _)| !is_hop_by_hop(k))
         .collect();
     let tenant_key = extract_tenant_key(&forward_headers);
+    let resolved_policy = state.resolve_policy(&tenant_key);
     let mut outgoing_body = raw_body;
     let mut ctxir_resp_headers: Vec<(String, String)> = cors_headers_for(cors_origin, false);
     let mut is_stream = false;
@@ -2013,47 +2436,57 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
     let mut affinity_key: Option<String> = None;
 
     // Optional per-tenant token-bucket rate limiting on LLM API routes (never blocks /health or /metrics).
-    if method == "POST" && detect_route_protocol(&path).is_some() {
-        if let Some(ref rl_mutex) = state.rate_limiter {
-            let decision = rl_mutex.lock().map(|mut rl| rl.check(&tenant_key));
-            match decision {
-                Ok(Ok(remaining)) => {
-                    ctxir_resp_headers.push((
-                        "X-RateLimit-Limit".to_owned(),
-                        state.config.rate_limit_rpm.to_string(),
-                    ));
-                    ctxir_resp_headers
-                        .push(("X-RateLimit-Remaining".to_owned(), remaining.to_string()));
-                }
-                Ok(Err(retry_after)) => {
-                    if let Ok(mut m) = state.metrics.lock() {
-                        m.record_rate_limited();
-                    }
-                    let rl_headers = vec![
-                        ("Retry-After".to_owned(), retry_after.to_string()),
-                        (
-                            "X-RateLimit-Limit".to_owned(),
-                            state.config.rate_limit_rpm.to_string(),
-                        ),
-                        ("X-RateLimit-Remaining".to_owned(), "0".to_owned()),
-                    ];
-                    let err_json = json!({
-                        "error": "rate limit exceeded",
-                        "retry_after_seconds": retry_after,
-                    })
-                    .to_string();
-                    let _ = write_simple_response(
-                        &mut client,
-                        429,
-                        "Too Many Requests",
-                        "application/json",
-                        &rl_headers,
-                        err_json.as_bytes(),
-                    );
-                    return;
-                }
-                Err(_) => {}
+    if method == "POST" && detect_route_protocol(&path).is_some() && resolved_policy.rpm > 0 {
+        let decision = state
+            .rate_limiter
+            .lock()
+            .map(|mut rl| rl.check_with_limits(&tenant_key, resolved_policy.rpm, resolved_policy.burst));
+        match decision {
+            Ok(Ok(remaining)) => {
+                ctxir_resp_headers.push((
+                    "X-RateLimit-Limit".to_owned(),
+                    resolved_policy.rpm.to_string(),
+                ));
+                ctxir_resp_headers
+                    .push(("X-RateLimit-Remaining".to_owned(), remaining.to_string()));
             }
+            Ok(Err(retry_after)) => {
+                if let Ok(mut m) = state.metrics.lock() {
+                    m.record_rate_limited();
+                }
+                state.emit_webhook(
+                    "rate_limited",
+                    json!({
+                        "tenant": tenant_key,
+                        "path": clean_path,
+                        "rpm_limit": resolved_policy.rpm,
+                        "retry_after_seconds": retry_after,
+                    }),
+                );
+                let mut rl_headers = cors_headers_for(cors_origin, false);
+                rl_headers.push(("Retry-After".to_owned(), retry_after.to_string()));
+                rl_headers.push((
+                    "X-RateLimit-Limit".to_owned(),
+                    resolved_policy.rpm.to_string(),
+                ));
+                rl_headers.push(("X-RateLimit-Remaining".to_owned(), "0".to_owned()));
+                let err_json = json!({
+                    "error": "rate limit exceeded",
+                    "tenant": tenant_key,
+                    "retry_after_seconds": retry_after,
+                })
+                .to_string();
+                let _ = write_simple_response(
+                    &mut client,
+                    429,
+                    "Too Many Requests",
+                    "application/json",
+                    &rl_headers,
+                    err_json.as_bytes(),
+                );
+                return;
+            }
+            Err(_) => {}
         }
     }
 
@@ -2092,11 +2525,48 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
 
         match heal_res {
             Ok(Some(outcome)) => {
+                // Optional per-tenant model allowlist enforcement (pre-upstream, returns HTTP 403).
+                if !resolved_policy.is_model_allowed(&outcome.model) {
+                    if let Ok(mut m) = state.metrics.lock() {
+                        m.record_policy_denied();
+                    }
+                    state.emit_webhook(
+                        "policy_denied",
+                        json!({
+                            "tenant": tenant_key,
+                            "path": clean_path,
+                            "model": outcome.model,
+                            "allowed_models": resolved_policy.allowed_models,
+                        }),
+                    );
+                    let deny_hdrs = cors_headers_for(cors_origin, false);
+                    let err_json = json!({
+                        "error": "model not allowed for tenant policy",
+                        "tenant": tenant_key,
+                        "model": outcome.model,
+                        "allowed_models": resolved_policy.allowed_models,
+                    })
+                    .to_string();
+                    let _ = write_simple_response(
+                        &mut client,
+                        403,
+                        "Forbidden",
+                        "application/json",
+                        &deny_hdrs,
+                        err_json.as_bytes(),
+                    );
+                    return;
+                }
+
                 // Optional per-tenant rolling UTC-day input token quota enforcement (pre-upstream!).
-                if let Some(ref quota_mutex) = state.daily_quota {
-                    let q_res = quota_mutex
-                        .lock()
-                        .map(|mut q| q.try_consume(&tenant_key, outcome.input_tokens as u64));
+                if resolved_policy.daily_tokens > 0 {
+                    let q_res = state.daily_quota.lock().map(|mut q| {
+                        q.try_consume_with_limit(
+                            &tenant_key,
+                            outcome.input_tokens as u64,
+                            resolved_policy.daily_tokens,
+                        )
+                    });
                     match q_res {
                         Ok(Ok((used, remaining, rolled))) => {
                             if let Ok(mut m) = state.metrics.lock() {
@@ -2115,27 +2585,42 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
                             ));
                             ctxir_resp_headers.push((
                                 "X-Ctxir-Tenant-Tokens-Limit".to_owned(),
-                                state.config.tenant_daily_tokens.to_string(),
+                                resolved_policy.daily_tokens.to_string(),
                             ));
                         }
                         Ok(Err((used, retry_after))) => {
                             if let Ok(mut m) = state.metrics.lock() {
                                 m.record_quota_exceeded();
                             }
-                            let q_hdrs = vec![
-                                ("Retry-After".to_owned(), retry_after.to_string()),
-                                ("X-Ctxir-Tenant-Tokens-Used".to_owned(), used.to_string()),
-                                ("X-Ctxir-Tenant-Tokens-Remaining".to_owned(), "0".to_owned()),
-                                (
-                                    "X-Ctxir-Tenant-Tokens-Limit".to_owned(),
-                                    state.config.tenant_daily_tokens.to_string(),
-                                ),
-                            ];
+                            state.emit_webhook(
+                                "quota_exceeded",
+                                json!({
+                                    "tenant": tenant_key,
+                                    "path": clean_path,
+                                    "model": outcome.model,
+                                    "tokens_used": used,
+                                    "tokens_requested": outcome.input_tokens,
+                                    "tokens_limit": resolved_policy.daily_tokens,
+                                    "retry_after_seconds": retry_after,
+                                }),
+                            );
+                            let mut q_hdrs = cors_headers_for(cors_origin, false);
+                            q_hdrs.push(("Retry-After".to_owned(), retry_after.to_string()));
+                            q_hdrs.push(("X-Ctxir-Tenant-Tokens-Used".to_owned(), used.to_string()));
+                            q_hdrs.push((
+                                "X-Ctxir-Tenant-Tokens-Remaining".to_owned(),
+                                "0".to_owned(),
+                            ));
+                            q_hdrs.push((
+                                "X-Ctxir-Tenant-Tokens-Limit".to_owned(),
+                                resolved_policy.daily_tokens.to_string(),
+                            ));
                             let err_json = json!({
                                 "error": "tenant daily token quota exceeded",
+                                "tenant": tenant_key,
                                 "tokens_used": used,
                                 "tokens_requested": outcome.input_tokens,
-                                "tokens_limit": state.config.tenant_daily_tokens,
+                                "tokens_limit": resolved_policy.daily_tokens,
                                 "retry_after_seconds": retry_after,
                             })
                             .to_string();
@@ -2268,6 +2753,16 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
                     if let Ok(mut m) = state.metrics.lock() {
                         m.record_failover();
                     }
+                    state.emit_webhook(
+                        "replica_failover",
+                        json!({
+                            "tenant": tenant_key,
+                            "path": clean_path,
+                            "selected_replica": replica.raw_url,
+                            "failed_attempt_count": attempt,
+                            "last_error": last_err,
+                        }),
+                    );
                 }
                 connected = Some((s, replica));
                 break;
@@ -2481,6 +2976,8 @@ pub struct ProxyServer {
     probe_handle: Option<thread::JoinHandle<()>>,
     otlp_stop_tx: Option<SyncSender<Option<OtlpSpanRecord>>>,
     otlp_handle: Option<thread::JoinHandle<()>>,
+    webhook_stop_tx: Option<SyncSender<Option<WebhookEventRecord>>>,
+    webhook_handle: Option<thread::JoinHandle<()>>,
 }
 
 impl ProxyServer {
@@ -2548,6 +3045,31 @@ impl ProxyServer {
             _ => None,
         };
         let otlp_enabled = otlp_parsed.is_some();
+        let policy = match config.policy_file.as_deref() {
+            Some(path) if !path.trim().is_empty() => Some(PolicyConfig::from_json_file(path)?),
+            _ => None,
+        };
+        let webhook_parsed = match config.webhook_url.as_deref() {
+            Some(ep) if !ep.trim().is_empty() => {
+                let parsed = parse_upstream_url(ep)?;
+                let path = if parsed.base_path.is_empty() {
+                    "/".to_owned()
+                } else {
+                    parsed.base_path.clone()
+                };
+                Some((parsed, path, config.webhook_secret.clone()))
+            }
+            _ => None,
+        };
+        let webhook_enabled = webhook_parsed.is_some();
+        let (webhook_tx, webhook_rx) = if webhook_enabled {
+            let (tx, rx) = mpsc::sync_channel::<Option<WebhookEventRecord>>(1024);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let webhook_stop_tx = webhook_tx.clone();
+
         let (otlp_tx, otlp_rx) = if otlp_enabled {
             let (tx, rx) = mpsc::sync_channel::<Option<OtlpSpanRecord>>(1024);
             (Some(tx), Some(rx))
@@ -2555,21 +3077,8 @@ impl ProxyServer {
             (None, None)
         };
         let otlp_stop_tx = otlp_tx.clone();
-        let rate_limiter = if config.rate_limit_rpm > 0 {
-            Some(Mutex::new(TenantRateLimiter::new(
-                config.rate_limit_rpm,
-                config.rate_limit_burst,
-            )))
-        } else {
-            None
-        };
-        let daily_quota = if config.tenant_daily_tokens > 0 {
-            Some(Mutex::new(TenantDailyTokenQuota::new(
-                config.tenant_daily_tokens,
-            )))
-        } else {
-            None
-        };
+        let rate_limiter = Mutex::new(TenantRateLimiter::new());
+        let daily_quota = Mutex::new(TenantDailyTokenQuota::new());
 
         let simulator =
             PrefixCacheSimulator::new(config.kv_capacity_tokens, PricingModel::vllm_cluster());
@@ -2583,7 +3092,10 @@ impl ProxyServer {
             custom_ca_loaded,
             otlp_enabled,
             otlp_tx,
+            webhook_enabled,
+            webhook_tx,
             next_span_id: AtomicU64::new(1),
+            policy,
             rate_limiter,
             daily_quota,
             #[cfg(feature = "tls")]
@@ -2593,6 +3105,34 @@ impl ProxyServer {
         });
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop_flag);
+
+        let webhook_handle = match (webhook_parsed, webhook_rx) {
+            (Some((target, webhook_path, webhook_secret)), Some(rx)) => {
+                let wh_state = Arc::clone(&state);
+                Some(thread::spawn(move || {
+                    while let Ok(Some(rec)) = rx.recv() {
+                        let bytes = serde_json::to_vec(&rec.payload).unwrap_or_default();
+                        let ok = deliver_webhook_once(
+                            &target,
+                            &webhook_path,
+                            webhook_secret.as_deref(),
+                            rec.event_type,
+                            &bytes,
+                            #[cfg(feature = "tls")]
+                            &wh_state.tls_config,
+                        );
+                        if let Ok(mut m) = wh_state.metrics.lock() {
+                            if ok {
+                                m.record_webhook_delivered();
+                            } else {
+                                m.record_webhook_error();
+                            }
+                        }
+                    }
+                }))
+            }
+            _ => None,
+        };
 
         let otlp_handle = match (otlp_parsed, otlp_rx) {
             (Some((target, otlp_path, service_name, otlp_headers)), Some(rx)) => {
@@ -2673,6 +3213,8 @@ impl ProxyServer {
             probe_handle,
             otlp_stop_tx,
             otlp_handle,
+            webhook_stop_tx,
+            webhook_handle,
         })
     }
 
@@ -2697,6 +3239,12 @@ impl ProxyServer {
         }
         if let Some(oh) = self.otlp_handle.take() {
             let _ = oh.join();
+        }
+        if let Some(tx) = self.webhook_stop_tx.take() {
+            let _ = tx.send(None);
+        }
+        if let Some(wh) = self.webhook_handle.take() {
+            let _ = wh.join();
         }
     }
 }
@@ -3704,5 +4252,180 @@ mod tests {
         let health = http_request(addr, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(health.contains("\"cors_enabled\":true"));
         server.shutdown();
+    }
+
+    #[test]
+    fn pure_rust_hmac_sha256_matches_rfc4231_test_vectors() {
+        // RFC 4231 Test Case 1
+        let key1 = [0x0bu8; 20];
+        assert_eq!(
+            hmac_sha256_hex(&key1, b"Hi There"),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        // RFC 4231 Test Case 2
+        assert_eq!(
+            hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?"),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        // RFC 4231 Test Case 6 (key > 64 bytes -> hashed down to 32 bytes first)
+        let key6 = [0xaau8; 131];
+        assert_eq!(
+            hmac_sha256_hex(&key6, b"Test Using Larger Than Block-Size Key - Hash Key First"),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+    }
+
+    #[test]
+    fn rust_proxy_enforces_policy_tiers_model_allowlist_and_signed_webhooks() {
+        let (up_addr, _seen) = start_stub_upstream();
+
+        // Start a stub webhook receiver capturing (event_header, sig_header, raw_body)
+        type CapturedWebhooks = Arc<Mutex<Vec<(String, String, Vec<u8>)>>>;
+        let wh_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let wh_addr = wh_listener.local_addr().unwrap();
+        let captured: CapturedWebhooks = Arc::new(Mutex::new(Vec::new()));
+        let cap_clone = Arc::clone(&captured);
+        thread::spawn(move || {
+            for stream in wh_listener.incoming().flatten() {
+                if let Ok(Some(req)) = read_http_request(&stream, 1024 * 1024) {
+                    let ev = req
+                        .headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("x-ctxir-event"))
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or_default();
+                    let sig = req
+                        .headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("x-ctxir-signature-256"))
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or_default();
+                    if let Ok(mut guard) = cap_clone.lock() {
+                        guard.push((ev, sig, req.body));
+                    }
+                    let mut s = stream;
+                    let _ = write_simple_response(&mut s, 200, "OK", "application/json", &[], b"{}");
+                }
+            }
+        });
+
+        let policy_path = std::env::temp_dir().join(format!(
+            "ctxir_policy_test_{}.json",
+            unix_time_nanos()
+        ));
+        let policy_json = json!({
+            "default": {
+                "rpm": 120,
+                "burst": 10,
+                "daily_tokens": 50,
+                "allowed_models": ["gpt-4o-mini", "claude-3-*"]
+            },
+            "tenants": {
+                "enterprise": {
+                    "rpm": 1000,
+                    "daily_tokens": 50000,
+                    "allowed_models": []
+                }
+            }
+        })
+        .to_string();
+        std::fs::write(&policy_path, policy_json).unwrap();
+
+        let wh_secret = "whsec_super_secret_signing_key_42";
+        let cfg = ProxyConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            upstream_base_url: format!("http://{up_addr}"),
+            policy_file: Some(policy_path.to_string_lossy().into_owned()),
+            webhook_url: Some(format!("http://{wh_addr}/hooks/ctxir")),
+            webhook_secret: Some(wh_secret.to_owned()),
+            ..ProxyConfig::default()
+        };
+        let mut server = ProxyServer::start(cfg).unwrap();
+        let addr = server.addr();
+
+        // /health reports policy_loaded & webhook_enabled and NEVER leaks webhook_secret
+        let health = http_request(addr, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(health.contains("\"policy_loaded\":true"));
+        assert!(health.contains("\"webhook_enabled\":true"));
+        assert!(!health.contains(wh_secret));
+
+        // 1. Free-tier tenant requesting disallowed model -> HTTP 403 Forbidden
+        let forbidden_body = json!({
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "hi"}]
+        })
+        .to_string();
+        let forbidden_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nX-Ctxir-Tenant: free-user\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            forbidden_body.len(),
+            forbidden_body
+        );
+        let forbidden_resp = http_request(addr, &forbidden_req);
+        assert!(
+            forbidden_resp.contains("403 Forbidden"),
+            "got: {forbidden_resp}"
+        );
+        assert!(forbidden_resp.contains("model not allowed for tenant policy"));
+
+        // 2. Enterprise tenant requesting gpt-4o -> allowed (empty allowlist overrides default) & 50k token limit
+        let ent_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nX-Ctxir-Tenant: enterprise\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            forbidden_body.len(),
+            forbidden_body
+        );
+        let ent_resp = http_request(addr, &ent_req);
+        assert!(ent_resp.contains("200 OK"), "got: {ent_resp}");
+        assert!(ent_resp.contains("X-Ctxir-Tenant-Tokens-Limit: 50000"));
+
+        // 3. Free-tier tenant requesting wildcard-matched model `claude-3-haiku` over 50-token daily cap -> 429 quota_exceeded
+        let big_body = json!({
+            "model": "claude-3-haiku",
+            "messages": [{"role": "user", "content": "This prompt is intentionally repeated and padded with plenty of words so that the calibrated token estimator reliably exceeds the fifty token default tier quota on the very first request, guaranteeing an immediate HTTP 429 quota_exceeded response and signed webhook emission for verification."}]
+        })
+        .to_string();
+        let big_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nX-Ctxir-Tenant: free-user\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            big_body.len(),
+            big_body
+        );
+        let quota_resp = http_request(addr, &big_req);
+        assert!(
+            quota_resp.contains("429 Too Many Requests"),
+            "got: {quota_resp}"
+        );
+
+        // Wait up to 2s for background webhook worker to deliver both events
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if captured.lock().map(|v| v.len()).unwrap_or(0) >= 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let events = captured.lock().unwrap().clone();
+        assert!(events.len() >= 2, "expected >=2 webhook events, got {}", events.len());
+        let event_names: Vec<&str> = events.iter().map(|(ev, _, _)| ev.as_str()).collect();
+        assert!(event_names.contains(&"policy_denied"), "events: {event_names:?}");
+        assert!(event_names.contains(&"quota_exceeded"), "events: {event_names:?}");
+        for (ev, sig, raw_body) in &events {
+            let expected_sig = format!("sha256={}", hmac_sha256_hex(wh_secret.as_bytes(), raw_body));
+            assert_eq!(sig, &expected_sig, "HMAC signature mismatch for event {ev}");
+            let parsed: Value = serde_json::from_slice(raw_body).unwrap();
+            assert_eq!(parsed["event"], *ev);
+        }
+
+        let prom = http_request(
+            addr,
+            "GET /metrics/prometheus HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert!(prom.contains("ctxir_proxy_policy_denied_requests_total 1"));
+        assert!(prom.contains("ctxir_proxy_quota_exceeded_requests_total 1"));
+        assert!(prom.contains("ctxir_proxy_webhooks_delivered_total 2"));
+        assert!(!prom.contains(wh_secret));
+
+        server.shutdown();
+        let _ = std::fs::remove_file(&policy_path);
     }
 }
