@@ -1,10 +1,13 @@
 name: Publish GHCR Sidecar Image
 
 on:
+  push:
+    tags:
+      - "v*"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Image tag (e.g. 0.6.0 or latest)"
+        description: "Image tag (e.g. 1.1.0 or latest)"
         required: true
         default: "latest"
         type: string
@@ -19,6 +22,9 @@ jobs:
   publish_ghcr:
     if: github.event_name == 'workflow_dispatch' || vars.ENABLE_GHCR_PUBLISH == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v7
       - name: Determine image tags
@@ -39,6 +45,9 @@ jobs:
       - name: Build and push sidecar container image
         run: |
           docker build \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.version=${{ steps.meta.outputs.tag }}" \
             -t "${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}" \
             -t "${{ steps.meta.outputs.image }}:latest" \
             .

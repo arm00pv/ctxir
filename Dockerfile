@@ -28,6 +28,10 @@ RUN maturin build --release --out /wheels -i python3.12
 
 FROM python:3.12-slim AS runtime
 
+LABEL org.opencontainers.image.source="https://github.com/arm00pv/ctxir" \
+      org.opencontainers.image.description="Prefix-cache-safe Context IR and HTTP/HTTPS reverse-proxy sidecar" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     CTXIR_HOST=0.0.0.0 \
