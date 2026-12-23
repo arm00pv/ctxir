@@ -41,6 +41,7 @@ Modern inference engines save 50–90% on GPU prefill compute and API costs by r
 - **Phase 19 (Done — `v0.8.0`):** Built-in zero-dependency Web UI (`GET /ui`) and interactive Prefix-Heal Playground (`POST /ui/inspect`) served directly by both Python `ctxir proxy` and native Rust `ctxir-proxy`, with live hit-ratio gauge, sanitized `recent_events` feed, and one-click public release update checks.
 - **Phase 20 (Done — `v0.9.0`):** Multi-replica BLAKE3 Rendezvous (HRW) KV-cache affinity routing (`--upstreams` / `CTXIR_UPSTREAMS`, `rank_replicas_hrw`), automatic ordered failover, upstream `X-Ctxir-Affinity-Key` / `X-Ctxir-Stable-Prefix-Hash` forwarding for `llm-d`/vLLM/SGLang, per-replica Prometheus & `/ui` telemetry, and `crates.io`/PyPI metadata polish.
 - **Phase 21 (Done — `v1.0.0` Stable):** Active background replica health probing (`--health-interval`, `--health-path`, `CTXIR_HEALTH_INTERVAL_S`) with proactive healthy-first HRW routing and automatic recovery, `ctxir_proxy_replica_healthy` Prometheus gauge, live green/red replica dots in `/ui`, and stable `1.0.0` production release.
+- **Phase 22 (Done — `v1.1.0`):** Native pure-Rust `rustls` HTTPS upstream support (default-enabled `tls` feature with Mozilla `webpki-roots`), HTTP/1.1 `Transfer-Encoding: chunked` JSON & SSE response decoding in standalone `ctxir-proxy`, active HTTPS health probing, and live automated GHCR sidecar publishing (`ghcr.io/arm00pv/ctxir`).
 
 ## Quickstart
 
@@ -58,6 +59,12 @@ ctxir update
 
 # Start the prefix-cache reverse proxy with built-in Web UI at http://127.0.0.1:8787/ui
 ctxir proxy --port 8787 --upstream http://127.0.0.1:11434
+
+# Or run the standalone native Rust binary directly against cloud HTTPS APIs (TLS 1.2/1.3 via rustls):
+ctxir-proxy --port 8787 --upstream https://api.openai.com
+
+# Or pull the prebuilt non-root container sidecar from GHCR:
+docker run --rm -p 8787:8787 -e CTXIR_UPSTREAM=https://api.openai.com ghcr.io/arm00pv/ctxir:latest
 
 # Multi-replica KV-cache-aware Rendezvous (HRW) routing with active health probing & failover:
 ctxir proxy --port 8787 --upstreams http://gpu-1:8000,http://gpu-2:8000,http://gpu-3:8000 --health-interval 5

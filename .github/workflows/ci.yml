@@ -18,10 +18,13 @@ jobs:
         with:
           components: clippy
       - name: Clippy (ctxir-core, ctxir-cli & ctxir-proxy)
-        run: cargo clippy -p ctxir-core -p ctxir-cli -p ctxir-proxy --all-targets -- -D warnings
+        run: |
+          cargo clippy -p ctxir-core -p ctxir-cli -p ctxir-proxy --all-targets -- -D warnings
+          cargo clippy -p ctxir-proxy --no-default-features --all-targets -- -D warnings
       - name: Test (ctxir-core, ctxir-cli & ctxir-proxy)
         run: |
           cargo test -p ctxir-core -p ctxir-proxy
+          cargo test -p ctxir-proxy --no-default-features
           cargo run -p ctxir-cli -- --help
           cargo run -p ctxir-proxy -- --help
 

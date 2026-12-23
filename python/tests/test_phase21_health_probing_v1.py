@@ -60,7 +60,7 @@ def _wait_until(predicate: Any, timeout_s: float = 3.0) -> bool:
 
 
 def test_active_health_probing_demotes_unhealthy_and_recovers() -> None:
-    assert ctxir.__version__ == "1.0.0"
+    assert ctxir.parse_version_tuple(ctxir.__version__) >= (1, 0, 0)
 
     r1_ok = [False]  # Starts returning HTTP 503 on /health!
     r2_ok = [True]
@@ -150,5 +150,5 @@ def test_env_health_flags_and_v1_production_classifier(monkeypatch: pytest.Monke
 
     root = Path(__file__).resolve().parents[2]
     pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "1.0.0"' in pyproject
+    assert f'version = "{ctxir.__version__}"' in pyproject
     assert "Development Status :: 5 - Production/Stable" in pyproject

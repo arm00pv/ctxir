@@ -2,6 +2,17 @@
 
 All notable changes to `ctxir` are documented in this file.
 
+## [1.1.0] - 2026-12-22
+
+Native `rustls` HTTPS upstream support and full HTTP/1.1 `Transfer-Encoding: chunked` JSON & SSE response decoding in the standalone Rust `ctxir-proxy` binary, plus automated live GHCR container image publishing (`ghcr.io/arm00pv/ctxir`).
+
+### Added
+- **Phase 22 — Native Rustls HTTPS Upstreams, Chunked Response Decoding & Live GHCR Publishing**:
+  - Added pure-Rust `rustls` + `webpki-roots` TLS 1.2/1.3 client support (gated behind default-enabled `tls` Cargo feature; `--no-default-features` keeps zero TLS crates for local-only HTTP builds) to `crates/ctxir-proxy`, allowing the standalone native Rust `ctxir-proxy` binary to forward directly to cloud HTTPS endpoints (`https://api.openai.com`, `https://api.anthropic.com`, `https://api.deepseek.com`, `https://openrouter.ai/api`) with SNI, HTTP/1.1 ALPN, and active HTTPS background health probing.
+  - Added full HTTP/1.1 `Transfer-Encoding: chunked` upstream response decoding in `ctxir-proxy` for both buffered JSON responses (`read_chunked_body_to_vec`) and incremental streaming SSE responses (`stream_chunked_sse`), plus `Accept-Encoding: identity` normalization.
+  - Exposed `"tls_enabled": true|false` in `GET /health` across both Rust and Python proxies and surfaced `+ TLS` in the `/ui` Web Dashboard header badge.
+  - Enabled automated GitHub Container Registry publishing (`ENABLE_GHCR_PUBLISH=true` -> `ghcr.io/arm00pv/ctxir:1.1.0` & `:latest`) and updated `deploy/docker-compose.yml` and `deploy/k8s-sidecar.yaml`.
+
 ## [1.0.0] - 2026-12-22
 
 Stable **1.0.0** production release of `ctxir` — Prefix-Cache-Safe Context IR, Multi-Provider Compiler, Zero-Dependency Rust BPE Tokenizer, Drop-In SDK Middleware, Native Rust & Python HTTP Proxies with Built-In `/ui` Dashboard, and Multi-Replica BLAKE3 Rendezvous (HRW) Affinity Routing with Active Background Health Probing.

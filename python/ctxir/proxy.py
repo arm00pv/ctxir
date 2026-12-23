@@ -511,6 +511,7 @@ def _build_handler_class(
                         "status": "ok",
                         "version": __version__,
                         "engine": "python-stdlib",
+                        "tls_enabled": True,
                         "upstream": config.upstream_base_url,
                         "upstreams": config.effective_upstreams(),
                         "replica_health": metrics.replica_health_snapshot(),

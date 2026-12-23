@@ -4,7 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Zero-dependency standalone native Rust HTTP prefix-cache reverse-proxy sidecar for ctxir"
+description = "Standalone native Rust HTTP/HTTPS (rustls) prefix-cache reverse-proxy sidecar for ctxir"
+
+[features]
+default = ["tls"]
+tls = ["dep:rustls", "dep:webpki-roots"]
 
 [[bin]]
 name = "ctxir-proxy"
@@ -13,3 +17,5 @@ path = "src/main.rs"
 [dependencies]
 ctxir-core = { path = "../ctxir-core" }
 serde_json.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+webpki-roots = { version = "1", optional = true }

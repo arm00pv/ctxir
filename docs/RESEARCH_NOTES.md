@@ -170,6 +170,7 @@ Below is the exact execution flow inside `AdaptiveSession.step()` verified live 
 | 14 | **Stale `_core.cp313-win_amd64.pyd` shadowed new `abi3` `_core.pyd` on editable upgrade** | CPython's importer prioritizes version-specific `.cp313-win_amd64.pyd` left over from pre-`abi3` `maturin develop` ahead of the universal `_core.pyd`. | Delete stale `python/ctxir/_core.cp*.pyd` (or `_core.cpython-*.so`) whenever migrating a local checkout to `abi3-py310`; verified the resulting single `cp310-abi3` binary loads cleanly on both Python 3.13.1 and Python 3.14.7. |
 | 15 | **GitHub hosted `macos-latest` arm64 capacity outage blocked `publish_release`** | Even a single `macos-latest` job in `release.yml` occasionally hits GitHub's 15m hosted macOS arm64 runner acquisition timeout, skipping `publish_release` even after Ubuntu, Windows, and sdist succeeded. | Decoupled macOS wheel building into `.github/workflows/macos-wheel.yml` (triggered on `release: [published]` or `workflow_dispatch`), so `release.yml` reliably builds Linux/Windows `cp310-abi3` + sdist and publishes the GitHub Release in <2m, and `macos-wheel.yml` attaches the macOS arm64 wheel independently. |
 | 16 | **Security audit of Rust & Python dependency floors (Phase 15)** | `serde_json <1.0.157` had `RUSTSEC-2026-0650` / `RUSTSEC-2026-0659` and `pyo3 <0.29` had `RUSTSEC-2025-0020` / `RUSTSEC-2026-0176` / `RUSTSEC-2026-0177`. | Raised `serde_json` floor to `"1.0.157"` and upgraded `pyo3` to `">=0.29, <0.31"` (resolving `0.30.1`, migrating `.downcast()` → `.cast()`), while keeping `blake3 = "1.5"`, `serde = "1.0"`, `thiserror = "2.0"`, and Python `>=3.10` (`abi3-py310`) backwards-compatible with all non-vulnerable releases. |
+| 17 | **Rustls `ring` deprecation, RFC-5280 self-signed cert check & chunked cloud responses (Phase 22)** | `rustls 0.23.49` deprecates `ClientConfig::builder()` and `ring::default_provider()` (favoring post-quantum `aws-lc-rs`, which needs CMake/NASM on Windows); `rustls-webpki` rejects `CA:TRUE` end-entity certs with `CaUsedAsEndEntity`; cloud HTTPS APIs frequently return `Transfer-Encoding: chunked` JSON & SSE. | Localized `#[allow(deprecated)]` in `tls_crypto_provider()` for portable zero-CMake builds (`ring 0.17.14`), generated a 2-cert RFC-5280 test CA (`CA:TRUE`) + leaf (`CA:FALSE`, valid `2020..2120` to avoid clock skew on CI runners) without pulling `rcgen` into `Cargo.lock`, and added `read_chunked_body_to_vec` / `stream_chunked_sse` in `ctxir-proxy`. |
 
 ---
 
@@ -198,7 +199,7 @@ cmd /c "`"C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxili
 
 ---
 
-## 6. Post-`v1.0.0` Optional Enhancements
-- Flip `ENABLE_PYPI_PUBLISH=true` & `ENABLE_GHCR_PUBLISH=true` in GitHub repo settings + publish `ctxir-core` / `ctxir-cli` / `ctxir-proxy` to `crates.io` when ready for registry distribution.
-- Optional native TLS (`rustls`) upstream feature flag on `ctxir-proxy` for direct `https://` forwarding from the standalone Rust binary without an HTTPS egress sidecar.
+## 6. Post-`v1.1.0` Optional Enhancements
+- Flip `ENABLE_PYPI_PUBLISH=true` (after registering PyPI Trusted Publisher on `pypi.org`) and/or publish `ctxir-core` / `ctxir-cli` / `ctxir-proxy` to `crates.io`.
+- Custom CA bundle (`--ca-cert` / `CTXIR_CA_CERT`) for enterprise internal-PKI HTTPS gateways in `ctxir-proxy`.
 - Kubernetes Helm chart wrapping `deploy/k8s-sidecar.yaml` and `deploy/grafana-dashboard.json`.

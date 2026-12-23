@@ -5,10 +5,10 @@ use std::time::Duration;
 use ctxir_proxy::{ProxyConfig, ProxyServer};
 
 fn usage() -> &'static str {
-    "ctxir-proxy — Zero-Dependency Native Rust Prefix-Cache Reverse-Proxy Sidecar
+    "ctxir-proxy — Native Rust HTTP/HTTPS (rustls) Prefix-Cache Reverse-Proxy Sidecar
 
 USAGE:
-  ctxir-proxy [--host <ip>] [--port <port>] [--upstream <http://host:port>]
+  ctxir-proxy [--host <ip>] [--port <port>] [--upstream <http(s)://host[:port]>]
               [--upstreams <url1,url2,...>] [--health-interval <secs>]
               [--health-path <path>] [--anthropic-ttl 5m|1h]
               [--strict-lint] [--no-extract-volatile]

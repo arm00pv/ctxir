@@ -1,9 +1,12 @@
-//! Standalone zero-dependency native Rust HTTP reverse-proxy sidecar (`ctxir-proxy`).
+//! Standalone native Rust HTTP/HTTPS reverse-proxy sidecar (`ctxir-proxy`).
 //!
-//! Built purely on `std::net::TcpListener` / `TcpStream` + `ctxir-core` + `serde_json`
-//! (zero external HTTP crate dependencies, ~5 MB RAM footprint, sub-millisecond overhead).
-//! Auto-heals `/v1/chat/completions`, `/v1/responses`, and `/v1/messages`, streams SSE
-//! responses incrementally, and exposes `/health`, `/metrics`, and `/metrics/prometheus`.
+//! Built on `std::net::TcpListener` / `TcpStream` + optional pure-Rust `rustls` TLS
+//! (`tls` feature, enabled by default) + `ctxir-core` + `serde_json` (zero external
+//! HTTP server/client frameworks, low RAM footprint, sub-millisecond overhead).
+//! Auto-heals `/v1/chat/completions`, `/v1/responses`, and `/v1/messages` over both
+//! plaintext HTTP (vLLM/Ollama/SGLang) and HTTPS (OpenAI/Anthropic/DeepSeek/OpenRouter),
+//! decodes HTTP/1.1 chunked JSON & SSE responses incrementally, and exposes `/ui`,
+//! `/health`, `/metrics`, and `/metrics/prometheus`.
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -12,6 +15,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
+
+#[cfg(feature = "tls")]
+use rustls::pki_types::ServerName;
+#[cfg(feature = "tls")]
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 
 use ctxir_core::{
     line_is_volatile, rank_replicas_hrw, CompileOptions, ContextFrame, PrefixCacheSimulator,
@@ -668,43 +676,273 @@ fn is_hop_by_hop(name: &str) -> bool {
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpstreamScheme {
+    Http,
+    #[cfg(feature = "tls")]
+    Https,
+}
+
 #[derive(Debug, Clone)]
 struct ParsedUpstream {
     raw_url: String,
+    scheme: UpstreamScheme,
     host_header: String,
+    #[cfg_attr(not(feature = "tls"), allow(dead_code))]
+    server_name: String,
     connect_addr: String,
     base_path: String,
 }
 
-fn parse_http_upstream(base_url: &str) -> Result<ParsedUpstream, String> {
+fn parse_upstream_url(base_url: &str) -> Result<ParsedUpstream, String> {
     let trimmed = base_url.trim().trim_end_matches('/');
-    let rest = if let Some(r) = trimmed.strip_prefix("http://") {
-        r
-    } else if trimmed.starts_with("https://") {
-        return Err(
-            "ctxir-proxy native binary forwards plaintext HTTP upstreams (e.g. vLLM/Ollama/SGLang/Envoy); use `ctxir proxy` (Python) for direct HTTPS upstreams".to_owned(),
-        );
+    let (scheme, default_port, rest) = if let Some(r) = trimmed.strip_prefix("http://") {
+        (UpstreamScheme::Http, 80u16, r)
+    } else if let Some(r) = trimmed.strip_prefix("https://") {
+        #[cfg(not(feature = "tls"))]
+        {
+            let _ = r;
+            return Err(
+                "ctxir-proxy was compiled without the `tls` feature; rebuild with `--features tls` (default) or use `ctxir proxy` for HTTPS upstreams"
+                    .to_owned(),
+            );
+        }
+        #[cfg(feature = "tls")]
+        {
+            (UpstreamScheme::Https, 443u16, r)
+        }
     } else {
-        trimmed
+        (UpstreamScheme::Http, 80u16, trimmed)
     };
 
     let (authority, base_path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], rest[idx..].to_owned()),
         None => (rest, String::new()),
     };
+    if authority.is_empty() {
+        return Err(format!("invalid upstream URL `{base_url}`: missing host"));
+    }
 
-    let connect_addr = if authority.contains(':') {
-        authority.to_owned()
+    let (server_name, connect_addr) = if authority.starts_with('[') {
+        let Some(end) = authority.find(']') else {
+            return Err(format!(
+                "invalid IPv6 upstream URL `{base_url}`: missing closing `]`"
+            ));
+        };
+        let host = authority[1..end].to_owned();
+        let after = &authority[end + 1..];
+        let addr = if after.starts_with(':') {
+            authority.to_owned()
+        } else {
+            format!("{authority}:{default_port}")
+        };
+        (host, addr)
+    } else if let Some((host, _port)) = authority.rsplit_once(':') {
+        (host.to_owned(), authority.to_owned())
     } else {
-        format!("{authority}:80")
+        (authority.to_owned(), format!("{authority}:{default_port}"))
     };
+
+    if server_name.is_empty() {
+        return Err(format!("invalid upstream URL `{base_url}`: empty host"));
+    }
 
     Ok(ParsedUpstream {
         raw_url: trimmed.to_owned(),
+        scheme,
         host_header: authority.to_owned(),
+        server_name,
         connect_addr,
         base_path,
     })
+}
+
+enum UpstreamStream {
+    Plain(TcpStream),
+    #[cfg(feature = "tls")]
+    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
+}
+
+impl Read for UpstreamStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            UpstreamStream::Plain(s) => s.read(buf),
+            #[cfg(feature = "tls")]
+            UpstreamStream::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for UpstreamStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            UpstreamStream::Plain(s) => s.write(buf),
+            #[cfg(feature = "tls")]
+            UpstreamStream::Tls(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            UpstreamStream::Plain(s) => s.flush(),
+            #[cfg(feature = "tls")]
+            UpstreamStream::Tls(s) => s.flush(),
+        }
+    }
+}
+
+#[cfg(feature = "tls")]
+#[allow(deprecated)]
+fn tls_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    // Use `ring` so standalone release builds compile cleanly across Linux, Windows MSVC,
+    // and macOS without requiring external CMake/NASM/OpenSSL toolchains.
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+#[cfg(feature = "tls")]
+fn build_default_tls_config() -> Result<Arc<ClientConfig>, String> {
+    let root_store = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let mut cfg = ClientConfig::builder_with_provider(tls_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("failed to initialize rustls protocol versions: {e}"))?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(cfg))
+}
+
+fn connect_upstream(
+    replica: &ParsedUpstream,
+    connect_timeout: Option<Duration>,
+    io_timeout: Duration,
+    #[cfg(feature = "tls")] tls_config: &Arc<ClientConfig>,
+) -> Result<UpstreamStream, String> {
+    let tcp = if let Some(ct) = connect_timeout {
+        let addrs: Vec<SocketAddr> = replica
+            .connect_addr
+            .to_socket_addrs()
+            .map_err(|e| format!("DNS resolution failed for {}: {e}", replica.connect_addr))?
+            .collect();
+        if addrs.is_empty() {
+            return Err(format!("no socket addresses for {}", replica.connect_addr));
+        }
+        let mut last_err = None;
+        let mut opened = None;
+        for addr in addrs {
+            match TcpStream::connect_timeout(&addr, ct) {
+                Ok(s) => {
+                    opened = Some(s);
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        match opened {
+            Some(s) => s,
+            None => {
+                return Err(format!(
+                    "TCP connect failed for {}: {}",
+                    replica.connect_addr,
+                    last_err
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "unknown error".to_owned())
+                ))
+            }
+        }
+    } else {
+        TcpStream::connect(&replica.connect_addr)
+            .map_err(|e| format!("TCP connect failed for {}: {e}", replica.connect_addr))?
+    };
+
+    let _ = tcp.set_read_timeout(Some(io_timeout));
+    let _ = tcp.set_write_timeout(Some(io_timeout));
+
+    match replica.scheme {
+        UpstreamScheme::Http => Ok(UpstreamStream::Plain(tcp)),
+        #[cfg(feature = "tls")]
+        UpstreamScheme::Https => {
+            let server_name = ServerName::try_from(replica.server_name.clone())
+                .map_err(|_| format!("invalid TLS server name `{}`", replica.server_name))?;
+            let conn = ClientConnection::new(Arc::clone(tls_config), server_name)
+                .map_err(|e| format!("TLS connection init failed: {e}"))?;
+            let mut tls = StreamOwned::new(conn, tcp);
+            tls.conn
+                .complete_io(&mut tls.sock)
+                .map_err(|e| format!("TLS handshake failed for {}: {e}", replica.raw_url))?;
+            Ok(UpstreamStream::Tls(Box::new(tls)))
+        }
+    }
+}
+
+fn read_chunked_body_to_vec(reader: &mut impl BufRead) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let mut size_line = String::new();
+        if reader.read_line(&mut size_line)? == 0 {
+            break;
+        }
+        let hex_part = size_line.trim().split(';').next().unwrap_or("0");
+        let chunk_size = usize::from_str_radix(hex_part, 16)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"))?;
+        if chunk_size == 0 {
+            // Drain optional trailing headers until blank line or EOF.
+            loop {
+                let mut trailer = String::new();
+                if reader.read_line(&mut trailer)? == 0 {
+                    break;
+                }
+                if trailer.trim_end_matches(&['\r', '\n'][..]).is_empty() {
+                    break;
+                }
+            }
+            break;
+        }
+        let start = out.len();
+        out.resize(start + chunk_size, 0);
+        reader.read_exact(&mut out[start..])?;
+        let mut crlf = String::new();
+        let _ = reader.read_line(&mut crlf);
+    }
+    Ok(out)
+}
+
+fn stream_chunked_sse(reader: &mut impl BufRead, client: &mut TcpStream) -> io::Result<()> {
+    let mut buf = [0u8; 8192];
+    loop {
+        let mut size_line = String::new();
+        if reader.read_line(&mut size_line)? == 0 {
+            break;
+        }
+        let hex_part = size_line.trim().split(';').next().unwrap_or("0");
+        let Ok(mut remaining) = usize::from_str_radix(hex_part, 16) else {
+            break;
+        };
+        if remaining == 0 {
+            loop {
+                let mut trailer = String::new();
+                if reader.read_line(&mut trailer)? == 0 {
+                    break;
+                }
+                if trailer.trim_end_matches(&['\r', '\n'][..]).is_empty() {
+                    break;
+                }
+            }
+            break;
+        }
+        while remaining > 0 {
+            let to_read = remaining.min(buf.len());
+            let n = reader.read(&mut buf[..to_read])?;
+            if n == 0 {
+                return Ok(());
+            }
+            client.write_all(&buf[..n])?;
+            client.flush()?;
+            remaining -= n;
+        }
+        let mut crlf = String::new();
+        let _ = reader.read_line(&mut crlf);
+    }
+    Ok(())
 }
 
 fn join_upstream_path(base_path: &str, req_path: &str) -> String {
@@ -726,32 +964,35 @@ fn join_upstream_path(base_path: &str, req_path: &str) -> String {
 struct SharedState {
     config: ProxyConfig,
     upstreams: Vec<ParsedUpstream>,
+    #[cfg(feature = "tls")]
+    tls_config: Arc<ClientConfig>,
     simulator: Mutex<PrefixCacheSimulator>,
     metrics: Mutex<ProxyMetrics>,
 }
 
-fn probe_upstream_once(replica: &ParsedUpstream, health_path: &str) -> bool {
+fn probe_upstream_once(
+    replica: &ParsedUpstream,
+    health_path: &str,
+    #[cfg(feature = "tls")] tls_config: &Arc<ClientConfig>,
+) -> bool {
     let probe_timeout = Duration::from_millis(500);
-    let mut addrs = match replica.connect_addr.to_socket_addrs() {
-        Ok(it) => it,
-        Err(_) => return false,
-    };
-    let Some(sock_addr) = addrs.next() else {
-        return false;
-    };
-    let mut stream = match TcpStream::connect_timeout(&sock_addr, probe_timeout) {
+    let io_timeout = Duration::from_secs(2);
+    let mut stream = match connect_upstream(
+        replica,
+        Some(probe_timeout),
+        io_timeout,
+        #[cfg(feature = "tls")]
+        tls_config,
+    ) {
         Ok(s) => s,
         Err(_) => return false,
     };
     if health_path.is_empty() {
         return true;
     }
-    let timeout = Duration::from_secs(2);
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
     let path = join_upstream_path(&replica.base_path, health_path);
     let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        "GET {path} HTTP/1.1\r\nHost: {}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
         replica.host_header
     );
     if stream.write_all(req.as_bytes()).is_err() || stream.flush().is_err() {
@@ -1043,6 +1284,7 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
             "status": "ok",
             "version": env!("CARGO_PKG_VERSION"),
             "engine": "rust-native",
+            "tls_enabled": cfg!(feature = "tls"),
             "upstream": state.config.upstream_base_url,
             "upstreams": replicas,
             "replica_health": health_map,
@@ -1238,10 +1480,16 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
         state.upstreams.iter().collect()
     };
 
-    let mut connected: Option<(TcpStream, &ParsedUpstream)> = None;
+    let mut connected: Option<(UpstreamStream, &ParsedUpstream)> = None;
     let mut last_err = String::new();
     for (attempt, replica) in candidate_order.iter().enumerate() {
-        match TcpStream::connect(&replica.connect_addr) {
+        match connect_upstream(
+            replica,
+            None,
+            timeout,
+            #[cfg(feature = "tls")]
+            &state.tls_config,
+        ) {
             Ok(s) => {
                 if attempt > 0 {
                     if let Ok(mut m) = state.metrics.lock() {
@@ -1293,12 +1541,9 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
         }
     }
 
-    let _ = upstream.set_read_timeout(Some(timeout));
-    let _ = upstream.set_write_timeout(Some(timeout));
-
     let upstream_path = join_upstream_path(&chosen_replica.base_path, &path);
     let mut req_head = format!(
-        "{method} {upstream_path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+        "{method} {upstream_path} HTTP/1.1\r\nHost: {}\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
         chosen_replica.host_header
     );
     if !outgoing_body.is_empty() || matches!(method.as_str(), "POST" | "PUT" | "PATCH") {
@@ -1348,6 +1593,7 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
 
     let mut up_headers: Vec<(String, String)> = Vec::new();
     let mut resp_is_sse = is_stream;
+    let mut resp_is_chunked = false;
     loop {
         let mut line = String::new();
         if up_reader.read_line(&mut line).unwrap_or(0) == 0 {
@@ -1364,6 +1610,10 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
                 && val.to_ascii_lowercase().contains("text/event-stream")
             {
                 resp_is_sse = true;
+            } else if key.eq_ignore_ascii_case("transfer-encoding")
+                && val.to_ascii_lowercase().contains("chunked")
+            {
+                resp_is_chunked = true;
             }
             if !is_hop_by_hop(&key) {
                 up_headers.push((key, val));
@@ -1383,22 +1633,31 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
         if client.write_all(resp_head.as_bytes()).is_err() {
             return;
         }
-        let mut line_buf = Vec::new();
-        loop {
-            line_buf.clear();
-            match up_reader.read_until(b'\n', &mut line_buf) {
-                Ok(0) => break,
-                Ok(_) => {
-                    if client.write_all(&line_buf).is_err() || client.flush().is_err() {
-                        break;
+        if resp_is_chunked {
+            let _ = stream_chunked_sse(&mut up_reader, &mut client);
+        } else {
+            let mut line_buf = Vec::new();
+            loop {
+                line_buf.clear();
+                match up_reader.read_until(b'\n', &mut line_buf) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if client.write_all(&line_buf).is_err() || client.flush().is_err() {
+                            break;
+                        }
                     }
+                    Err(_) => break,
                 }
-                Err(_) => break,
             }
         }
     } else {
-        let mut resp_body = Vec::new();
-        let _ = up_reader.read_to_end(&mut resp_body);
+        let resp_body = if resp_is_chunked {
+            read_chunked_body_to_vec(&mut up_reader).unwrap_or_default()
+        } else {
+            let mut buf = Vec::new();
+            let _ = up_reader.read_to_end(&mut buf);
+            buf
+        };
         let mut resp_head = format!("{}\r\n", status_line.trim_end_matches(&['\r', '\n'][..]));
         for (k, v) in &up_headers {
             resp_head.push_str(&format!("{k}: {v}\r\n"));
@@ -1425,10 +1684,31 @@ pub struct ProxyServer {
 
 impl ProxyServer {
     pub fn start(config: ProxyConfig) -> Result<Self, String> {
+        #[cfg(feature = "tls")]
+        let tls_config = build_default_tls_config()?;
+        Self::start_inner(
+            config,
+            #[cfg(feature = "tls")]
+            tls_config,
+        )
+    }
+
+    #[cfg(feature = "tls")]
+    pub fn start_with_tls_config(
+        config: ProxyConfig,
+        tls_config: Arc<ClientConfig>,
+    ) -> Result<Self, String> {
+        Self::start_inner(config, tls_config)
+    }
+
+    fn start_inner(
+        config: ProxyConfig,
+        #[cfg(feature = "tls")] tls_config: Arc<ClientConfig>,
+    ) -> Result<Self, String> {
         let raw_upstreams = config.effective_upstreams();
         let mut upstreams = Vec::with_capacity(raw_upstreams.len());
         for raw in &raw_upstreams {
-            upstreams.push(parse_http_upstream(raw)?);
+            upstreams.push(parse_upstream_url(raw)?);
         }
         let bind_addr = format!("{}:{}", config.host, config.port);
         let listener = TcpListener::bind(&bind_addr)
@@ -1447,6 +1727,8 @@ impl ProxyServer {
         let state = Arc::new(SharedState {
             config,
             upstreams,
+            #[cfg(feature = "tls")]
+            tls_config,
             simulator: Mutex::new(simulator),
             metrics: Mutex::new(metrics),
         });
@@ -1459,7 +1741,12 @@ impl ProxyServer {
             Some(thread::spawn(move || {
                 while !probe_stop.load(Ordering::Relaxed) {
                     for replica in &probe_state.upstreams {
-                        let ok = probe_upstream_once(replica, &probe_state.config.health_check_path);
+                        let ok = probe_upstream_once(
+                            replica,
+                            &probe_state.config.health_check_path,
+                            #[cfg(feature = "tls")]
+                            &probe_state.tls_config,
+                        );
                         if let Ok(mut m) = probe_state.metrics.lock() {
                             m.set_replica_health(&replica.raw_url, ok);
                         }
@@ -1832,6 +2119,301 @@ mod tests {
             "GET /metrics/prometheus HTTP/1.1\r\nHost: localhost\r\n\r\n",
         );
         assert!(prom2.contains("ctxir_proxy_failover_events_total 0"));
+        server.shutdown();
+    }
+
+    #[test]
+    fn parse_upstream_url_handles_http_https_and_ipv6() {
+        let http = parse_upstream_url("http://127.0.0.1:11434/v1/").unwrap();
+        assert_eq!(http.scheme, UpstreamScheme::Http);
+        assert_eq!(http.server_name, "127.0.0.1");
+        assert_eq!(http.connect_addr, "127.0.0.1:11434");
+        assert_eq!(http.base_path, "/v1");
+
+        let v6 = parse_upstream_url("http://[::1]:8080/api").unwrap();
+        assert_eq!(v6.server_name, "::1");
+        assert_eq!(v6.connect_addr, "[::1]:8080");
+        assert_eq!(v6.base_path, "/api");
+
+        #[cfg(feature = "tls")]
+        {
+            let https = parse_upstream_url("https://api.openai.com/v1").unwrap();
+            assert_eq!(https.scheme, UpstreamScheme::Https);
+            assert_eq!(https.server_name, "api.openai.com");
+            assert_eq!(https.connect_addr, "api.openai.com:443");
+            assert_eq!(https.host_header, "api.openai.com");
+            assert_eq!(https.base_path, "/v1");
+
+            let https_v6 = parse_upstream_url("https://[::1]/v1").unwrap();
+            assert_eq!(https_v6.server_name, "::1");
+            assert_eq!(https_v6.connect_addr, "[::1]:443");
+        }
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn rust_proxy_forwards_https_tls_chunked_json_and_sse_and_probes_health() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use rustls::{ServerConfig, ServerConnection};
+
+        // Test-only RFC-5280 Root CA + leaf cert (SAN: 127.0.0.1, localhost; valid 2020..2120).
+        const TEST_CA_DER: &[u8] = &[
+            0x30, 0x82, 0x01, 0x62, 0x30, 0x82, 0x01, 0x09, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02,
+            0x01, 0x01, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02,
+            0x30, 0x18, 0x31, 0x16, 0x30, 0x14, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x0d, 0x63,
+            0x74, 0x78, 0x69, 0x72, 0x2d, 0x74, 0x65, 0x73, 0x74, 0x2d, 0x63, 0x61, 0x30, 0x20,
+            0x17, 0x0d, 0x32, 0x30, 0x30, 0x31, 0x30, 0x31, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30,
+            0x5a, 0x18, 0x0f, 0x32, 0x31, 0x32, 0x30, 0x30, 0x31, 0x30, 0x31, 0x30, 0x30, 0x30,
+            0x30, 0x30, 0x30, 0x5a, 0x30, 0x18, 0x31, 0x16, 0x30, 0x14, 0x06, 0x03, 0x55, 0x04,
+            0x03, 0x0c, 0x0d, 0x63, 0x74, 0x78, 0x69, 0x72, 0x2d, 0x74, 0x65, 0x73, 0x74, 0x2d,
+            0x63, 0x61, 0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02,
+            0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+            0x04, 0xb9, 0x44, 0x2a, 0x3f, 0xe4, 0x50, 0x08, 0xf2, 0xb6, 0xfd, 0xd2, 0x8f, 0x56,
+            0xcf, 0x9b, 0x5b, 0x17, 0xd9, 0x5d, 0xb0, 0x17, 0x78, 0x5a, 0x9a, 0x83, 0xb2, 0x34,
+            0xc1, 0x77, 0x85, 0xf7, 0x97, 0x60, 0xe2, 0x93, 0xb2, 0x4b, 0x58, 0xbf, 0xdb, 0x5b,
+            0xd4, 0x76, 0xe0, 0x0e, 0xd8, 0xa8, 0x31, 0xba, 0x32, 0xba, 0x12, 0x56, 0x0b, 0x1a,
+            0xe1, 0x4d, 0x3a, 0xd1, 0x1c, 0xfa, 0xa0, 0x49, 0x7e, 0xa3, 0x42, 0x30, 0x40, 0x30,
+            0x0f, 0x06, 0x03, 0x55, 0x1d, 0x13, 0x01, 0x01, 0xff, 0x04, 0x05, 0x30, 0x03, 0x01,
+            0x01, 0xff, 0x30, 0x0e, 0x06, 0x03, 0x55, 0x1d, 0x0f, 0x01, 0x01, 0xff, 0x04, 0x04,
+            0x03, 0x02, 0x01, 0x06, 0x30, 0x1d, 0x06, 0x03, 0x55, 0x1d, 0x0e, 0x04, 0x16, 0x04,
+            0x14, 0x82, 0x2c, 0x4b, 0x20, 0x7f, 0x43, 0xdd, 0xd0, 0x0c, 0xe6, 0xff, 0x16, 0x4e,
+            0xc9, 0x12, 0x9b, 0xe8, 0xcf, 0xcf, 0x70, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48,
+            0xce, 0x3d, 0x04, 0x03, 0x02, 0x03, 0x47, 0x00, 0x30, 0x44, 0x02, 0x20, 0x6b, 0x5e,
+            0xbe, 0xac, 0x99, 0xb3, 0x41, 0x7b, 0xf0, 0xd2, 0xea, 0x4f, 0x36, 0x91, 0x05, 0x82,
+            0xc0, 0xfe, 0x39, 0xa3, 0x93, 0x28, 0x9b, 0xf2, 0xd3, 0x4f, 0x9e, 0x63, 0x8b, 0x84,
+            0xb6, 0xcb, 0x02, 0x20, 0x1e, 0xbe, 0x5b, 0xa8, 0xef, 0xf7, 0x53, 0x3b, 0xb4, 0xe9,
+            0xcf, 0x94, 0xeb, 0x01, 0x20, 0xbc, 0x07, 0xcd, 0x57, 0x3a, 0x84, 0x0c, 0x98, 0xdc,
+            0xfb, 0xd1, 0x8e, 0x89, 0x6d, 0xff, 0x90, 0xc1,
+        ];
+        const TEST_LEAF_CERT_DER: &[u8] = &[
+            0x30, 0x82, 0x01, 0xb0, 0x30, 0x82, 0x01, 0x56, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02,
+            0x01, 0x02, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02,
+            0x30, 0x18, 0x31, 0x16, 0x30, 0x14, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x0d, 0x63,
+            0x74, 0x78, 0x69, 0x72, 0x2d, 0x74, 0x65, 0x73, 0x74, 0x2d, 0x63, 0x61, 0x30, 0x20,
+            0x17, 0x0d, 0x32, 0x30, 0x30, 0x31, 0x30, 0x31, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30,
+            0x5a, 0x18, 0x0f, 0x32, 0x31, 0x32, 0x30, 0x30, 0x31, 0x30, 0x31, 0x30, 0x30, 0x30,
+            0x30, 0x30, 0x30, 0x5a, 0x30, 0x14, 0x31, 0x12, 0x30, 0x10, 0x06, 0x03, 0x55, 0x04,
+            0x03, 0x0c, 0x09, 0x6c, 0x6f, 0x63, 0x61, 0x6c, 0x68, 0x6f, 0x73, 0x74, 0x30, 0x59,
+            0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
+            0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04, 0x20, 0xd0, 0x38,
+            0x31, 0xaa, 0xe7, 0xc6, 0xd0, 0xad, 0x86, 0xd7, 0x35, 0xdd, 0x0a, 0xc4, 0xe0, 0x43,
+            0x80, 0xd7, 0x53, 0xc7, 0x45, 0x53, 0x13, 0x31, 0x4f, 0x35, 0x8a, 0xaa, 0xc2, 0x8a,
+            0x55, 0x0b, 0x66, 0x31, 0xd0, 0x3d, 0xb2, 0x26, 0x93, 0x30, 0x3a, 0x48, 0x96, 0xe5,
+            0xfa, 0xe1, 0x7d, 0x10, 0x56, 0x7b, 0x99, 0x84, 0x10, 0x68, 0x05, 0x8d, 0xc1, 0x71,
+            0x57, 0x2b, 0xb4, 0x99, 0x56, 0xa3, 0x81, 0x92, 0x30, 0x81, 0x8f, 0x30, 0x1a, 0x06,
+            0x03, 0x55, 0x1d, 0x11, 0x04, 0x13, 0x30, 0x11, 0x87, 0x04, 0x7f, 0x00, 0x00, 0x01,
+            0x82, 0x09, 0x6c, 0x6f, 0x63, 0x61, 0x6c, 0x68, 0x6f, 0x73, 0x74, 0x30, 0x0c, 0x06,
+            0x03, 0x55, 0x1d, 0x13, 0x01, 0x01, 0xff, 0x04, 0x02, 0x30, 0x00, 0x30, 0x0e, 0x06,
+            0x03, 0x55, 0x1d, 0x0f, 0x01, 0x01, 0xff, 0x04, 0x04, 0x03, 0x02, 0x07, 0x80, 0x30,
+            0x13, 0x06, 0x03, 0x55, 0x1d, 0x25, 0x04, 0x0c, 0x30, 0x0a, 0x06, 0x08, 0x2b, 0x06,
+            0x01, 0x05, 0x05, 0x07, 0x03, 0x01, 0x30, 0x1d, 0x06, 0x03, 0x55, 0x1d, 0x0e, 0x04,
+            0x16, 0x04, 0x14, 0xb3, 0x79, 0xff, 0x40, 0x8d, 0x17, 0xc4, 0x2f, 0x65, 0x4b, 0x4a,
+            0x82, 0x2f, 0x69, 0xb8, 0x26, 0x98, 0x77, 0xd8, 0x82, 0x30, 0x1f, 0x06, 0x03, 0x55,
+            0x1d, 0x23, 0x04, 0x18, 0x30, 0x16, 0x80, 0x14, 0x82, 0x2c, 0x4b, 0x20, 0x7f, 0x43,
+            0xdd, 0xd0, 0x0c, 0xe6, 0xff, 0x16, 0x4e, 0xc9, 0x12, 0x9b, 0xe8, 0xcf, 0xcf, 0x70,
+            0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x03, 0x48,
+            0x00, 0x30, 0x45, 0x02, 0x21, 0x00, 0xfa, 0x4c, 0xe7, 0x22, 0x02, 0xc7, 0xc4, 0x4f,
+            0x2c, 0xfb, 0xe6, 0x99, 0x07, 0xad, 0xd5, 0x64, 0x34, 0xf0, 0xbb, 0x74, 0x0e, 0xb1,
+            0xb9, 0xac, 0x93, 0xf6, 0xb4, 0xfc, 0x9e, 0xfa, 0xa7, 0x9f, 0x02, 0x20, 0x12, 0x46,
+            0x32, 0x1b, 0x4f, 0xec, 0x96, 0xa3, 0xac, 0x1d, 0xa3, 0x54, 0x50, 0xcc, 0x46, 0x89,
+            0x5c, 0x71, 0x0a, 0xcc, 0xfd, 0x3f, 0xd8, 0x47, 0x5f, 0xec, 0x54, 0xe5, 0xda, 0xb5,
+            0x85, 0x5f,
+        ];
+        const TEST_LEAF_KEY_DER: &[u8] = &[
+            0x30, 0x81, 0x87, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce,
+            0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x04,
+            0x6d, 0x30, 0x6b, 0x02, 0x01, 0x01, 0x04, 0x20, 0x68, 0x42, 0xca, 0xd9, 0x35, 0x12,
+            0xcf, 0xea, 0x28, 0x93, 0xa4, 0xf6, 0x18, 0x5c, 0x59, 0xa9, 0x62, 0x68, 0xe5, 0xa4,
+            0xb0, 0xe1, 0xd4, 0x6d, 0x4c, 0x23, 0x63, 0x2e, 0x19, 0xca, 0x3f, 0xa5, 0xa1, 0x44,
+            0x03, 0x42, 0x00, 0x04, 0x20, 0xd0, 0x38, 0x31, 0xaa, 0xe7, 0xc6, 0xd0, 0xad, 0x86,
+            0xd7, 0x35, 0xdd, 0x0a, 0xc4, 0xe0, 0x43, 0x80, 0xd7, 0x53, 0xc7, 0x45, 0x53, 0x13,
+            0x31, 0x4f, 0x35, 0x8a, 0xaa, 0xc2, 0x8a, 0x55, 0x0b, 0x66, 0x31, 0xd0, 0x3d, 0xb2,
+            0x26, 0x93, 0x30, 0x3a, 0x48, 0x96, 0xe5, 0xfa, 0xe1, 0x7d, 0x10, 0x56, 0x7b, 0x99,
+            0x84, 0x10, 0x68, 0x05, 0x8d, 0xc1, 0x71, 0x57, 0x2b, 0xb4, 0x99, 0x56,
+        ];
+
+        let provider = tls_crypto_provider();
+        let ca_cert = CertificateDer::from(TEST_CA_DER.to_vec());
+        let leaf_cert = CertificateDer::from(TEST_LEAF_CERT_DER.to_vec());
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(TEST_LEAF_KEY_DER.to_vec()));
+        let server_cfg = Arc::new(
+            ServerConfig::builder_with_provider(Arc::clone(&provider))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![leaf_cert, ca_cert.clone()], key)
+                .unwrap(),
+        );
+
+        let mut root_store = RootCertStore::empty();
+        root_store.add(ca_cert).unwrap();
+        let mut client_cfg = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+        client_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let client_cfg = Arc::new(client_cfg);
+
+        // Start a real local HTTPS upstream returning Transfer-Encoding: chunked responses.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tls_addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen_clone = Arc::clone(&seen);
+        let srv_cfg_clone = Arc::clone(&server_cfg);
+
+        thread::spawn(move || {
+            for tcp in listener.incoming().flatten() {
+                let sc = Arc::clone(&srv_cfg_clone);
+                let seen_req = Arc::clone(&seen_clone);
+                thread::spawn(move || {
+                    let Ok(conn) = ServerConnection::new(sc) else {
+                        return;
+                    };
+                    let mut tls = StreamOwned::new(conn, tcp);
+                    let mut reader = BufReader::new(&mut tls);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut content_len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+                        if trimmed.is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = trimmed.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    let mut body = vec![0u8; content_len];
+                    if content_len > 0 && reader.read_exact(&mut body).is_err() {
+                        return;
+                    }
+                    drop(reader);
+
+                    if req_line.starts_with("GET /health") {
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+                        let _ = tls.write_all(resp.as_bytes());
+                        let _ = tls.flush();
+                        return;
+                    }
+
+                    let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let is_stream = parsed
+                        .get("stream")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    seen_req.lock().unwrap().push(parsed);
+
+                    if is_stream {
+                        let c1 = "data: {\"delta\":\"tls-hi\"}\n\n";
+                        let c2 = "data: [DONE]\n\n";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                            c1.len(),
+                            c1,
+                            c2.len(),
+                            c2
+                        );
+                        let _ = tls.write_all(resp.as_bytes());
+                    } else {
+                        let p1 = "{\"tls\":";
+                        let p2 = "true,\"ok\":1}";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                            p1.len(),
+                            p1,
+                            p2.len(),
+                            p2
+                        );
+                        let _ = tls.write_all(resp.as_bytes());
+                    }
+                    let _ = tls.flush();
+                });
+            }
+        });
+
+        let https_url = format!("https://{tls_addr}");
+        let cfg = ProxyConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            upstream_base_url: https_url.clone(),
+            health_check_interval_ms: 50,
+            health_check_path: "/health".to_owned(),
+            ..ProxyConfig::default()
+        };
+        let mut server = ProxyServer::start_with_tls_config(cfg, client_cfg).unwrap();
+        let addr = server.addr();
+
+        // 1. Health reports tls_enabled=true and healthy HTTPS upstream.
+        let health = http_request(addr, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(health.contains("\"tls_enabled\":true"));
+        assert!(health.contains(&format!("\"{https_url}\":true")));
+
+        // 2. Chunked JSON over HTTPS is healed and cleanly de-chunked.
+        let req_body = json!({
+            "model": "gpt-4o",
+            "messages": [
+                {"role": "system", "content": "Cloud TLS rules.\nrequest_id: req-tls-1"},
+                {"role": "user", "content": "Hello over TLS"}
+            ]
+        })
+        .to_string();
+        let req1 = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            req_body.len(),
+            req_body
+        );
+        let resp1 = http_request(addr, &req1);
+        assert!(resp1.contains("200 OK"), "unexpected resp1: {resp1}");
+        assert!(resp1.contains("X-Ctxir-Auto-Healed: true"));
+        let (_, json_body) = resp1.split_once("\r\n\r\n").unwrap();
+        let decoded: Value = serde_json::from_str(json_body).expect("de-chunked valid JSON");
+        assert_eq!(decoded["tls"], true);
+        assert_eq!(decoded["ok"], 1);
+        assert!(!seen.lock().unwrap()[0]["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("req-tls-1"));
+
+        // 3. Chunked SSE over HTTPS streams decoded events without hex chunk framing.
+        let sse_body = json!({
+            "model": "gpt-4o",
+            "stream": true,
+            "messages": [
+                {"role": "system", "content": "Cloud TLS rules.\nrequest_id: req-tls-2"},
+                {"role": "user", "content": "Stream over TLS"}
+            ]
+        })
+        .to_string();
+        let req2 = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            sse_body.len(),
+            sse_body
+        );
+        let resp2 = http_request(addr, &req2);
+        assert!(resp2.contains("200 OK"));
+        let (_, sse_payload) = resp2.split_once("\r\n\r\n").unwrap();
+        assert_eq!(sse_payload, "data: {\"delta\":\"tls-hi\"}\n\ndata: [DONE]\n\n");
+
+        // 4. Active HTTPS health probe keeps replica healthy in Prometheus metrics.
+        thread::sleep(Duration::from_millis(120));
+        let prom = http_request(
+            addr,
+            "GET /metrics/prometheus HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert!(prom.contains(&format!(
+            "ctxir_proxy_replica_healthy{{replica=\"{https_url}\"}} 1"
+        )));
+        assert!(prom.contains("ctxir_proxy_healed_requests_total 2"));
+
         server.shutdown();
     }
 }

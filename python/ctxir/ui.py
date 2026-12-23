@@ -151,7 +151,8 @@ _EMBEDDED_DASHBOARD_HTML = r"""<!doctype html>
         const h = await (await fetch("/health")).json();
         currentVersion = h.version || "0.0.0";
         document.getElementById("version-badge").textContent = "v" + currentVersion;
-        document.getElementById("engine-badge").textContent = h.engine || "python-stdlib";
+        const eng = h.engine || "python-stdlib";
+        document.getElementById("engine-badge").textContent = h.tls_enabled ? (eng + " + TLS") : eng;
         document.getElementById("upstream-text").textContent = "upstream: " + (h.upstream || "—");
       } catch (_) {}
     }
