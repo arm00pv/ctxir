@@ -1,0 +1,120 @@
+export type FetchLike = (
+  input: string | URL | Request,
+  init?: RequestInit,
+) => Promise<Response>;
+
+export interface CtxirClientOptions {
+  /** Base URL of the running `ctxir proxy` or `ctxir-proxy` instance (default: `http://127.0.0.1:8787`). */
+  baseUrl?: string;
+  /** Optional inbound proxy authentication key (`X-Ctxir-Api-Key`). */
+  proxyApiKey?: string;
+  /** Optional tenant identifier (`X-Ctxir-Tenant`) for rate limiting and daily token metering. */
+  tenant?: string;
+  /** Optional upstream LLM provider bearer token (`Authorization: Bearer ...`). */
+  upstreamApiKey?: string;
+  /** Optional custom `fetch` implementation (defaults to `globalThis.fetch`). */
+  fetch?: FetchLike;
+}
+
+export interface HealthResponse {
+  status: "ok";
+  version: string;
+  engine: "rust-native" | "python-stdlib" | string;
+  tls_enabled: boolean;
+  custom_ca_loaded?: boolean;
+  otlp_enabled?: boolean;
+  proxy_auth_enabled?: boolean;
+  cors_enabled?: boolean;
+  rate_limit_rpm?: number;
+  tenant_daily_tokens?: number;
+  upstream: string;
+  upstreams: string[];
+  replica_health: Record<string, boolean>;
+}
+
+export interface RecentEvent {
+  protocol: string;
+  path: string;
+  replica?: string;
+  auto_healed: boolean;
+  extracted_count: number;
+  stable_prefix_hash: string | null;
+  simulated_cache_hit_ratio: number;
+}
+
+export interface MetricsSnapshot {
+  requests_total: number;
+  healed_requests: number;
+  passthrough_requests: number;
+  error_requests: number;
+  volatile_lines_extracted: number;
+  failover_events: number;
+  rate_limited_requests?: number;
+  unauthorized_requests?: number;
+  quota_exceeded_requests?: number;
+  otlp_spans_exported?: number;
+  otlp_export_errors?: number;
+  avg_simulated_cache_hit_ratio: number;
+  unique_stable_prefixes: number;
+  requests_by_protocol: Record<string, number>;
+  requests_by_replica: Record<string, number>;
+  replica_health: Record<string, boolean>;
+  tenant_tokens_today?: Record<string, number>;
+  last_stable_prefix_hash: string | null;
+  recent_events: RecentEvent[];
+}
+
+export type InspectRoutePath =
+  | "/v1/chat/completions"
+  | "/v1/responses"
+  | "/v1/messages";
+
+export interface InspectResponse {
+  path: string;
+  provider: string;
+  auto_healed: boolean;
+  extracted_volatile_lines: string[];
+  stable_prefix_hash: string | null;
+  extra_upstream_headers: Record<string, string>;
+  healed_payload: Record<string, unknown>;
+}
+
+export interface RateLimitMeta {
+  limit: number;
+  remaining: number;
+}
+
+export interface TenantQuotaMeta {
+  used: number;
+  remaining: number;
+  limit: number;
+}
+
+export interface CtxirResponseMeta {
+  autoHealed: boolean;
+  extractedCount: number;
+  stablePrefixHash: string | null;
+  affinityKey: string | null;
+  targetReplica: string | null;
+  simCacheHit: number | null;
+  rateLimit: RateLimitMeta | null;
+  tenantQuota: TenantQuotaMeta | null;
+}
+
+export interface RequestCallOptions {
+  tenant?: string;
+  headers?: Record<string, string>;
+  signal?: AbortSignal;
+}
+
+export interface ProxyCallResult<T = Record<string, unknown>> {
+  status: number;
+  data: T;
+  meta: CtxirResponseMeta;
+  headers: Headers;
+}
+
+export interface SdkFetchOptions {
+  tenant?: string;
+  onMeta?: (meta: CtxirResponseMeta, response: Response) => void;
+}

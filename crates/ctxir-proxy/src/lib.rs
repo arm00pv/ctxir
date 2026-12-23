@@ -31,7 +31,11 @@ use serde_json::{json, Map, Value};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
+const OPENAPI_JSON: &str = include_str!("openapi.json");
 const DASHBOARD_CSP: &str = "default-src 'self' 'unsafe-inline'; connect-src 'self' https://api.github.com; frame-ancestors 'none'";
+const CORS_ALLOW_METHODS: &str = "GET, POST, PUT, DELETE, OPTIONS";
+const CORS_ALLOW_HEADERS: &str = "Authorization, Content-Type, X-Ctxir-Api-Key, X-Ctxir-Tenant, X-Tenant-Id, x-api-key, anthropic-version, anthropic-beta";
+const CORS_EXPOSE_HEADERS: &str = "X-Ctxir-Auto-Healed, X-Ctxir-Extracted-Count, X-Ctxir-Stable-Prefix-Hash, X-Ctxir-Affinity-Key, X-Ctxir-Target-Replica, X-Ctxir-Sim-Cache-Hit, X-RateLimit-Limit, X-RateLimit-Remaining, X-Ctxir-Tenant-Tokens-Used, X-Ctxir-Tenant-Tokens-Remaining, X-Ctxir-Tenant-Tokens-Limit, Retry-After";
 
 #[derive(Debug, Clone)]
 pub struct ProxyConfig {
@@ -68,6 +72,8 @@ pub struct ProxyConfig {
     pub proxy_api_key: Option<String>,
     /// Optional per-tenant rolling UTC-day input token quota (`0` disables quota enforcement).
     pub tenant_daily_tokens: u64,
+    /// Optional CORS `Access-Control-Allow-Origin` header for browser/IDE extensions (`None` disables CORS).
+    pub cors_allow_origin: Option<String>,
 }
 
 impl Default for ProxyConfig {
@@ -94,6 +100,7 @@ impl Default for ProxyConfig {
             rate_limit_burst: 0,
             proxy_api_key: None,
             tenant_daily_tokens: 0,
+            cors_allow_origin: None,
         }
     }
 }
@@ -233,6 +240,12 @@ impl ProxyConfig {
         if let Ok(v) = std::env::var("CTXIR_TENANT_DAILY_TOKENS") {
             if let Ok(cap) = v.trim().parse::<u64>() {
                 cfg.tenant_daily_tokens = cap;
+            }
+        }
+        if let Ok(v) = std::env::var("CTXIR_CORS_ORIGIN") {
+            let trimmed: String = v.trim().chars().filter(|c| *c != '\r' && *c != '\n').collect();
+            if !trimmed.is_empty() {
+                cfg.cors_allow_origin = Some(trimmed);
             }
         }
         cfg
@@ -1681,6 +1694,35 @@ fn read_http_request(
     }))
 }
 
+fn cors_headers_for(origin: Option<&str>, is_preflight: bool) -> Vec<(String, String)> {
+    let Some(orig) = origin else {
+        return Vec::new();
+    };
+    let clean: String = orig.trim().chars().filter(|c| *c != '\r' && *c != '\n').collect();
+    if clean.is_empty() {
+        return Vec::new();
+    }
+    let mut hdrs = vec![
+        ("Access-Control-Allow-Origin".to_owned(), clean),
+        (
+            "Access-Control-Expose-Headers".to_owned(),
+            CORS_EXPOSE_HEADERS.to_owned(),
+        ),
+    ];
+    if is_preflight {
+        hdrs.push((
+            "Access-Control-Allow-Methods".to_owned(),
+            CORS_ALLOW_METHODS.to_owned(),
+        ));
+        hdrs.push((
+            "Access-Control-Allow-Headers".to_owned(),
+            CORS_ALLOW_HEADERS.to_owned(),
+        ));
+        hdrs.push(("Access-Control-Max-Age".to_owned(), "600".to_owned()));
+    }
+    hdrs
+}
+
 fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
     let req_start_ns = unix_time_nanos();
     let timeout = Duration::from_secs(state.config.timeout_secs);
@@ -1713,6 +1755,33 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
         };
 
     let clean_path = path.split('?').next().unwrap_or(&path);
+    let cors_origin = state.config.cors_allow_origin.as_deref();
+    if method == "OPTIONS" && cors_origin.is_some() {
+        let preflight = cors_headers_for(cors_origin, true);
+        let _ = write_simple_response(
+            &mut client,
+            204,
+            "No Content",
+            "text/plain",
+            &preflight,
+            b"",
+        );
+        return;
+    }
+
+    if method == "GET" && clean_path == "/openapi.json" {
+        let hdrs = cors_headers_for(cors_origin, false);
+        let _ = write_simple_response(
+            &mut client,
+            200,
+            "OK",
+            "application/json",
+            &hdrs,
+            OPENAPI_JSON.as_bytes(),
+        );
+        return;
+    }
+
     if method == "GET" && (clean_path == "/" || clean_path == "/ui") {
         let ui_headers = vec![
             ("Content-Security-Policy".to_owned(), DASHBOARD_CSP.to_owned()),
@@ -1803,12 +1872,13 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
                     "healed_payload": outcome.body,
                 })
                 .to_string();
+                let resp_hdrs = cors_headers_for(cors_origin, false);
                 let _ = write_simple_response(
                     &mut client,
                     200,
                     "OK",
                     "application/json",
-                    &[],
+                    &resp_hdrs,
                     resp.as_bytes(),
                 );
             }
@@ -1853,6 +1923,7 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
             "custom_ca_loaded": state.custom_ca_loaded,
             "otlp_enabled": state.otlp_enabled,
             "proxy_auth_enabled": state.config.proxy_api_key.is_some(),
+            "cors_enabled": cors_origin.is_some(),
             "rate_limit_rpm": state.config.rate_limit_rpm,
             "tenant_daily_tokens": state.config.tenant_daily_tokens,
             "upstream": state.config.upstream_base_url,
@@ -1860,12 +1931,13 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
             "replica_health": health_map,
         })
         .to_string();
+        let resp_hdrs = cors_headers_for(cors_origin, false);
         let _ = write_simple_response(
             &mut client,
             200,
             "OK",
             "application/json",
-            &[],
+            &resp_hdrs,
             body.as_bytes(),
         );
         return;
@@ -1877,12 +1949,13 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
             .lock()
             .map(|m| m.snapshot_json().to_string())
             .unwrap_or_else(|_| "{}".to_owned());
+        let resp_hdrs = cors_headers_for(cors_origin, false);
         let _ = write_simple_response(
             &mut client,
             200,
             "OK",
             "application/json",
-            &[],
+            &resp_hdrs,
             body.as_bytes(),
         );
         return;
@@ -1934,7 +2007,7 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
         .collect();
     let tenant_key = extract_tenant_key(&forward_headers);
     let mut outgoing_body = raw_body;
-    let mut ctxir_resp_headers: Vec<(String, String)> = Vec::new();
+    let mut ctxir_resp_headers: Vec<(String, String)> = cors_headers_for(cors_origin, false);
     let mut is_stream = false;
     let mut healed_meta: Option<(&'static str, String, usize, f64, Option<String>)> = None;
     let mut affinity_key: Option<String> = None;
@@ -3591,6 +3664,45 @@ mod tests {
         assert!(prom.contains("ctxir_proxy_tenant_tokens_today{tenant=\"acme\"}"));
         assert!(prom.contains("ctxir_proxy_tenant_tokens_today{tenant=\"globex\"}"));
         assert!(!prom.contains("proxy-master-secret-99"));
+        server.shutdown();
+    }
+
+    #[test]
+    fn rust_proxy_serves_openapi_spec_and_optional_cors() {
+        let (up_addr, _seen) = start_stub_upstream();
+        let cfg = ProxyConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            upstream_base_url: format!("http://{up_addr}"),
+            cors_allow_origin: Some("https://app.example.com".to_owned()),
+            ..ProxyConfig::default()
+        };
+        let mut server = ProxyServer::start(cfg).unwrap();
+        let addr = server.addr();
+
+        // 1. GET /openapi.json returns valid OpenAPI 3.1.0 with CORS headers
+        let spec_resp = http_request(addr, "GET /openapi.json HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(spec_resp.contains("200 OK"));
+        assert!(spec_resp.contains("Access-Control-Allow-Origin: https://app.example.com"));
+        let (_, spec_body) = spec_resp.split_once("\r\n\r\n").unwrap();
+        let spec: Value = serde_json::from_str(spec_body).expect("valid OpenAPI JSON");
+        assert_eq!(spec["openapi"], "3.1.0");
+        assert!(spec["paths"]["/v1/chat/completions"].is_object());
+        assert!(spec["paths"]["/ui/inspect"].is_object());
+
+        // 2. OPTIONS preflight returns 204 No Content with full CORS headers
+        let opt_resp = http_request(
+            addr,
+            "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nOrigin: https://app.example.com\r\n\r\n",
+        );
+        assert!(opt_resp.contains("204 No Content"), "got: {opt_resp}");
+        assert!(opt_resp.contains("Access-Control-Allow-Origin: https://app.example.com"));
+        assert!(opt_resp.contains("Access-Control-Allow-Headers:"));
+        assert!(opt_resp.contains("X-Ctxir-Api-Key"));
+
+        // 3. /health reports cors_enabled: true
+        let health = http_request(addr, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(health.contains("\"cors_enabled\":true"));
         server.shutdown();
     }
 }

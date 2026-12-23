@@ -19,7 +19,7 @@ from ctxir import CtxirProxyServer, ProxyConfig
 def test_python_proxy_inbound_auth_dual_headers_and_daily_tenant_quota(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    assert ctxir.__version__ == "1.5.0"
+    assert ctxir.parse_version_tuple(ctxir.__version__) >= (1, 5, 0)
 
     upstream_headers_seen: list[dict[str, str]] = []
 

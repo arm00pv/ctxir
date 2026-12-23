@@ -1,0 +1,366 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "ctxir Prefix-Cache Reverse Proxy API",
+    "version": "1.6.0",
+    "summary": "Prefix-cache-safe LLM reverse proxy, multi-replica HRW affinity router, and multi-tenant gateway",
+    "description": "Language-agnostic HTTP/HTTPS reverse proxy that automatically heals cache-busting volatile metadata out of system prompts, canonicalizes tool/MCP schemas, routes multi-turn sessions via BLAKE3 Rendezvous (HRW) hashing, and enforces per-tenant auth, rate limits, and daily token quotas.",
+    "license": {
+      "name": "Apache-2.0",
+      "url": "https://www.apache.org/licenses/LICENSE-2.0.html"
+    }
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:8787",
+      "description": "Default local ctxir proxy"
+    }
+  ],
+  "components": {
+    "securitySchemes": {
+      "CtxirApiKeyAuth": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Ctxir-Api-Key",
+        "description": "Optional inbound proxy authentication key (stripped before forwarding upstream so provider Authorization headers remain untouched)."
+      },
+      "BearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Optional Bearer token fallback for inbound proxy authentication."
+      }
+    },
+    "parameters": {
+      "TenantHeader": {
+        "name": "X-Ctxir-Tenant",
+        "in": "header",
+        "required": false,
+        "schema": { "type": "string" },
+        "description": "Explicit tenant identifier used for per-tenant rate limiting and daily input token quota metering."
+      }
+    },
+    "headers": {
+      "X-Ctxir-Auto-Healed": {
+        "description": "Whether volatile lines were automatically extracted to the Ephemeral stratum.",
+        "schema": { "type": "string", "enum": ["true", "false"] }
+      },
+      "X-Ctxir-Extracted-Count": {
+        "description": "Number of volatile lines moved out of the system prompt.",
+        "schema": { "type": "integer" }
+      },
+      "X-Ctxir-Stable-Prefix-Hash": {
+        "description": "BLAKE3 cumulative prefix hash of the immutable context prefix.",
+        "schema": { "type": "string" }
+      },
+      "X-Ctxir-Affinity-Key": {
+        "description": "BLAKE3 affinity key used for Rendezvous (HRW) multi-replica KV-cache routing.",
+        "schema": { "type": "string" }
+      },
+      "X-Ctxir-Target-Replica": {
+        "description": "Selected upstream replica URL that served the request.",
+        "schema": { "type": "string" }
+      },
+      "X-Ctxir-Sim-Cache-Hit": {
+        "description": "Simulated KV-cache prefix hit ratio (0.0000-1.0000).",
+        "schema": { "type": "string" }
+      },
+      "X-RateLimit-Limit": {
+        "description": "Configured per-tenant requests-per-minute limit (present when rate limiting is enabled).",
+        "schema": { "type": "integer" }
+      },
+      "X-RateLimit-Remaining": {
+        "description": "Remaining burst tokens in the tenant's token bucket.",
+        "schema": { "type": "integer" }
+      },
+      "X-Ctxir-Tenant-Tokens-Used": {
+        "description": "Total calibrated input tokens consumed by the tenant in the current UTC day.",
+        "schema": { "type": "integer" }
+      },
+      "X-Ctxir-Tenant-Tokens-Remaining": {
+        "description": "Remaining daily input token budget for the tenant.",
+        "schema": { "type": "integer" }
+      },
+      "X-Ctxir-Tenant-Tokens-Limit": {
+        "description": "Configured daily input token cap for each tenant.",
+        "schema": { "type": "integer" }
+      }
+    },
+    "schemas": {
+      "HealthResponse": {
+        "type": "object",
+        "required": ["status", "version", "engine", "tls_enabled", "upstream", "upstreams", "replica_health"],
+        "properties": {
+          "status": { "type": "string", "enum": ["ok"] },
+          "version": { "type": "string" },
+          "engine": { "type": "string", "enum": ["rust-native", "python-stdlib"] },
+          "tls_enabled": { "type": "boolean" },
+          "custom_ca_loaded": { "type": "boolean" },
+          "otlp_enabled": { "type": "boolean" },
+          "proxy_auth_enabled": { "type": "boolean" },
+          "cors_enabled": { "type": "boolean" },
+          "rate_limit_rpm": { "type": "integer" },
+          "tenant_daily_tokens": { "type": "integer" },
+          "upstream": { "type": "string" },
+          "upstreams": { "type": "array", "items": { "type": "string" } },
+          "replica_health": {
+            "type": "object",
+            "additionalProperties": { "type": "boolean" }
+          }
+        }
+      },
+      "RecentEvent": {
+        "type": "object",
+        "properties": {
+          "protocol": { "type": "string" },
+          "path": { "type": "string" },
+          "replica": { "type": "string" },
+          "auto_healed": { "type": "boolean" },
+          "extracted_count": { "type": "integer" },
+          "stable_prefix_hash": { "type": ["string", "null"] },
+          "simulated_cache_hit_ratio": { "type": "number" }
+        }
+      },
+      "MetricsSnapshot": {
+        "type": "object",
+        "properties": {
+          "requests_total": { "type": "integer" },
+          "healed_requests": { "type": "integer" },
+          "passthrough_requests": { "type": "integer" },
+          "error_requests": { "type": "integer" },
+          "volatile_lines_extracted": { "type": "integer" },
+          "failover_events": { "type": "integer" },
+          "rate_limited_requests": { "type": "integer" },
+          "unauthorized_requests": { "type": "integer" },
+          "quota_exceeded_requests": { "type": "integer" },
+          "otlp_spans_exported": { "type": "integer" },
+          "otlp_export_errors": { "type": "integer" },
+          "avg_simulated_cache_hit_ratio": { "type": "number" },
+          "unique_stable_prefixes": { "type": "integer" },
+          "requests_by_protocol": { "type": "object", "additionalProperties": { "type": "integer" } },
+          "requests_by_replica": { "type": "object", "additionalProperties": { "type": "integer" } },
+          "replica_health": { "type": "object", "additionalProperties": { "type": "boolean" } },
+          "tenant_tokens_today": { "type": "object", "additionalProperties": { "type": "integer" } },
+          "last_stable_prefix_hash": { "type": ["string", "null"] },
+          "recent_events": { "type": "array", "items": { "$ref": "#/components/schemas/RecentEvent" } }
+        }
+      },
+      "InspectRequest": {
+        "type": "object",
+        "required": ["body"],
+        "properties": {
+          "path": {
+            "type": "string",
+            "default": "/v1/chat/completions",
+            "enum": ["/v1/chat/completions", "/v1/responses", "/v1/messages"]
+          },
+          "body": { "type": "object" }
+        }
+      },
+      "InspectResponse": {
+        "type": "object",
+        "properties": {
+          "path": { "type": "string" },
+          "provider": { "type": "string" },
+          "auto_healed": { "type": "boolean" },
+          "extracted_volatile_lines": { "type": "array", "items": { "type": "string" } },
+          "stable_prefix_hash": { "type": ["string", "null"] },
+          "extra_upstream_headers": { "type": "object", "additionalProperties": { "type": "string" } },
+          "healed_payload": { "type": "object" }
+        }
+      },
+      "ErrorResponse": {
+        "type": "object",
+        "required": ["error"],
+        "properties": {
+          "error": { "type": "string" },
+          "retry_after_seconds": { "type": "integer" },
+          "tokens_used": { "type": "integer" },
+          "tokens_requested": { "type": "integer" },
+          "tokens_limit": { "type": "integer" }
+        }
+      }
+    }
+  },
+  "paths": {
+    "/health": {
+      "get": {
+        "operationId": "getHealth",
+        "summary": "Liveness, readiness, and capability status",
+        "responses": {
+          "200": {
+            "description": "Proxy health status and active replica health map",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/HealthResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "operationId": "getOpenApiSpec",
+        "summary": "Retrieve this OpenAPI 3.1.0 specification",
+        "responses": {
+          "200": {
+            "description": "OpenAPI 3.1 JSON document",
+            "content": { "application/json": { "schema": { "type": "object" } } }
+          }
+        }
+      }
+    },
+    "/metrics": {
+      "get": {
+        "operationId": "getMetrics",
+        "summary": "Live JSON proxy telemetry and per-tenant usage snapshot",
+        "responses": {
+          "200": {
+            "description": "Current metrics snapshot",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/MetricsSnapshot" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/metrics/prometheus": {
+      "get": {
+        "operationId": "getPrometheusMetrics",
+        "summary": "Prometheus 0.0.4 text exposition metrics",
+        "responses": {
+          "200": {
+            "description": "Prometheus metrics text",
+            "content": { "text/plain": { "schema": { "type": "string" } } }
+          }
+        }
+      }
+    },
+    "/ui": {
+      "get": {
+        "operationId": "getDashboardUi",
+        "summary": "Built-in zero-dependency Web Dashboard & Prefix-Heal Playground",
+        "responses": {
+          "200": {
+            "description": "HTML dashboard",
+            "content": { "text/html": { "schema": { "type": "string" } } }
+          }
+        }
+      }
+    },
+    "/ui/inspect": {
+      "post": {
+        "operationId": "inspectPayload",
+        "summary": "Dry-run auto-healing and canonical compilation without forwarding upstream",
+        "security": [{ "CtxirApiKeyAuth": [] }, { "BearerAuth": [] }, {}],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/InspectRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Healed payload and cache-stability metadata",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/InspectResponse" }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid inspect request",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          },
+          "401": {
+            "description": "Unauthorized when proxy auth is enabled",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          }
+        }
+      }
+    },
+    "/v1/chat/completions": {
+      "post": {
+        "operationId": "proxyChatCompletions",
+        "summary": "Auto-healing OpenAI / DeepSeek / Ollama / vLLM / OpenRouter Chat Completions proxy",
+        "parameters": [{ "$ref": "#/components/parameters/TenantHeader" }],
+        "security": [{ "CtxirApiKeyAuth": [] }, { "BearerAuth": [] }, {}],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "type": "object" } } }
+        },
+        "responses": {
+          "200": {
+            "description": "Upstream JSON or streaming text/event-stream response with X-Ctxir-* headers",
+            "headers": {
+              "X-Ctxir-Auto-Healed": { "$ref": "#/components/headers/X-Ctxir-Auto-Healed" },
+              "X-Ctxir-Extracted-Count": { "$ref": "#/components/headers/X-Ctxir-Extracted-Count" },
+              "X-Ctxir-Stable-Prefix-Hash": { "$ref": "#/components/headers/X-Ctxir-Stable-Prefix-Hash" },
+              "X-Ctxir-Affinity-Key": { "$ref": "#/components/headers/X-Ctxir-Affinity-Key" },
+              "X-Ctxir-Target-Replica": { "$ref": "#/components/headers/X-Ctxir-Target-Replica" },
+              "X-Ctxir-Sim-Cache-Hit": { "$ref": "#/components/headers/X-Ctxir-Sim-Cache-Hit" }
+            },
+            "content": {
+              "application/json": { "schema": { "type": "object" } },
+              "text/event-stream": { "schema": { "type": "string" } }
+            }
+          },
+          "401": { "description": "Unauthorized", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "422": { "description": "Strict lint violation", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "429": { "description": "Rate limit or daily tenant token quota exceeded", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "502": { "description": "Upstream gateway error", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
+    },
+    "/v1/responses": {
+      "post": {
+        "operationId": "proxyOpenAiResponses",
+        "summary": "Auto-healing OpenAI Responses API proxy",
+        "parameters": [{ "$ref": "#/components/parameters/TenantHeader" }],
+        "security": [{ "CtxirApiKeyAuth": [] }, { "BearerAuth": [] }, {}],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "type": "object" } } }
+        },
+        "responses": {
+          "200": {
+            "description": "Upstream JSON or streaming SSE response",
+            "content": {
+              "application/json": { "schema": { "type": "object" } },
+              "text/event-stream": { "schema": { "type": "string" } }
+            }
+          },
+          "401": { "description": "Unauthorized", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "429": { "description": "Rate limit or daily tenant token quota exceeded", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
+    },
+    "/v1/messages": {
+      "post": {
+        "operationId": "proxyAnthropicMessages",
+        "summary": "Auto-healing Anthropic Messages API proxy with cache_control breakpoints",
+        "parameters": [{ "$ref": "#/components/parameters/TenantHeader" }],
+        "security": [{ "CtxirApiKeyAuth": [] }, { "BearerAuth": [] }, {}],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "type": "object" } } }
+        },
+        "responses": {
+          "200": {
+            "description": "Upstream Anthropic JSON or streaming SSE response",
+            "content": {
+              "application/json": { "schema": { "type": "object" } },
+              "text/event-stream": { "schema": { "type": "string" } }
+            }
+          },
+          "401": { "description": "Unauthorized", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "429": { "description": "Rate limit or daily tenant token quota exceeded", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
+    }
+  }
+}

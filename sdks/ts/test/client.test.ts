@@ -1,0 +1,185 @@
+import assert from "node:assert/strict";
+import http from "node:http";
+import test from "node:test";
+import { CtxirClient, CtxirHttpError, extractCtxirMeta } from "../src/index.ts";
+
+test("CtxirClient calls health, openapi, inspect, chatCompletions, SSE stream, and SDK fetch", async () => {
+  const seenHeaders: Array<http.IncomingHttpHeaders> = [];
+
+  const srv = http.createServer(async (req, res) => {
+    seenHeaders.push(req.headers);
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(Buffer.from(c));
+    const rawBody = Buffer.concat(chunks).toString("utf8");
+
+    if (req.method === "GET" && req.url === "/health") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          status: "ok",
+          version: "1.6.0",
+          engine: "rust-native",
+          tls_enabled: true,
+          cors_enabled: true,
+          upstream: "http://127.0.0.1:11434",
+          upstreams: ["http://127.0.0.1:11434"],
+          replica_health: { "http://127.0.0.1:11434": true },
+        }),
+      );
+      return;
+    }
+
+    if (req.method === "GET" && req.url === "/openapi.json") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ openapi: "3.1.0", paths: { "/v1/chat/completions": {} } }));
+      return;
+    }
+
+    if (req.method === "POST" && req.url === "/ui/inspect") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          path: "/v1/chat/completions",
+          provider: "openai",
+          auto_healed: true,
+          extracted_volatile_lines: ["request_id: req-1"],
+          stable_prefix_hash: "abcdef123456",
+          extra_upstream_headers: {},
+          healed_payload: {},
+        }),
+      );
+      return;
+    }
+
+    if (req.method === "POST" && req.url === "/v1/chat/completions") {
+      if (req.headers["x-ctxir-api-key"] !== "secret-key-1") {
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "unauthorized" }));
+        return;
+      }
+      const parsed = JSON.parse(rawBody) as { stream?: boolean; triggerQuota?: boolean };
+      if (parsed.triggerQuota) {
+        res.writeHead(429, {
+          "Content-Type": "application/json",
+          "Retry-After": "120",
+        });
+        res.end(JSON.stringify({ error: "tenant daily token quota exceeded" }));
+        return;
+      }
+      const commonHeaders = {
+        "X-Ctxir-Auto-Healed": "true",
+        "X-Ctxir-Extracted-Count": "2",
+        "X-Ctxir-Stable-Prefix-Hash": "hash-abc",
+        "X-Ctxir-Affinity-Key": "aff-xyz",
+        "X-Ctxir-Target-Replica": "http://gpu-1:8000",
+        "X-Ctxir-Sim-Cache-Hit": "0.9500",
+        "X-RateLimit-Limit": "60",
+        "X-RateLimit-Remaining": "59",
+        "X-Ctxir-Tenant-Tokens-Used": "40",
+        "X-Ctxir-Tenant-Tokens-Remaining": "960",
+        "X-Ctxir-Tenant-Tokens-Limit": "1000",
+      };
+      if (parsed.stream) {
+        res.writeHead(200, { ...commonHeaders, "Content-Type": "text/event-stream" });
+        res.write('data: {"delta":"hel"}\n\n');
+        res.write('data: {"delta":"lo"}\n\n');
+        res.write("data: [DONE]\n\n");
+        res.end();
+        return;
+      }
+      res.writeHead(200, { ...commonHeaders, "Content-Type": "application/json" });
+      res.end(JSON.stringify({ id: "chat-1", ok: true }));
+      return;
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+  const addr = srv.address();
+  assert.ok(addr && typeof addr === "object");
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const client = new CtxirClient({
+      baseUrl,
+      proxyApiKey: "secret-key-1",
+      tenant: "acme",
+      upstreamApiKey: "sk-upstream-99",
+    });
+
+    const health = await client.health();
+    assert.equal(health.version, "1.6.0");
+    assert.equal(health.cors_enabled, true);
+
+    const spec = await client.openApi();
+    assert.equal(spec.openapi, "3.1.0");
+
+    const inspected = await client.inspect({ model: "gpt-4o", messages: [] });
+    assert.equal(inspected.auto_healed, true);
+    assert.equal(inspected.stable_prefix_hash, "abcdef123456");
+
+    const res = await client.chatCompletions<{ id: string; ok: boolean }>({
+      model: "gpt-4o",
+      messages: [{ role: "user", content: "hi" }],
+    });
+    assert.equal(res.data.id, "chat-1");
+    assert.equal(res.meta.autoHealed, true);
+    assert.equal(res.meta.extractedCount, 2);
+    assert.equal(res.meta.targetReplica, "http://gpu-1:8000");
+    assert.equal(res.meta.simCacheHit, 0.95);
+    assert.deepEqual(res.meta.rateLimit, { limit: 60, remaining: 59 });
+    assert.deepEqual(res.meta.tenantQuota, { used: 40, remaining: 960, limit: 1000 });
+
+    // SSE stream yields incremental chunks
+    const events: string[] = [];
+    for await (const chunk of client.streamChatCompletions({ model: "gpt-4o", messages: [] })) {
+      events.push(chunk);
+    }
+    assert.deepEqual(events, ['{"delta":"hel"}', '{"delta":"lo"}']);
+
+    // Drop-in SDK fetch adapter preserves upstream Authorization & reports meta callback
+    let callbackHit = false;
+    const sdkFetch = client.createSdkFetch({
+      tenant: "sdk-tenant",
+      onMeta: (m) => {
+        callbackHit = m.autoHealed && m.tenantQuota?.limit === 1000;
+      },
+    });
+    const sdkRes = await sdkFetch(`${baseUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer sk-real-openai",
+      },
+      body: JSON.stringify({ model: "gpt-4o", messages: [] }),
+    });
+    assert.equal(sdkRes.status, 200);
+    assert.equal(callbackHit, true);
+    const lastHdrs = seenHeaders[seenHeaders.length - 1];
+    assert.equal(lastHdrs?.["x-ctxir-api-key"], "secret-key-1");
+    assert.equal(lastHdrs?.["x-ctxir-tenant"], "sdk-tenant");
+    assert.equal(lastHdrs?.authorization, "Bearer sk-real-openai");
+
+    // Typed CtxirHttpError flags quota exceeded + Retry-After
+    await assert.rejects(
+      () => client.chatCompletions({ triggerQuota: true }),
+      (err: unknown) => {
+        assert.ok(err instanceof CtxirHttpError);
+        assert.equal(err.status, 429);
+        assert.equal(err.isQuotaExceeded, true);
+        assert.equal(err.retryAfterSeconds, 120);
+        return true;
+      },
+    );
+
+    // extractCtxirMeta handles empty headers gracefully
+    const empty = extractCtxirMeta(new Headers());
+    assert.equal(empty.autoHealed, false);
+    assert.equal(empty.rateLimit, null);
+    assert.equal(empty.tenantQuota, null);
+  } finally {
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+  }
+});

@@ -2,6 +2,16 @@
 
 All notable changes to `ctxir` are documented in this file.
 
+## [1.6.0] - 2026-12-23
+
+Extension & product integration layer: machine-readable OpenAPI 3.1.0 contract (`GET /openapi.json` + `docs/openapi.json`), optional browser/IDE extension CORS (`--cors-origin` / `CTXIR_CORS_ORIGIN`), and the zero-dependency TypeScript/JavaScript SDK (`sdks/ts/` -> `@ctxir/sdk`).
+
+### Added
+- **Phase 27 — OpenAPI 3.1 Contract, Extension CORS & Zero-Dependency TypeScript SDK (`@ctxir/sdk`)**:
+  - Added full OpenAPI 3.1.0 specification (`crates/ctxir-proxy/src/openapi.json` & `docs/openapi.json`) served natively at `GET /openapi.json` by both Rust `ctxir-proxy` and Python `ctxir proxy` and linked from the `/ui` Web Dashboard header.
+  - Added optional `--cors-origin <origin>` / `CTXIR_CORS_ORIGIN` (`OPTIONS` 204 preflight + `Access-Control-Allow-Origin` / `Access-Control-Expose-Headers` exposing all `X-Ctxir-*` and `X-RateLimit-*` headers) across Rust, Python, and `charts/ctxir-proxy` so web apps and Chrome/VS Code extensions can integrate directly.
+  - Added zero-dependency TypeScript/JavaScript SDK at `sdks/ts/` (`@ctxir/sdk`) providing `CtxirClient`, `CtxirHttpError`, `extractCtxirMeta`, incremental SSE `streamChatCompletions`, and drop-in `createSdkFetch()` adapter for official OpenAI & Anthropic JS SDKs — verified end-to-end on Node 24 in CI.
+
 ## [1.5.0] - 2026-12-23
 
 Multi-tenant SaaS & extension platform gateway controls: constant-time inbound proxy authentication (`--proxy-api-key` / `CTXIR_PROXY_API_KEY`) and per-tenant rolling UTC-day input token quotas (`--tenant-daily-tokens` / `CTXIR_TENANT_DAILY_TOKENS`) across Rust `ctxir-proxy`, Python `ctxir proxy`, and the Kubernetes Helm chart.

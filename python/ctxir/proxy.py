@@ -33,8 +33,21 @@ from ctxir.integrations import (
     _normalize_anthropic_messages,
     _normalize_responses_input,
 )
+from ctxir.openapi import get_openapi_json
 from ctxir.telemetry import TraceRecorder
 from ctxir.ui import DASHBOARD_CSP, get_dashboard_html
+
+_CORS_ALLOW_METHODS = "GET, POST, PUT, DELETE, OPTIONS"
+_CORS_ALLOW_HEADERS = (
+    "Authorization, Content-Type, X-Ctxir-Api-Key, X-Ctxir-Tenant, "
+    "X-Tenant-Id, x-api-key, anthropic-version, anthropic-beta"
+)
+_CORS_EXPOSE_HEADERS = (
+    "X-Ctxir-Auto-Healed, X-Ctxir-Extracted-Count, X-Ctxir-Stable-Prefix-Hash, "
+    "X-Ctxir-Affinity-Key, X-Ctxir-Target-Replica, X-Ctxir-Sim-Cache-Hit, "
+    "X-RateLimit-Limit, X-RateLimit-Remaining, X-Ctxir-Tenant-Tokens-Used, "
+    "X-Ctxir-Tenant-Tokens-Remaining, X-Ctxir-Tenant-Tokens-Limit, Retry-After"
+)
 
 # RFC 9110 hop-by-hop headers that must not be forwarded verbatim by a proxy.
 _HOP_BY_HOP_HEADERS: frozenset[str] = frozenset(
@@ -186,6 +199,7 @@ class ProxyConfig:
     rate_limit_burst: int = 0
     proxy_api_key: str | None = None
     tenant_daily_tokens: int = 0
+    cors_allow_origin: str | None = None
     trace_recorder: TraceRecorder | None = None
 
     def effective_upstreams(self) -> list[str]:
@@ -234,6 +248,10 @@ class ProxyConfig:
             "rate_limit_burst": int(os.environ.get("CTXIR_RATE_LIMIT_BURST") or "0"),
             "proxy_api_key": (os.environ.get("CTXIR_PROXY_API_KEY") or "").strip() or None,
             "tenant_daily_tokens": int(os.environ.get("CTXIR_TENANT_DAILY_TOKENS") or "0"),
+            "cors_allow_origin": (
+                (os.environ.get("CTXIR_CORS_ORIGIN") or "").replace("\r", "").replace("\n", "").strip()
+                or None
+            ),
             "trace_recorder": recorder,
         }
         for key, value in overrides.items():
@@ -718,10 +736,26 @@ def _build_handler_class(
             # Silence default stderr access logs (and never risk leaking secrets/headers).
             return
 
+        def _cors_headers(self, *, preflight: bool = False) -> dict[str, str]:
+            origin = (config.cors_allow_origin or "").replace("\r", "").replace("\n", "").strip()
+            if not origin:
+                return {}
+            hdrs = {
+                "Access-Control-Allow-Origin": origin,
+                "Access-Control-Expose-Headers": _CORS_EXPOSE_HEADERS,
+            }
+            if preflight:
+                hdrs["Access-Control-Allow-Methods"] = _CORS_ALLOW_METHODS
+                hdrs["Access-Control-Allow-Headers"] = _CORS_ALLOW_HEADERS
+                hdrs["Access-Control-Max-Age"] = "600"
+            return hdrs
+
         def _send_json(self, status: int, payload: dict[str, Any]) -> None:
             raw = json.dumps(payload).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
+            for hk, hv in self._cors_headers().items():
+                self.send_header(hk, hv)
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Connection", "close")
             self.end_headers()
@@ -730,6 +764,26 @@ def _build_handler_class(
         def _forward_request(self, method: str) -> None:
             req_start_ns = time.time_ns()
             clean_path = self.path.split("?", 1)[0]
+            if method == "OPTIONS" and config.cors_allow_origin:
+                self.send_response(204)
+                for hk, hv in self._cors_headers(preflight=True).items():
+                    self.send_header(hk, hv)
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return
+
+            if method == "GET" and clean_path == "/openapi.json":
+                raw = get_openapi_json().encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                for hk, hv in self._cors_headers().items():
+                    self.send_header(hk, hv)
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(raw)
+                return
             if method == "GET" and clean_path in ("/", "/ui"):
                 raw = get_dashboard_html().encode("utf-8")
                 self.send_response(200)
@@ -823,6 +877,7 @@ def _build_handler_class(
                         "custom_ca_loaded": ssl_context is not None,
                         "otlp_enabled": otlp_queue is not None,
                         "proxy_auth_enabled": bool(config.proxy_api_key),
+                        "cors_enabled": bool(config.cors_allow_origin),
                         "rate_limit_rpm": config.rate_limit_rpm,
                         "tenant_daily_tokens": config.tenant_daily_tokens,
                         "upstream": config.upstream_base_url,
@@ -873,7 +928,7 @@ def _build_handler_class(
                     forward_headers[k] = v
             tenant_key = _extract_tenant_key(forward_headers)
 
-            ctxir_resp_headers: dict[str, str] = {}
+            ctxir_resp_headers: dict[str, str] = self._cors_headers()
             if (
                 rate_limiter is not None
                 and method == "POST"
@@ -1148,6 +1203,9 @@ def _build_handler_class(
 
         def do_DELETE(self) -> None:  # noqa: N802
             self._forward_request("DELETE")
+
+        def do_OPTIONS(self) -> None:  # noqa: N802
+            self._forward_request("OPTIONS")
 
     return _CtxirProxyHandler
 

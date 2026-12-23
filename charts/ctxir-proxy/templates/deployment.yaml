@@ -99,6 +99,10 @@ spec:
             - name: CTXIR_TENANT_DAILY_TOKENS
               value: {{ .Values.proxy.tenantDailyTokens | quote }}
             {{- end }}
+            {{- if .Values.proxy.corsOrigin }}
+            - name: CTXIR_CORS_ORIGIN
+              value: {{ .Values.proxy.corsOrigin | quote }}
+            {{- end }}
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
           resources:

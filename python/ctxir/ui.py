@@ -80,6 +80,7 @@ _EMBEDDED_DASHBOARD_HTML = r"""<!doctype html>
     <div class="controls">
       <button id="toggle-poll">Pause (2s)</button>
       <button id="check-update">Check Updates</button>
+      <a href="/openapi.json" target="_blank" style="color:var(--accent);font-size:0.82rem;text-decoration:none;">/openapi.json</a>
       <a href="/metrics/prometheus" target="_blank" style="color:var(--accent);font-size:0.82rem;text-decoration:none;">/metrics/prometheus</a>
     </div>
   </header>

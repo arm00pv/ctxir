@@ -191,6 +191,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Optional per-tenant rolling UTC-day input token quota (env: CTXIR_TENANT_DAILY_TOKENS, 0=off)",
     )
     p_proxy.add_argument(
+        "--cors-origin",
+        default=None,
+        help="Optional CORS Access-Control-Allow-Origin for browser/IDE extensions (env: CTXIR_CORS_ORIGIN)",
+    )
+    p_proxy.add_argument(
         "--anthropic-ttl",
         choices=["5m", "1h"],
         default=None,
@@ -443,6 +448,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             rate_limit_burst=args.rate_limit_burst,
             proxy_api_key=args.proxy_api_key,
             tenant_daily_tokens=args.tenant_daily_tokens,
+            cors_allow_origin=args.cors_origin,
             trace_recorder=recorder,
         )
         server = CtxirProxyServer(cfg)

@@ -15,6 +15,7 @@ USAGE:
               [--otlp-service-name <name>] [--otlp-headers <k=v,k2=v2>]
               [--rate-limit-rpm <n>] [--rate-limit-burst <n>]
               [--proxy-api-key <key>] [--tenant-daily-tokens <n>]
+              [--cors-origin <origin>]
               [--anthropic-ttl 5m|1h] [--strict-lint] [--no-extract-volatile]
 
 ENVIRONMENT VARIABLES:
@@ -22,7 +23,7 @@ ENVIRONMENT VARIABLES:
   CTXIR_HEALTH_INTERVAL_S, CTXIR_HEALTH_PATH, CTXIR_CA_CERT,
   CTXIR_OTLP_ENDPOINT, CTXIR_OTLP_SERVICE_NAME, CTXIR_OTLP_HEADERS,
   CTXIR_RATE_LIMIT_RPM, CTXIR_RATE_LIMIT_BURST,
-  CTXIR_PROXY_API_KEY, CTXIR_TENANT_DAILY_TOKENS,
+  CTXIR_PROXY_API_KEY, CTXIR_TENANT_DAILY_TOKENS, CTXIR_CORS_ORIGIN,
   CTXIR_ANTHROPIC_TTL, CTXIR_STRICT_LINT, CTXIR_NO_EXTRACT_VOLATILE
 
 ENDPOINTS:
@@ -30,6 +31,7 @@ ENDPOINTS:
   POST /v1/responses          OpenAI Responses API auto-healing proxy
   POST /v1/messages           Anthropic Messages API auto-healing proxy
   GET  /ui                    Built-in live Web UI & prefix-heal playground
+  GET  /openapi.json          OpenAPI 3.1.0 machine-readable API contract
   GET  /health                JSON liveness/readiness check
   GET  /metrics               JSON live metrics snapshot
   GET  /metrics/prometheus    Prometheus 0.0.4 exposition metrics
@@ -199,6 +201,17 @@ fn main() -> ExitCode {
                         eprintln!("error: --tenant-daily-tokens requires a non-negative integer");
                         return ExitCode::FAILURE;
                     }
+                }
+            }
+            "--cors-origin" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    if !v.is_empty() {
+                        cfg.cors_allow_origin = Some(v.clone());
+                    }
+                } else {
+                    eprintln!("error: --cors-origin requires an allowed origin string");
+                    return ExitCode::FAILURE;
                 }
             }
             "--strict-lint" => cfg.strict_lint = true,

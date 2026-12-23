@@ -89,7 +89,15 @@ jobs:
             --set proxy.rateLimitBurst=20 \
             --set proxy.proxyApiKeySecret.existingSecret=proxy-auth \
             --set proxy.tenantDailyTokens=1000000 \
+            --set proxy.corsOrigin=https://app.example.com \
             --set serviceMonitor.enabled=true \
             --set podDisruptionBudget.enabled=true \
             --set grafanaDashboard.enabled=true > /dev/null
           echo "Helm chart lint + template passed!"
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+      - name: Test zero-dependency TypeScript SDK (@ctxir/sdk)
+        run: |
+          node --test sdks/ts/test/client.test.ts
+          node -e "const p=JSON.parse(require('fs').readFileSync('sdks/ts/package.json','utf8')); if(p.dependencies && Object.keys(p.dependencies).length){ process.exit(1); } console.log('TS SDK runtime dependencies: 0 (verified)');"

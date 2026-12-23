@@ -200,7 +200,6 @@ cmd /c "`"C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxili
 
 ---
 
-## 6. Post-`v1.5.0` Product & Extension Platform Enhancements
-- **TypeScript / Node.js Companion SDK (`@ctxir/sdk`)** or **OpenAPI 3.1 Specification** for `ctxir-proxy` admin/inspect/metrics endpoints so external products, web apps, and browser/IDE extensions can integrate with typed clients in seconds.
-- **Pluggable Policy / Webhook Hooks** (e.g., per-tenant policy overrides or pre/post-request webhook notifications for billing & audit pipelines).
-- **PyPI & `crates.io` Registry Publishing** (`ENABLE_PYPI_PUBLISH=true` after PyPI Trusted Publisher setup + `cargo publish`).
+## 6. Post-`v1.6.0` Product & Extension Platform Enhancements
+- **Dynamic Per-Tenant Policy Tiers & Event Webhooks (`v1.7.0`)**: Load per-tenant JSON policy tiers (`--policy-file` for `free`/`pro`/`enterprise` RPM, burst, and daily token quotas) and emit non-blocking signed JSON webhooks (`--webhook-url`, HMAC-SHA256 signature) on quota breach or replica failover for downstream SaaS billing & alerting pipelines.
+- **PyPI, npm (`@ctxir/sdk`) & `crates.io` Registry Publishing** once registry credentials / OIDC Trusted Publishers are configured.

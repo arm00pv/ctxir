@@ -1,0 +1,43 @@
+{
+  "name": "@ctxir/sdk",
+  "version": "1.6.0",
+  "description": "Zero-dependency TypeScript/JavaScript SDK and drop-in OpenAI/Anthropic fetch adapter for ctxir prefix-cache reverse proxy",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./src/index.ts"
+    }
+  },
+  "files": [
+    "dist",
+    "src",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "node --test test/client.test.ts"
+  },
+  "keywords": [
+    "ctxir",
+    "llm",
+    "kv-cache",
+    "prompt-caching",
+    "openai",
+    "anthropic",
+    "ai"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/arm00pv/ctxir.git",
+    "directory": "sdks/ts"
+  },
+  "homepage": "https://github.com/arm00pv/ctxir"
+}
