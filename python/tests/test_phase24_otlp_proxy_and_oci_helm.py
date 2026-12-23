@@ -19,7 +19,7 @@ from ctxir import CtxirProxyServer, ProxyConfig
 def test_python_proxy_exports_otlp_json_spans_non_blocking(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    assert ctxir.__version__ == "1.3.0"
+    assert ctxir.parse_version_tuple(ctxir.__version__) >= (1, 3, 0)
 
     # Stub upstream LLM endpoint
     class _UpstreamHandler(BaseHTTPRequestHandler):

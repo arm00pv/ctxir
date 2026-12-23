@@ -9,7 +9,9 @@ protection simply by pointing their `BASE_URL` at `http://127.0.0.1:8787`.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import os
 import queue
 import socket
@@ -51,6 +53,69 @@ _HOP_BY_HOP_HEADERS: frozenset[str] = frozenset(
 )
 
 
+def parse_otlp_headers(raw: str) -> dict[str, str]:
+    """Parse standard OTEL comma-separated `Key=Value` header strings (filtering CRLF)."""
+    out: dict[str, str] = {}
+    for entry in raw.split(","):
+        trimmed = entry.strip()
+        if "=" not in trimmed:
+            continue
+        k, v = trimmed.split("=", 1)
+        key = k.strip().replace("\r", "").replace("\n", "")
+        val = v.strip().replace("\r", "").replace("\n", "")
+        if not key or key.lower() in ("content-type", "content-length", "host"):
+            continue
+        out[key] = val
+    return out
+
+
+class _TenantRateLimiter:
+    """Thread-safe per-tenant continuous token-bucket rate limiter."""
+
+    def __init__(self, rpm: int, burst: int = 0) -> None:
+        self.rpm = int(rpm)
+        self.burst = int(burst)
+        self._buckets: dict[str, list[float]] = {}
+        self._lock = threading.Lock()
+
+    def check(self, tenant: str) -> tuple[bool, int, int]:
+        """Return `(allowed, remaining_or_0, retry_after_seconds)`."""
+        cap = float(max(1, self.burst if self.burst > 0 else self.rpm))
+        rate_per_sec = float(self.rpm) / 60.0
+        now = time.monotonic()
+        with self._lock:
+            if tenant not in self._buckets and len(self._buckets) >= 4096:
+                oldest = min(self._buckets.items(), key=lambda kv: kv[1][1])[0]
+                del self._buckets[oldest]
+            state = self._buckets.get(tenant)
+            if state is None:
+                state = [cap, now]
+                self._buckets[tenant] = state
+            elapsed = max(0.0, now - state[1])
+            state[0] = min(cap, state[0] + elapsed * rate_per_sec)
+            state[1] = now
+            if state[0] >= 1.0:
+                state[0] -= 1.0
+                return True, int(math.floor(state[0])), 0
+            needed = 1.0 - state[0]
+            retry_after = max(1, int(math.ceil(needed / rate_per_sec)))
+            return False, 0, retry_after
+
+
+def _extract_tenant_key(headers: dict[str, str]) -> str:
+    lower = {k.lower(): v for k, v in headers.items()}
+    for name in ("x-ctxir-tenant", "x-tenant-id"):
+        val = (lower.get(name) or "").strip()
+        if val:
+            return val
+    for auth in ("authorization", "x-api-key"):
+        val = (lower.get(auth) or "").strip()
+        if val:
+            digest = hashlib.sha256(val.encode("utf-8")).hexdigest()[:16]
+            return f"key-{digest}"
+    return "default"
+
+
 @dataclass
 class ProxyConfig:
     """Configuration for [`CtxirProxyServer`]."""
@@ -71,6 +136,9 @@ class ProxyConfig:
     ca_cert_path: str | None = None
     otlp_endpoint: str | None = None
     otlp_service_name: str = "ctxir-proxy"
+    otlp_headers: dict[str, str] = field(default_factory=dict)
+    rate_limit_rpm: int = 0
+    rate_limit_burst: int = 0
     trace_recorder: TraceRecorder | None = None
 
     def effective_upstreams(self) -> list[str]:
@@ -114,6 +182,9 @@ class ProxyConfig:
                 os.environ.get("CTXIR_OTLP_SERVICE_NAME") or "ctxir-proxy"
             ).strip()
             or "ctxir-proxy",
+            "otlp_headers": parse_otlp_headers(os.environ.get("CTXIR_OTLP_HEADERS", "")),
+            "rate_limit_rpm": int(os.environ.get("CTXIR_RATE_LIMIT_RPM") or "0"),
+            "rate_limit_burst": int(os.environ.get("CTXIR_RATE_LIMIT_BURST") or "0"),
             "trace_recorder": recorder,
         }
         for key, value in overrides.items():
@@ -134,6 +205,7 @@ class ProxyMetrics:
     error_requests: int = 0
     volatile_lines_extracted: int = 0
     failover_events: int = 0
+    rate_limited_requests: int = 0
     otlp_spans_exported: int = 0
     otlp_export_errors: int = 0
     _sim_hit_sum: float = 0.0
@@ -201,6 +273,11 @@ class ProxyMetrics:
         with self._lock:
             self.failover_events += 1
 
+    def record_rate_limited(self) -> None:
+        with self._lock:
+            self.requests_total += 1
+            self.rate_limited_requests += 1
+
     def record_otlp_exported(self) -> None:
         with self._lock:
             self.otlp_spans_exported += 1
@@ -231,6 +308,7 @@ class ProxyMetrics:
                 "error_requests": self.error_requests,
                 "volatile_lines_extracted": self.volatile_lines_extracted,
                 "failover_events": self.failover_events,
+                "rate_limited_requests": self.rate_limited_requests,
                 "otlp_spans_exported": self.otlp_spans_exported,
                 "otlp_export_errors": self.otlp_export_errors,
                 "avg_simulated_cache_hit_ratio": round(avg_hit, 6),
@@ -264,6 +342,9 @@ class ProxyMetrics:
             "# HELP ctxir_proxy_failover_events_total Automatic replica failover hops triggered by unreachable primaries.",
             "# TYPE ctxir_proxy_failover_events_total counter",
             f"ctxir_proxy_failover_events_total {snap['failover_events']}",
+            "# HELP ctxir_proxy_rate_limited_requests_total LLM requests rejected with HTTP 429 by per-tenant token-bucket rate limiting.",
+            "# TYPE ctxir_proxy_rate_limited_requests_total counter",
+            f"ctxir_proxy_rate_limited_requests_total {snap['rate_limited_requests']}",
             "# HELP ctxir_proxy_otlp_spans_exported_total OpenTelemetry OTLP/JSON spans successfully pushed to the configured collector.",
             "# TYPE ctxir_proxy_otlp_spans_exported_total counter",
             f"ctxir_proxy_otlp_spans_exported_total {snap['otlp_spans_exported']}",
@@ -539,6 +620,7 @@ def _build_handler_class(
     metrics: ProxyMetrics,
     ssl_context: ssl.SSLContext | None = None,
     otlp_queue: queue.Queue[dict[str, Any] | None] | None = None,
+    rate_limiter: _TenantRateLimiter | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     class _CtxirProxyHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -634,6 +716,7 @@ def _build_handler_class(
                         "tls_enabled": True,
                         "custom_ca_loaded": ssl_context is not None,
                         "otlp_enabled": otlp_queue is not None,
+                        "rate_limit_rpm": config.rate_limit_rpm,
                         "upstream": config.upstream_base_url,
                         "upstreams": config.effective_upstreams(),
                         "replica_health": metrics.replica_health_snapshot(),
@@ -666,6 +749,32 @@ def _build_handler_class(
             for k, v in self.headers.items():
                 if k.lower() not in _HOP_BY_HOP_HEADERS:
                     forward_headers[k] = v
+
+            ctxir_resp_headers: dict[str, str] = {}
+            if (
+                rate_limiter is not None
+                and method == "POST"
+                and _detect_route_protocol(self.path) is not None
+            ):
+                tenant = _extract_tenant_key(forward_headers)
+                allowed, remaining, retry_after = rate_limiter.check(tenant)
+                if not allowed:
+                    metrics.record_rate_limited()
+                    raw = json.dumps(
+                        {"error": "rate limit exceeded", "retry_after_seconds": retry_after}
+                    ).encode("utf-8")
+                    self.send_response(429)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Retry-After", str(retry_after))
+                    self.send_header("X-RateLimit-Limit", str(config.rate_limit_rpm))
+                    self.send_header("X-RateLimit-Remaining", "0")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                ctxir_resp_headers["X-RateLimit-Limit"] = str(config.rate_limit_rpm)
+                ctxir_resp_headers["X-RateLimit-Remaining"] = str(remaining)
 
             audit: MiddlewareAudit | None = None
             is_stream = False
@@ -725,7 +834,6 @@ def _build_handler_class(
             else:
                 candidate_replicas = upstreams
 
-            ctxir_resp_headers: dict[str, str] = {}
             if audit is not None:
                 ctxir_resp_headers["X-Ctxir-Auto-Healed"] = (
                     "true" if audit.extracted_volatile_lines else "false"
@@ -912,6 +1020,11 @@ class CtxirProxyServer:
         )
         self._otlp_thread: threading.Thread | None = None
         self._otlp_span_seq = 0
+        self._rate_limiter = (
+            _TenantRateLimiter(self.config.rate_limit_rpm, self.config.rate_limit_burst)
+            if self.config.rate_limit_rpm > 0
+            else None
+        )
         self._mw_lock = threading.Lock()
         handler_cls = _build_handler_class(
             self.config,
@@ -920,6 +1033,7 @@ class CtxirProxyServer:
             self.metrics,
             ssl_context=self._ssl_context,
             otlp_queue=self._otlp_queue,
+            rate_limiter=self._rate_limiter,
         )
         self._httpd = ThreadingHTTPServer((self.config.host, self.config.port), handler_cls)
         self._thread: threading.Thread | None = None
@@ -942,10 +1056,12 @@ class CtxirProxyServer:
                 span_id_num=self._otlp_span_seq,
                 **item,
             )
+            otlp_hdrs = {"Content-Type": "application/json"}
+            otlp_hdrs.update(self.config.otlp_headers)
             req = urllib.request.Request(
                 endpoint,
                 data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers=otlp_hdrs,
                 method="POST",
             )
             try:
@@ -1038,4 +1154,5 @@ __all__ = [
     "ProxyConfig",
     "ProxyMetrics",
     "heal_proxy_payload",
+    "parse_otlp_headers",
 ]

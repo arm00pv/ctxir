@@ -8,14 +8,15 @@
 //! decodes HTTP/1.1 chunked JSON & SSE responses incrementally, and exposes `/ui`,
 //! `/health`, `/metrics`, and `/metrics/prometheus`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "tls")]
 use rustls::pki_types::ServerName;
@@ -57,6 +58,12 @@ pub struct ProxyConfig {
     pub otlp_endpoint: Option<String>,
     /// Service name attached to exported OTLP `resourceSpans` (default: `"ctxir-proxy"`).
     pub otlp_service_name: String,
+    /// Optional custom HTTP headers attached to OTLP pushes (e.g. SaaS auth tokens; never logged).
+    pub otlp_headers: Vec<(String, String)>,
+    /// Optional per-tenant LLM request rate limit in requests/minute (`0` disables rate limiting).
+    pub rate_limit_rpm: u32,
+    /// Optional token-bucket burst size (`0` defaults to `rate_limit_rpm`).
+    pub rate_limit_burst: u32,
 }
 
 impl Default for ProxyConfig {
@@ -78,8 +85,41 @@ impl Default for ProxyConfig {
             ca_cert_path: None,
             otlp_endpoint: None,
             otlp_service_name: "ctxir-proxy".to_owned(),
+            otlp_headers: Vec::new(),
+            rate_limit_rpm: 0,
+            rate_limit_burst: 0,
         }
     }
+}
+
+/// Parse comma-separated `Key=Value` OTLP header specifications (standard OTEL format).
+pub fn parse_otlp_headers(raw: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for entry in raw.split(',') {
+        let trimmed = entry.trim();
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key: String = k
+            .trim()
+            .chars()
+            .filter(|c| *c != '\r' && *c != '\n')
+            .collect();
+        let val: String = v
+            .trim()
+            .chars()
+            .filter(|c| *c != '\r' && *c != '\n')
+            .collect();
+        if key.is_empty()
+            || key.eq_ignore_ascii_case("content-type")
+            || key.eq_ignore_ascii_case("content-length")
+            || key.eq_ignore_ascii_case("host")
+        {
+            continue;
+        }
+        out.push((key, val));
+    }
+    out
 }
 
 impl ProxyConfig {
@@ -162,6 +202,22 @@ impl ProxyConfig {
                 cfg.otlp_service_name = trimmed.to_owned();
             }
         }
+        if let Ok(v) = std::env::var("CTXIR_OTLP_HEADERS") {
+            let parsed = parse_otlp_headers(&v);
+            if !parsed.is_empty() {
+                cfg.otlp_headers = parsed;
+            }
+        }
+        if let Ok(v) = std::env::var("CTXIR_RATE_LIMIT_RPM") {
+            if let Ok(rpm) = v.trim().parse::<u32>() {
+                cfg.rate_limit_rpm = rpm;
+            }
+        }
+        if let Ok(v) = std::env::var("CTXIR_RATE_LIMIT_BURST") {
+            if let Ok(burst) = v.trim().parse::<u32>() {
+                cfg.rate_limit_burst = burst;
+            }
+        }
         cfg
     }
 }
@@ -174,6 +230,7 @@ pub struct ProxyMetrics {
     pub error_requests: u64,
     pub volatile_lines_extracted: u64,
     pub failover_events: u64,
+    pub rate_limited_requests: u64,
     pub otlp_spans_exported: u64,
     pub otlp_export_errors: u64,
     sim_hit_sum: f64,
@@ -246,6 +303,11 @@ impl ProxyMetrics {
         self.failover_events += 1;
     }
 
+    pub fn record_rate_limited(&mut self) {
+        self.requests_total += 1;
+        self.rate_limited_requests += 1;
+    }
+
     pub fn record_otlp_exported(&mut self) {
         self.otlp_spans_exported += 1;
     }
@@ -280,6 +342,7 @@ impl ProxyMetrics {
             "error_requests": self.error_requests,
             "volatile_lines_extracted": self.volatile_lines_extracted,
             "failover_events": self.failover_events,
+            "rate_limited_requests": self.rate_limited_requests,
             "otlp_spans_exported": self.otlp_spans_exported,
             "otlp_export_errors": self.otlp_export_errors,
             "avg_simulated_cache_hit_ratio": self.avg_sim_hit_ratio(),
@@ -312,6 +375,9 @@ impl ProxyMetrics {
             "# HELP ctxir_proxy_failover_events_total Automatic replica failover hops triggered by unreachable primaries.".to_owned(),
             "# TYPE ctxir_proxy_failover_events_total counter".to_owned(),
             format!("ctxir_proxy_failover_events_total {}", self.failover_events),
+            "# HELP ctxir_proxy_rate_limited_requests_total LLM requests rejected with HTTP 429 by per-tenant token-bucket rate limiting.".to_owned(),
+            "# TYPE ctxir_proxy_rate_limited_requests_total counter".to_owned(),
+            format!("ctxir_proxy_rate_limited_requests_total {}", self.rate_limited_requests),
             "# HELP ctxir_proxy_otlp_spans_exported_total OpenTelemetry OTLP/JSON spans successfully pushed to the configured collector.".to_owned(),
             "# TYPE ctxir_proxy_otlp_spans_exported_total counter".to_owned(),
             format!("ctxir_proxy_otlp_spans_exported_total {}", self.otlp_spans_exported),
@@ -1169,6 +1235,7 @@ fn build_otlp_span_payload(service_name: &str, rec: &OtlpSpanRecord) -> Value {
 fn export_otlp_span_once(
     target: &ParsedUpstream,
     otlp_path: &str,
+    otlp_headers: &[(String, String)],
     body_bytes: &[u8],
     #[cfg(feature = "tls")] tls_config: &Arc<ClientConfig>,
 ) -> bool {
@@ -1182,11 +1249,15 @@ fn export_otlp_span_once(
         Ok(s) => s,
         Err(_) => return false,
     };
-    let head = format!(
-        "POST {otlp_path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
+    let mut head = format!(
+        "POST {otlp_path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
         target.host_header,
         body_bytes.len()
     );
+    for (k, v) in otlp_headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
     if stream.write_all(head.as_bytes()).is_err()
         || stream.write_all(body_bytes).is_err()
         || stream.flush().is_err()
@@ -1206,6 +1277,81 @@ fn export_otlp_span_once(
     (200..300).contains(&code)
 }
 
+struct TenantRateLimiter {
+    rpm: u32,
+    burst: u32,
+    buckets: HashMap<String, (f64, Instant)>,
+}
+
+impl TenantRateLimiter {
+    fn new(rpm: u32, burst: u32) -> Self {
+        Self {
+            rpm,
+            burst,
+            buckets: HashMap::new(),
+        }
+    }
+
+    fn check(&mut self, tenant: &str) -> Result<u32, u64> {
+        let cap = (if self.burst > 0 { self.burst } else { self.rpm }).max(1) as f64;
+        let rate_per_sec = (self.rpm as f64) / 60.0;
+        let now = Instant::now();
+        if !self.buckets.contains_key(tenant) && self.buckets.len() >= 4096 {
+            if let Some(oldest_key) = self
+                .buckets
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                self.buckets.remove(&oldest_key);
+            }
+        }
+        let entry = self
+            .buckets
+            .entry(tenant.to_owned())
+            .or_insert((cap, now));
+        let elapsed = now.saturating_duration_since(entry.1).as_secs_f64();
+        entry.0 = (entry.0 + elapsed * rate_per_sec).min(cap);
+        entry.1 = now;
+        if entry.0 >= 1.0 {
+            entry.0 -= 1.0;
+            Ok(entry.0.floor() as u32)
+        } else {
+            let needed = 1.0 - entry.0;
+            let wait_secs = (needed / rate_per_sec).ceil().max(1.0) as u64;
+            Err(wait_secs)
+        }
+    }
+}
+
+fn extract_tenant_key(headers: &[(String, String)]) -> String {
+    for target in ["x-ctxir-tenant", "x-tenant-id"] {
+        if let Some((_, v)) = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(target))
+        {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+    }
+    for auth_hdr in ["authorization", "x-api-key"] {
+        if let Some((_, v)) = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(auth_hdr))
+        {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                let mut h = DefaultHasher::new();
+                trimmed.hash(&mut h);
+                return format!("key-{:016x}", h.finish());
+            }
+        }
+    }
+    "default".to_owned()
+}
+
 struct SharedState {
     config: ProxyConfig,
     upstreams: Vec<ParsedUpstream>,
@@ -1213,6 +1359,7 @@ struct SharedState {
     otlp_enabled: bool,
     otlp_tx: Option<SyncSender<Option<OtlpSpanRecord>>>,
     next_span_id: AtomicU64,
+    rate_limiter: Option<Mutex<TenantRateLimiter>>,
     #[cfg(feature = "tls")]
     tls_config: Arc<ClientConfig>,
     simulator: Mutex<PrefixCacheSimulator>,
@@ -1537,6 +1684,7 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
             "tls_enabled": cfg!(feature = "tls"),
             "custom_ca_loaded": state.custom_ca_loaded,
             "otlp_enabled": state.otlp_enabled,
+            "rate_limit_rpm": state.config.rate_limit_rpm,
             "upstream": state.config.upstream_base_url,
             "upstreams": replicas,
             "replica_health": health_map,
@@ -1596,6 +1744,52 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
     let mut is_stream = false;
     let mut healed_meta: Option<(&'static str, String, usize, f64, Option<String>)> = None;
     let mut affinity_key: Option<String> = None;
+
+    // Optional per-tenant token-bucket rate limiting on LLM API routes (never blocks /health or /metrics).
+    if method == "POST" && detect_route_protocol(&path).is_some() {
+        if let Some(ref rl_mutex) = state.rate_limiter {
+            let tenant = extract_tenant_key(&forward_headers);
+            let decision = rl_mutex.lock().map(|mut rl| rl.check(&tenant));
+            match decision {
+                Ok(Ok(remaining)) => {
+                    ctxir_resp_headers.push((
+                        "X-RateLimit-Limit".to_owned(),
+                        state.config.rate_limit_rpm.to_string(),
+                    ));
+                    ctxir_resp_headers
+                        .push(("X-RateLimit-Remaining".to_owned(), remaining.to_string()));
+                }
+                Ok(Err(retry_after)) => {
+                    if let Ok(mut m) = state.metrics.lock() {
+                        m.record_rate_limited();
+                    }
+                    let rl_headers = vec![
+                        ("Retry-After".to_owned(), retry_after.to_string()),
+                        (
+                            "X-RateLimit-Limit".to_owned(),
+                            state.config.rate_limit_rpm.to_string(),
+                        ),
+                        ("X-RateLimit-Remaining".to_owned(), "0".to_owned()),
+                    ];
+                    let err_json = json!({
+                        "error": "rate limit exceeded",
+                        "retry_after_seconds": retry_after,
+                    })
+                    .to_string();
+                    let _ = write_simple_response(
+                        &mut client,
+                        429,
+                        "Too Many Requests",
+                        "application/json",
+                        &rl_headers,
+                        err_json.as_bytes(),
+                    );
+                    return;
+                }
+                Err(_) => {}
+            }
+        }
+    }
 
     if method == "POST" && !outgoing_body.is_empty() && detect_route_protocol(&path).is_some() {
         let parsed: Value = match serde_json::from_slice(&outgoing_body) {
@@ -2018,7 +2212,12 @@ impl ProxyServer {
                 } else {
                     parsed.base_path.clone()
                 };
-                Some((parsed, path, config.otlp_service_name.clone()))
+                Some((
+                    parsed,
+                    path,
+                    config.otlp_service_name.clone(),
+                    config.otlp_headers.clone(),
+                ))
             }
             _ => None,
         };
@@ -2030,6 +2229,14 @@ impl ProxyServer {
             (None, None)
         };
         let otlp_stop_tx = otlp_tx.clone();
+        let rate_limiter = if config.rate_limit_rpm > 0 {
+            Some(Mutex::new(TenantRateLimiter::new(
+                config.rate_limit_rpm,
+                config.rate_limit_burst,
+            )))
+        } else {
+            None
+        };
 
         let simulator =
             PrefixCacheSimulator::new(config.kv_capacity_tokens, PricingModel::vllm_cluster());
@@ -2044,6 +2251,7 @@ impl ProxyServer {
             otlp_enabled,
             otlp_tx,
             next_span_id: AtomicU64::new(1),
+            rate_limiter,
             #[cfg(feature = "tls")]
             tls_config,
             simulator: Mutex::new(simulator),
@@ -2053,7 +2261,7 @@ impl ProxyServer {
         let stop_clone = Arc::clone(&stop_flag);
 
         let otlp_handle = match (otlp_parsed, otlp_rx) {
-            (Some((target, otlp_path, service_name)), Some(rx)) => {
+            (Some((target, otlp_path, service_name, otlp_headers)), Some(rx)) => {
                 let otlp_state = Arc::clone(&state);
                 Some(thread::spawn(move || {
                     while let Ok(Some(rec)) = rx.recv() {
@@ -2062,6 +2270,7 @@ impl ProxyServer {
                         let ok = export_otlp_span_once(
                             &target,
                             &otlp_path,
+                            &otlp_headers,
                             &bytes,
                             #[cfg(feature = "tls")]
                             &otlp_state.tls_config,
@@ -2922,6 +3131,119 @@ mod tests {
         );
         assert!(prom.contains("ctxir_proxy_otlp_spans_exported_total 1"));
         assert!(prom.contains("ctxir_proxy_otlp_export_errors_total 0"));
+        server.shutdown();
+    }
+
+    #[test]
+    fn rust_proxy_sends_otlp_auth_headers_and_enforces_per_tenant_rate_limit() {
+        let (up_addr, _seen) = start_stub_upstream();
+
+        // Capture OTLP request headers on stub collector
+        type HeaderList = Vec<(String, String)>;
+        let otel_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let otel_addr = otel_listener.local_addr().unwrap();
+        let otel_hdrs: Arc<Mutex<Vec<HeaderList>>> = Arc::new(Mutex::new(Vec::new()));
+        let otel_hdrs_clone = Arc::clone(&otel_hdrs);
+        thread::spawn(move || {
+            for stream in otel_listener.incoming().flatten() {
+                let mut stream = stream;
+                if let Ok(Some(ParsedHttpRequest { headers, .. })) =
+                    read_http_request(&stream, 1024 * 1024)
+                {
+                    otel_hdrs_clone.lock().unwrap().push(headers);
+                    let _ = write_simple_response(
+                        &mut stream,
+                        200,
+                        "OK",
+                        "application/json",
+                        &[],
+                        b"{}",
+                    );
+                }
+            }
+        });
+
+        let parsed_hdrs = parse_otlp_headers(
+            "Authorization=Bearer secret-saas-tok==, X-Honeycomb-Team=team-42",
+        );
+        assert_eq!(parsed_hdrs.len(), 2);
+        assert_eq!(parsed_hdrs[0].1, "Bearer secret-saas-tok==");
+
+        let cfg = ProxyConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            upstream_base_url: format!("http://{up_addr}"),
+            otlp_endpoint: Some(format!("http://{otel_addr}/v1/traces")),
+            otlp_headers: parsed_hdrs,
+            rate_limit_rpm: 60,
+            rate_limit_burst: 2,
+            ..ProxyConfig::default()
+        };
+        let mut server = ProxyServer::start(cfg).unwrap();
+        let addr = server.addr();
+
+        // Health reports rate_limit_rpm and NEVER leaks OTLP auth header values
+        let health = http_request(addr, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(health.contains("\"rate_limit_rpm\":60"));
+        assert!(!health.contains("secret-saas-tok"));
+
+        let body = json!({
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "Ping"}]
+        })
+        .to_string();
+        let req_a = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nX-Ctxir-Tenant: tenant-alpha\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let req_b = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nX-Ctxir-Tenant: tenant-beta\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+
+        // Tenant alpha: 2 burst requests allowed, 3rd hits HTTP 429 Too Many Requests!
+        let r1 = http_request(addr, &req_a);
+        assert!(r1.contains("200 OK"));
+        assert!(r1.contains("X-RateLimit-Limit: 60"));
+        assert!(r1.contains("X-RateLimit-Remaining: 1"));
+
+        let r2 = http_request(addr, &req_a);
+        assert!(r2.contains("200 OK"));
+        assert!(r2.contains("X-RateLimit-Remaining: 0"));
+
+        let r3 = http_request(addr, &req_a);
+        assert!(r3.contains("429 Too Many Requests"), "expected 429, got: {r3}");
+        assert!(r3.contains("Retry-After:"));
+        assert!(r3.contains("X-RateLimit-Remaining: 0"));
+
+        // Tenant beta has an independent bucket -> still succeeds with 200 OK!
+        let rb = http_request(addr, &req_b);
+        assert!(rb.contains("200 OK"));
+
+        // Wait for OTLP exporter to deliver headers and check SaaS auth headers
+        for _ in 0..40 {
+            if !otel_hdrs.lock().unwrap().is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let captured = otel_hdrs.lock().unwrap();
+        assert!(!captured.is_empty());
+        assert!(captured[0]
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == "Bearer secret-saas-tok=="));
+        assert!(captured[0]
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("x-honeycomb-team") && v == "team-42"));
+
+        let prom = http_request(
+            addr,
+            "GET /metrics/prometheus HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert!(prom.contains("ctxir_proxy_rate_limited_requests_total 1"));
+        assert!(!prom.contains("secret-saas-tok"));
         server.shutdown();
     }
 }

@@ -199,7 +199,7 @@ cmd /c "`"C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxili
 
 ---
 
-## 6. Post-`v1.3.0` Optional Enhancements
+## 6. Post-`v1.4.0` Optional Enhancements
 - Flip `ENABLE_PYPI_PUBLISH=true` (after registering PyPI Trusted Publisher on `pypi.org`) and/or publish `ctxir-core` / `ctxir-cli` / `ctxir-proxy` to `crates.io`.
-- Optional token-bucket / tenant-key rate limiting or multi-tenant quota headers in `ctxir-proxy`.
-- Optional `CTXIR_OTLP_HEADERS` support (e.g. `Authorization=Bearer ...`) for SaaS OpenTelemetry collectors (Honeycomb, Datadog, Grafana Cloud).
+- Optional inbound proxy bearer-token authentication (`--proxy-api-key` / `CTXIR_PROXY_API_KEY`) for multi-tenant internet-facing deployments.
+- Optional per-tenant daily token/dollar budget caps enforced directly inside `ctxir-proxy`.

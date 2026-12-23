@@ -73,6 +73,21 @@ spec:
             - name: CTXIR_OTLP_SERVICE_NAME
               value: {{ .Values.proxy.otlpServiceName | default "ctxir-proxy" | quote }}
             {{- end }}
+            {{- if .Values.proxy.otlpHeadersSecret.existingSecret }}
+            - name: CTXIR_OTLP_HEADERS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.proxy.otlpHeadersSecret.existingSecret }}
+                  key: {{ .Values.proxy.otlpHeadersSecret.key | default "otlp-headers" }}
+            {{- end }}
+            {{- if gt (int .Values.proxy.rateLimitRpm) 0 }}
+            - name: CTXIR_RATE_LIMIT_RPM
+              value: {{ .Values.proxy.rateLimitRpm | quote }}
+            {{- if gt (int .Values.proxy.rateLimitBurst) 0 }}
+            - name: CTXIR_RATE_LIMIT_BURST
+              value: {{ .Values.proxy.rateLimitBurst | quote }}
+            {{- end }}
+            {{- end }}
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
           resources:

@@ -2,7 +2,7 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::Duration;
 
-use ctxir_proxy::{ProxyConfig, ProxyServer};
+use ctxir_proxy::{parse_otlp_headers, ProxyConfig, ProxyServer};
 
 fn usage() -> &'static str {
     "ctxir-proxy — Native Rust HTTP/HTTPS (rustls) Prefix-Cache Reverse-Proxy Sidecar
@@ -12,13 +12,15 @@ USAGE:
               [--upstreams <url1,url2,...>] [--health-interval <secs>]
               [--health-path <path>] [--ca-cert <pem-path>]
               [--otlp-endpoint <http(s)://collector:4318/v1/traces>]
-              [--otlp-service-name <name>] [--anthropic-ttl 5m|1h]
-              [--strict-lint] [--no-extract-volatile]
+              [--otlp-service-name <name>] [--otlp-headers <k=v,k2=v2>]
+              [--rate-limit-rpm <n>] [--rate-limit-burst <n>]
+              [--anthropic-ttl 5m|1h] [--strict-lint] [--no-extract-volatile]
 
 ENVIRONMENT VARIABLES:
   CTXIR_HOST, CTXIR_PORT, CTXIR_UPSTREAM, CTXIR_UPSTREAMS,
   CTXIR_HEALTH_INTERVAL_S, CTXIR_HEALTH_PATH, CTXIR_CA_CERT,
-  CTXIR_OTLP_ENDPOINT, CTXIR_OTLP_SERVICE_NAME,
+  CTXIR_OTLP_ENDPOINT, CTXIR_OTLP_SERVICE_NAME, CTXIR_OTLP_HEADERS,
+  CTXIR_RATE_LIMIT_RPM, CTXIR_RATE_LIMIT_BURST,
   CTXIR_ANTHROPIC_TTL, CTXIR_STRICT_LINT, CTXIR_NO_EXTRACT_VOLATILE
 
 ENDPOINTS:
@@ -145,6 +147,35 @@ fn main() -> ExitCode {
                 } else {
                     eprintln!("error: --otlp-service-name requires a service name");
                     return ExitCode::FAILURE;
+                }
+            }
+            "--otlp-headers" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.otlp_headers = parse_otlp_headers(v);
+                } else {
+                    eprintln!("error: --otlp-headers requires comma-separated Key=Value pairs");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--rate-limit-rpm" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<u32>().ok()) {
+                    Some(n) => cfg.rate_limit_rpm = n,
+                    None => {
+                        eprintln!("error: --rate-limit-rpm requires a non-negative integer");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            "--rate-limit-burst" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<u32>().ok()) {
+                    Some(n) => cfg.rate_limit_burst = n,
+                    None => {
+                        eprintln!("error: --rate-limit-burst requires a non-negative integer");
+                        return ExitCode::FAILURE;
+                    }
                 }
             }
             "--strict-lint" => cfg.strict_lint = true,

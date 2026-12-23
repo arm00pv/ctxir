@@ -84,6 +84,9 @@ jobs:
             --set 'proxy.upstreams={http://vllm-0:8000,http://vllm-1:8000}' \
             --set proxy.customCa.existingSecret=corp-ca \
             --set proxy.otlpEndpoint=http://otel-collector:4318/v1/traces \
+            --set proxy.otlpHeadersSecret.existingSecret=otel-auth \
+            --set proxy.rateLimitRpm=120 \
+            --set proxy.rateLimitBurst=20 \
             --set serviceMonitor.enabled=true \
             --set podDisruptionBudget.enabled=true \
             --set grafanaDashboard.enabled=true > /dev/null

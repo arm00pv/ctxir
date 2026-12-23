@@ -2,6 +2,16 @@
 
 All notable changes to `ctxir` are documented in this file.
 
+## [1.4.0] - 2026-12-23
+
+SaaS OpenTelemetry OTLP auth headers (`--otlp-headers` / `CTXIR_OTLP_HEADERS`) and per-tenant token-bucket rate limiting (`--rate-limit-rpm` / `--rate-limit-burst`) across both Rust `ctxir-proxy`, Python `ctxir proxy`, and the Kubernetes Helm chart.
+
+### Added
+- **Phase 25 — SaaS OTLP Auth Headers & Per-Tenant Token-Bucket Rate Limiting**:
+  - Added standard OTEL `Key=Value` header parsing (`parse_otlp_headers`) and `--otlp-headers` / `CTXIR_OTLP_HEADERS` support (e.g. `Authorization=Bearer ...`, `X-Honeycomb-Team=...`) across Rust `ctxir-proxy` and Python `ctxir proxy`, strictly keeping credentials out of `/health`, `/metrics`, logs, and spans.
+  - Added bounded per-tenant continuous token-bucket rate limiting (`--rate-limit-rpm` / `CTXIR_RATE_LIMIT_RPM`, `--rate-limit-burst` / `CTXIR_RATE_LIMIT_BURST`) on LLM API routes keyed by `X-Ctxir-Tenant`, `X-Tenant-Id`, or hashed API key — returning `X-RateLimit-Limit` / `X-RateLimit-Remaining` on allowed requests and HTTP `429 Too Many Requests` + `Retry-After` on overflow while never blocking `/health`, `/metrics`, or `/ui`.
+  - Exposed `ctxir_proxy_rate_limited_requests_total` in Prometheus metrics, `rate_limit_rpm` in `GET /health`, and secret-backed `proxy.otlpHeadersSecret` + `proxy.rateLimitRpm` / `proxy.rateLimitBurst` in `charts/ctxir-proxy`.
+
 ## [1.3.0] - 2026-12-23
 
 Native non-blocking OpenTelemetry OTLP/JSON span push (`--otlp-endpoint` / `CTXIR_OTLP_ENDPOINT`) in both Rust `ctxir-proxy` and Python `ctxir proxy`, plus automated OCI Helm chart publishing to `oci://ghcr.io/arm00pv/charts/ctxir-proxy`.

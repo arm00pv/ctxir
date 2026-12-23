@@ -66,7 +66,13 @@ from ctxir.orchestrator import (
     async_fan_out_subagents,
     fan_out_subagents,
 )
-from ctxir.proxy import CtxirProxyServer, ProxyConfig, ProxyMetrics, heal_proxy_payload
+from ctxir.proxy import (
+    CtxirProxyServer,
+    ProxyConfig,
+    ProxyMetrics,
+    heal_proxy_payload,
+    parse_otlp_headers,
+)
 from ctxir.runtime import (
     AdaptiveSession,
     AsyncAdaptiveSession,
@@ -181,6 +187,7 @@ __all__ = [
     "lint_sequence",
     "messages_to_frame",
     "parse_mcp_tools",
+    "parse_otlp_headers",
     "parse_provider_response",
     "parse_version_tuple",
     "perform_update",
@@ -192,4 +199,4 @@ __all__ = [
     "wrap_openai_client",
 ]
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"

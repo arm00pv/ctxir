@@ -20,6 +20,7 @@ from ctxir import (
     check_for_update,
     compare_workloads,
     lint_sequence,
+    parse_otlp_headers,
     perform_update,
 )
 
@@ -160,6 +161,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--otlp-service-name",
         default=None,
         help="Service name for exported OTLP spans (env: CTXIR_OTLP_SERVICE_NAME, default: ctxir-proxy)",
+    )
+    p_proxy.add_argument(
+        "--otlp-headers",
+        default=None,
+        help="Optional comma-separated Key=Value headers for SaaS OTLP collectors (env: CTXIR_OTLP_HEADERS)",
+    )
+    p_proxy.add_argument(
+        "--rate-limit-rpm",
+        type=int,
+        default=None,
+        help="Optional per-tenant LLM request rate limit in requests/minute (env: CTXIR_RATE_LIMIT_RPM, 0=off)",
+    )
+    p_proxy.add_argument(
+        "--rate-limit-burst",
+        type=int,
+        default=None,
+        help="Optional token-bucket burst size (env: CTXIR_RATE_LIMIT_BURST, 0=rpm)",
     )
     p_proxy.add_argument(
         "--anthropic-ttl",
@@ -409,6 +427,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             ca_cert_path=args.ca_cert,
             otlp_endpoint=args.otlp_endpoint,
             otlp_service_name=args.otlp_service_name,
+            otlp_headers=parse_otlp_headers(args.otlp_headers) if args.otlp_headers else None,
+            rate_limit_rpm=args.rate_limit_rpm,
+            rate_limit_burst=args.rate_limit_burst,
             trace_recorder=recorder,
         )
         server = CtxirProxyServer(cfg)
