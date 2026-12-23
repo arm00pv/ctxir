@@ -2,6 +2,16 @@
 
 All notable changes to `ctxir` are documented in this file.
 
+## [1.8.0] - 2026-12-23
+
+Zero-downtime SaaS operations: live policy hot-reload (authenticated `POST /admin/policy/reload` + background `--policy-watch-interval` / `CTXIR_POLICY_WATCH_INTERVAL_S`) and crash-safe persistent rolling UTC-day tenant quota snapshots (`--state-file` / `CTXIR_STATE_FILE`) across Rust `ctxir-proxy`, Python `ctxir proxy`, Helm chart, OpenAPI 3.1 contract, and `@ctxir/sdk`.
+
+### Added
+- **Phase 29 — Live Policy Hot-Reload & Persistent Tenant Quota State**:
+  - Added authenticated `POST /admin/policy/reload` endpoint and optional background file-change watcher (`--policy-watch-interval` / `CTXIR_POLICY_WATCH_INTERVAL_S`) across Rust `ctxir-proxy` and Python `ctxir proxy`. Validates incoming JSON atomically (keeping the previous active policy intact and returning HTTP `422` on malformed edits), emits signed `"policy_reloaded"` webhooks, and tracks `ctxir_proxy_policy_reloads_total` / `ctxir_proxy_policy_reload_errors_total` in Prometheus.
+  - Added optional atomic disk-backed rolling UTC-day tenant quota snapshots (`--state-file` / `CTXIR_STATE_FILE`) using temp-file + rename replacement so intraday tenant token usage survives pod restarts and rolling updates while automatically resetting at UTC midnight.
+  - Exposed `policy_watch_enabled` & `state_file_enabled` in `GET /health`, added `proxy.policyWatchIntervalSeconds` & `proxy.statePersistence` (`existingClaim` PVC or `emptyDir`, compatible with `readOnlyRootFilesystem: true`) in `charts/ctxir-proxy`, documented `POST /admin/policy/reload` in OpenAPI 3.1, and added `client.reloadPolicy()` to `@ctxir/sdk`.
+
 ## [1.7.0] - 2026-12-23
 
 Multi-tenant product governance & billing/alerting integration: per-tenant JSON policy tiers (`--policy-file` / `CTXIR_POLICY_FILE`) with per-tenant RPM, burst, daily token quotas, and model allowlists (HTTP `403 Forbidden`), plus non-blocking HMAC-SHA256 signed event webhooks (`--webhook-url` / `CTXIR_WEBHOOK_URL`, `--webhook-secret` / `CTXIR_WEBHOOK_SECRET`) across Rust `ctxir-proxy`, Python `ctxir proxy`, Helm chart, OpenAPI 3.1 contract, and `@ctxir/sdk`.

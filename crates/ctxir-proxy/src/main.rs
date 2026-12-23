@@ -16,6 +16,7 @@ USAGE:
               [--rate-limit-rpm <n>] [--rate-limit-burst <n>]
               [--proxy-api-key <key>] [--tenant-daily-tokens <n>]
               [--cors-origin <origin>] [--policy-file <json-path>]
+              [--policy-watch-interval <secs>] [--state-file <json-path>]
               [--webhook-url <http(s)://...>] [--webhook-secret <secret>]
               [--anthropic-ttl 5m|1h] [--strict-lint] [--no-extract-volatile]
 
@@ -25,13 +26,15 @@ ENVIRONMENT VARIABLES:
   CTXIR_OTLP_ENDPOINT, CTXIR_OTLP_SERVICE_NAME, CTXIR_OTLP_HEADERS,
   CTXIR_RATE_LIMIT_RPM, CTXIR_RATE_LIMIT_BURST,
   CTXIR_PROXY_API_KEY, CTXIR_TENANT_DAILY_TOKENS, CTXIR_CORS_ORIGIN,
-  CTXIR_POLICY_FILE, CTXIR_WEBHOOK_URL, CTXIR_WEBHOOK_SECRET,
+  CTXIR_POLICY_FILE, CTXIR_POLICY_WATCH_INTERVAL_S, CTXIR_STATE_FILE,
+  CTXIR_WEBHOOK_URL, CTXIR_WEBHOOK_SECRET,
   CTXIR_ANTHROPIC_TTL, CTXIR_STRICT_LINT, CTXIR_NO_EXTRACT_VOLATILE
 
 ENDPOINTS:
   POST /v1/chat/completions   OpenAI / DeepSeek / Ollama / vLLM auto-healing proxy
   POST /v1/responses          OpenAI Responses API auto-healing proxy
   POST /v1/messages           Anthropic Messages API auto-healing proxy
+  POST /admin/policy/reload   Authenticated zero-downtime policy hot-reload
   GET  /ui                    Built-in live Web UI & prefix-heal playground
   GET  /openapi.json          OpenAPI 3.1.0 machine-readable API contract
   GET  /health                JSON liveness/readiness check
@@ -224,6 +227,31 @@ fn main() -> ExitCode {
                     }
                 } else {
                     eprintln!("error: --policy-file requires a JSON file path");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--policy-watch-interval" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<f64>().ok()) {
+                    Some(secs) if secs >= 0.0 => {
+                        cfg.policy_watch_interval_ms = (secs * 1000.0).round() as u64;
+                    }
+                    _ => {
+                        eprintln!(
+                            "error: --policy-watch-interval requires a non-negative number of seconds"
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            "--state-file" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    if !v.is_empty() {
+                        cfg.state_file = Some(v.clone());
+                    }
+                } else {
+                    eprintln!("error: --state-file requires a JSON file path");
                     return ExitCode::FAILURE;
                 }
             }

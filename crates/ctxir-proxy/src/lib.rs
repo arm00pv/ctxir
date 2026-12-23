@@ -12,9 +12,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -76,7 +77,11 @@ pub struct ProxyConfig {
     pub cors_allow_origin: Option<String>,
     /// Optional path to a JSON file defining per-tenant policy tiers (`rpm`, `burst`, `daily_tokens`, `allowed_models`).
     pub policy_file: Option<String>,
-    /// Optional HTTP(S) webhook URL for non-blocking signed governance events (`quota_exceeded`, `rate_limited`, `policy_denied`, `replica_failover`).
+    /// Optional background poll interval in milliseconds to hot-reload `policy_file` on change (`0` disables watching).
+    pub policy_watch_interval_ms: u64,
+    /// Optional JSON file path to persist rolling UTC-day per-tenant token usage across restarts.
+    pub state_file: Option<String>,
+    /// Optional HTTP(S) webhook URL for non-blocking signed governance events (`quota_exceeded`, `rate_limited`, `policy_denied`, `replica_failover`, `policy_reloaded`).
     pub webhook_url: Option<String>,
     /// Optional HMAC-SHA256 signing secret for `X-Ctxir-Signature-256: sha256=<hex>` webhook headers (never logged or exposed).
     pub webhook_secret: Option<String>,
@@ -108,6 +113,8 @@ impl Default for ProxyConfig {
             tenant_daily_tokens: 0,
             cors_allow_origin: None,
             policy_file: None,
+            policy_watch_interval_ms: 0,
+            state_file: None,
             webhook_url: None,
             webhook_secret: None,
         }
@@ -533,6 +540,19 @@ impl ProxyConfig {
                 cfg.policy_file = Some(trimmed.to_owned());
             }
         }
+        if let Ok(v) = std::env::var("CTXIR_POLICY_WATCH_INTERVAL_S") {
+            if let Ok(secs) = v.trim().parse::<f64>() {
+                if secs > 0.0 {
+                    cfg.policy_watch_interval_ms = (secs * 1000.0).round() as u64;
+                }
+            }
+        }
+        if let Ok(v) = std::env::var("CTXIR_STATE_FILE") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                cfg.state_file = Some(trimmed.to_owned());
+            }
+        }
         if let Ok(v) = std::env::var("CTXIR_WEBHOOK_URL") {
             let trimmed = v.trim();
             if !trimmed.is_empty() {
@@ -561,6 +581,8 @@ pub struct ProxyMetrics {
     pub unauthorized_requests: u64,
     pub quota_exceeded_requests: u64,
     pub policy_denied_requests: u64,
+    pub policy_reloads: u64,
+    pub policy_reload_errors: u64,
     pub otlp_spans_exported: u64,
     pub otlp_export_errors: u64,
     pub webhooks_delivered: u64,
@@ -656,6 +678,15 @@ impl ProxyMetrics {
         self.policy_denied_requests += 1;
     }
 
+    pub fn record_policy_reloaded(&mut self) -> u64 {
+        self.policy_reloads += 1;
+        self.policy_reloads
+    }
+
+    pub fn record_policy_reload_error(&mut self) {
+        self.policy_reload_errors += 1;
+    }
+
     pub fn record_webhook_delivered(&mut self) {
         self.webhooks_delivered += 1;
     }
@@ -713,6 +744,8 @@ impl ProxyMetrics {
             "unauthorized_requests": self.unauthorized_requests,
             "quota_exceeded_requests": self.quota_exceeded_requests,
             "policy_denied_requests": self.policy_denied_requests,
+            "policy_reloads": self.policy_reloads,
+            "policy_reload_errors": self.policy_reload_errors,
             "otlp_spans_exported": self.otlp_spans_exported,
             "otlp_export_errors": self.otlp_export_errors,
             "webhooks_delivered": self.webhooks_delivered,
@@ -760,6 +793,12 @@ impl ProxyMetrics {
             "# HELP ctxir_proxy_policy_denied_requests_total Requests rejected with HTTP 403 by per-tenant model allowlist policy.".to_owned(),
             "# TYPE ctxir_proxy_policy_denied_requests_total counter".to_owned(),
             format!("ctxir_proxy_policy_denied_requests_total {}", self.policy_denied_requests),
+            "# HELP ctxir_proxy_policy_reloads_total Successful live policy file hot-reloads (via admin API or file watch).".to_owned(),
+            "# TYPE ctxir_proxy_policy_reloads_total counter".to_owned(),
+            format!("ctxir_proxy_policy_reloads_total {}", self.policy_reloads),
+            "# HELP ctxir_proxy_policy_reload_errors_total Failed live policy reload attempts (previous policy preserved).".to_owned(),
+            "# TYPE ctxir_proxy_policy_reload_errors_total counter".to_owned(),
+            format!("ctxir_proxy_policy_reload_errors_total {}", self.policy_reload_errors),
             "# HELP ctxir_proxy_otlp_spans_exported_total OpenTelemetry OTLP/JSON spans successfully pushed to the configured collector.".to_owned(),
             "# TYPE ctxir_proxy_otlp_spans_exported_total counter".to_owned(),
             format!("ctxir_proxy_otlp_spans_exported_total {}", self.otlp_spans_exported),
@@ -1798,14 +1837,69 @@ fn current_utc_day_and_remaining_secs() -> (u64, u64) {
 struct TenantDailyTokenQuota {
     day_epoch: u64,
     usage: BTreeMap<String, u64>,
+    state_file: Option<String>,
 }
 
 impl TenantDailyTokenQuota {
-    fn new() -> Self {
-        let (day, _) = current_utc_day_and_remaining_secs();
-        Self {
-            day_epoch: day,
-            usage: BTreeMap::new(),
+    fn new(state_file: Option<String>) -> Result<Self, String> {
+        let (today, _) = current_utc_day_and_remaining_secs();
+        let mut usage = BTreeMap::new();
+        if let Some(ref path) = state_file {
+            if Path::new(path).is_file() {
+                let raw = std::fs::read_to_string(path)
+                    .map_err(|e| format!("failed to read state file `{path}`: {e}"))?;
+                let parsed: Value = serde_json::from_str(&raw)
+                    .map_err(|e| format!("invalid JSON in state file `{path}`: {e}"))?;
+                let saved_day = parsed.get("day_epoch").and_then(|v| v.as_u64());
+                if saved_day == Some(today) {
+                    if let Some(map) = parsed
+                        .get("tenant_tokens_today")
+                        .and_then(|v| v.as_object())
+                    {
+                        for (tenant, val) in map {
+                            if let Some(n) = val.as_u64() {
+                                if usage.len() < 4096 {
+                                    usage.insert(tenant.clone(), n);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            day_epoch: today,
+            usage,
+            state_file,
+        })
+    }
+
+    fn usage_snapshot(&self) -> BTreeMap<String, u64> {
+        self.usage.clone()
+    }
+
+    fn persist(&self) {
+        let Some(ref path) = self.state_file else {
+            return;
+        };
+        let p = Path::new(path);
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        let payload = json!({
+            "version": 1,
+            "day_epoch": self.day_epoch,
+            "tenant_tokens_today": self.usage,
+        });
+        let Ok(bytes) = serde_json::to_vec(&payload) else {
+            return;
+        };
+        let tmp_path = format!("{path}.tmp.{}", std::process::id());
+        if std::fs::write(&tmp_path, &bytes).is_ok() && std::fs::rename(&tmp_path, path).is_err() {
+            let _ = std::fs::write(path, &bytes);
+            let _ = std::fs::remove_file(&tmp_path);
         }
     }
 
@@ -1831,6 +1925,7 @@ impl TenantDailyTokenQuota {
         if self.usage.len() < 4096 || self.usage.contains_key(tenant) {
             self.usage.insert(tenant.to_owned(), next);
         }
+        self.persist();
         Ok((next, daily_limit.saturating_sub(next), rolled))
     }
 }
@@ -1896,7 +1991,7 @@ struct SharedState {
     webhook_enabled: bool,
     webhook_tx: Option<SyncSender<Option<WebhookEventRecord>>>,
     next_span_id: AtomicU64,
-    policy: Option<PolicyConfig>,
+    policy: RwLock<Option<PolicyConfig>>,
     rate_limiter: Mutex<TenantRateLimiter>,
     daily_quota: Mutex<TenantDailyTokenQuota>,
     #[cfg(feature = "tls")]
@@ -1906,21 +2001,63 @@ struct SharedState {
 }
 
 impl SharedState {
+    fn has_policy(&self) -> bool {
+        self.policy
+            .read()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
+    }
+
     fn resolve_policy(&self, tenant: &str) -> ResolvedTenantPolicy {
-        match &self.policy {
-            Some(p) => p.resolve(
-                tenant,
-                self.config.rate_limit_rpm,
-                self.config.rate_limit_burst,
-                self.config.tenant_daily_tokens,
-            ),
-            None => ResolvedTenantPolicy {
-                rpm: self.config.rate_limit_rpm,
-                burst: self.config.rate_limit_burst,
-                daily_tokens: self.config.tenant_daily_tokens,
-                allowed_models: Vec::new(),
-            },
+        if let Ok(guard) = self.policy.read() {
+            if let Some(ref p) = *guard {
+                return p.resolve(
+                    tenant,
+                    self.config.rate_limit_rpm,
+                    self.config.rate_limit_burst,
+                    self.config.tenant_daily_tokens,
+                );
+            }
         }
+        ResolvedTenantPolicy {
+            rpm: self.config.rate_limit_rpm,
+            burst: self.config.rate_limit_burst,
+            daily_tokens: self.config.tenant_daily_tokens,
+            allowed_models: Vec::new(),
+        }
+    }
+
+    fn reload_policy_from_disk(&self, source: &str) -> Result<(usize, u64), String> {
+        let Some(ref path) = self.config.policy_file else {
+            return Err("no --policy-file configured".to_owned());
+        };
+        let new_policy = match PolicyConfig::from_json_file(path) {
+            Ok(p) => p,
+            Err(e) => {
+                if let Ok(mut m) = self.metrics.lock() {
+                    m.record_policy_reload_error();
+                }
+                return Err(e);
+            }
+        };
+        let tenants_count = new_policy.tenants.len();
+        if let Ok(mut guard) = self.policy.write() {
+            *guard = Some(new_policy);
+        }
+        let reload_count = self
+            .metrics
+            .lock()
+            .map(|mut m| m.record_policy_reloaded())
+            .unwrap_or(1);
+        self.emit_webhook(
+            "policy_reloaded",
+            json!({
+                "source": source,
+                "tenants_count": tenants_count,
+                "reload_count": reload_count,
+            }),
+        );
+        Ok((tenants_count, reload_count))
     }
 
     fn emit_webhook(&self, event_type: &'static str, data: Value) {
@@ -2327,6 +2464,78 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
         return;
     }
 
+    if method == "POST" && clean_path == "/admin/policy/reload" {
+        if let Some(ref expected_key) = state.config.proxy_api_key {
+            if !verify_proxy_auth(expected_key, &headers) {
+                if let Ok(mut m) = state.metrics.lock() {
+                    m.record_unauthorized();
+                }
+                let mut auth_hdrs = cors_headers_for(cors_origin, false);
+                auth_hdrs.push((
+                    "WWW-Authenticate".to_owned(),
+                    "Bearer realm=\"ctxir-proxy\"".to_owned(),
+                ));
+                let err = json!({"error": "unauthorized: valid X-Ctxir-Api-Key or Bearer token required"}).to_string();
+                let _ = write_simple_response(
+                    &mut client,
+                    401,
+                    "Unauthorized",
+                    "application/json",
+                    &auth_hdrs,
+                    err.as_bytes(),
+                );
+                return;
+            }
+        }
+        let resp_hdrs = cors_headers_for(cors_origin, false);
+        if state.config.policy_file.is_none() {
+            let err = json!({"reloaded": false, "error": "no --policy-file configured"}).to_string();
+            let _ = write_simple_response(
+                &mut client,
+                400,
+                "Bad Request",
+                "application/json",
+                &resp_hdrs,
+                err.as_bytes(),
+            );
+            return;
+        }
+        match state.reload_policy_from_disk("admin_api") {
+            Ok((tenants_count, reload_count)) => {
+                let body = json!({
+                    "reloaded": true,
+                    "tenants_count": tenants_count,
+                    "reload_count": reload_count,
+                })
+                .to_string();
+                let _ = write_simple_response(
+                    &mut client,
+                    200,
+                    "OK",
+                    "application/json",
+                    &resp_hdrs,
+                    body.as_bytes(),
+                );
+            }
+            Err(msg) => {
+                let body = json!({
+                    "reloaded": false,
+                    "error": msg,
+                })
+                .to_string();
+                let _ = write_simple_response(
+                    &mut client,
+                    422,
+                    "Unprocessable Entity",
+                    "application/json",
+                    &resp_hdrs,
+                    body.as_bytes(),
+                );
+            }
+        }
+        return;
+    }
+
     if method == "GET" && clean_path == "/health" {
         let replicas: Vec<&str> = state.upstreams.iter().map(|u| u.raw_url.as_str()).collect();
         let health_map = state
@@ -2343,7 +2552,9 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
             "otlp_enabled": state.otlp_enabled,
             "proxy_auth_enabled": state.config.proxy_api_key.is_some(),
             "cors_enabled": cors_origin.is_some(),
-            "policy_loaded": state.policy.is_some(),
+            "policy_loaded": state.has_policy(),
+            "policy_watch_enabled": state.config.policy_file.is_some() && state.config.policy_watch_interval_ms > 0,
+            "state_file_enabled": state.config.state_file.is_some(),
             "webhook_enabled": state.webhook_enabled,
             "rate_limit_rpm": state.config.rate_limit_rpm,
             "tenant_daily_tokens": state.config.tenant_daily_tokens,
@@ -2972,8 +3183,10 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
 pub struct ProxyServer {
     addr: SocketAddr,
     stop_flag: Arc<AtomicBool>,
+    state: Arc<SharedState>,
     handle: Option<thread::JoinHandle<()>>,
     probe_handle: Option<thread::JoinHandle<()>>,
+    policy_watch_handle: Option<thread::JoinHandle<()>>,
     otlp_stop_tx: Option<SyncSender<Option<OtlpSpanRecord>>>,
     otlp_handle: Option<thread::JoinHandle<()>>,
     webhook_stop_tx: Option<SyncSender<Option<WebhookEventRecord>>>,
@@ -3045,6 +3258,10 @@ impl ProxyServer {
             _ => None,
         };
         let otlp_enabled = otlp_parsed.is_some();
+        let initial_policy_bytes = match config.policy_file.as_deref() {
+            Some(path) if !path.trim().is_empty() => std::fs::read(path).ok(),
+            _ => None,
+        };
         let policy = match config.policy_file.as_deref() {
             Some(path) if !path.trim().is_empty() => Some(PolicyConfig::from_json_file(path)?),
             _ => None,
@@ -3078,14 +3295,21 @@ impl ProxyServer {
         };
         let otlp_stop_tx = otlp_tx.clone();
         let rate_limiter = Mutex::new(TenantRateLimiter::new());
-        let daily_quota = Mutex::new(TenantDailyTokenQuota::new());
+        let quota_tracker = TenantDailyTokenQuota::new(config.state_file.clone())?;
+        let restored_usage = quota_tracker.usage_snapshot();
+        let daily_quota = Mutex::new(quota_tracker);
 
         let simulator =
             PrefixCacheSimulator::new(config.kv_capacity_tokens, PricingModel::vllm_cluster());
         let mut metrics = ProxyMetrics::default();
         let canonical_urls: Vec<String> = upstreams.iter().map(|u| u.raw_url.clone()).collect();
         metrics.init_replicas(&canonical_urls);
+        for (tenant, used) in restored_usage {
+            metrics.set_tenant_tokens_today(&tenant, used);
+        }
         let probe_interval_ms = config.health_check_interval_ms;
+        let policy_watch_interval_ms = config.policy_watch_interval_ms;
+        let policy_watch_path = config.policy_file.clone();
         let state = Arc::new(SharedState {
             config,
             upstreams,
@@ -3095,7 +3319,7 @@ impl ProxyServer {
             webhook_enabled,
             webhook_tx,
             next_span_id: AtomicU64::new(1),
-            policy,
+            policy: RwLock::new(policy),
             rate_limiter,
             daily_quota,
             #[cfg(feature = "tls")]
@@ -3190,6 +3414,40 @@ impl ProxyServer {
             None
         };
 
+        let policy_watch_handle = if policy_watch_interval_ms > 0 {
+            if let Some(watch_path) = policy_watch_path {
+                let watch_state = Arc::clone(&state);
+                let watch_stop = Arc::clone(&stop_flag);
+                let mut last_bytes = initial_policy_bytes.unwrap_or_default();
+                Some(thread::spawn(move || {
+                    while !watch_stop.load(Ordering::Relaxed) {
+                        let mut slept = 0u64;
+                        while slept < policy_watch_interval_ms
+                            && !watch_stop.load(Ordering::Relaxed)
+                        {
+                            let step = (policy_watch_interval_ms - slept).min(25);
+                            thread::sleep(Duration::from_millis(step));
+                            slept += step;
+                        }
+                        if watch_stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if let Ok(cur_bytes) = std::fs::read(&watch_path) {
+                            if cur_bytes != last_bytes {
+                                last_bytes = cur_bytes;
+                                let _ = watch_state.reload_policy_from_disk("file_watch");
+                            }
+                        }
+                    }
+                }))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let server_state = Arc::clone(&state);
         let handle = thread::spawn(move || {
             while !stop_clone.load(Ordering::Relaxed) {
                 match listener.accept() {
@@ -3209,8 +3467,10 @@ impl ProxyServer {
         Ok(Self {
             addr,
             stop_flag,
+            state: server_state,
             handle: Some(handle),
             probe_handle,
+            policy_watch_handle,
             otlp_stop_tx,
             otlp_handle,
             webhook_stop_tx,
@@ -3233,6 +3493,12 @@ impl ProxyServer {
         }
         if let Some(ph) = self.probe_handle.take() {
             let _ = ph.join();
+        }
+        if let Some(pwh) = self.policy_watch_handle.take() {
+            let _ = pwh.join();
+        }
+        if let Ok(q) = self.state.daily_quota.lock() {
+            q.persist();
         }
         if let Some(tx) = self.otlp_stop_tx.take() {
             let _ = tx.send(None);
@@ -4427,5 +4693,155 @@ mod tests {
 
         server.shutdown();
         let _ = std::fs::remove_file(&policy_path);
+    }
+
+    #[test]
+    fn rust_proxy_hot_reloads_policy_via_admin_and_watch_and_persists_quota_state() {
+        let (up_addr, _seen) = start_stub_upstream();
+        let uniq = unix_time_nanos();
+        let policy_path = std::env::temp_dir().join(format!("ctxir_hot_policy_{uniq}.json"));
+        let state_path = std::env::temp_dir().join(format!("ctxir_quota_state_{uniq}.json"));
+
+        std::fs::write(
+            &policy_path,
+            json!({
+                "default": { "daily_tokens": 500, "allowed_models": ["gpt-4o-mini"] },
+                "tenants": {
+                    "acme": { "daily_tokens": 500, "allowed_models": ["gpt-4o-mini"] }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let cfg = ProxyConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            upstream_base_url: format!("http://{up_addr}"),
+            proxy_api_key: Some("admin-key-88".to_owned()),
+            policy_file: Some(policy_path.to_string_lossy().into_owned()),
+            policy_watch_interval_ms: 50,
+            state_file: Some(state_path.to_string_lossy().into_owned()),
+            ..ProxyConfig::default()
+        };
+        let mut server = ProxyServer::start(cfg.clone()).unwrap();
+        let addr = server.addr();
+
+        let health = http_request(addr, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(health.contains("\"policy_watch_enabled\":true"));
+        assert!(health.contains("\"state_file_enabled\":true"));
+
+        // 1. Unauthenticated POST /admin/policy/reload -> 401
+        let unauth = http_request(
+            addr,
+            "POST /admin/policy/reload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert!(unauth.contains("401 Unauthorized"), "got: {unauth}");
+
+        // 2. Initial policy blocks gpt-4o (403) and allows gpt-4o-mini (200) -> persists quota usage
+        let body_4o = json!({
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "hello world"}]
+        })
+        .to_string();
+        let body_mini = json!({
+            "model": "gpt-4o-mini",
+            "messages": [{"role": "user", "content": "hello world"}]
+        })
+        .to_string();
+        let req_4o = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nX-Ctxir-Api-Key: admin-key-88\r\nX-Ctxir-Tenant: acme\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body_4o.len(),
+            body_4o
+        );
+        let req_mini = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nX-Ctxir-Api-Key: admin-key-88\r\nX-Ctxir-Tenant: acme\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body_mini.len(),
+            body_mini
+        );
+        assert!(http_request(addr, &req_4o).contains("403 Forbidden"));
+        let mini_resp = http_request(addr, &req_mini);
+        assert!(mini_resp.contains("200 OK"), "got: {mini_resp}");
+        assert!(mini_resp.contains("X-Ctxir-Tenant-Tokens-Limit: 500"));
+
+        // 3. Upgrade acme's policy on disk & trigger authenticated POST /admin/policy/reload
+        std::fs::write(
+            &policy_path,
+            json!({
+                "default": { "daily_tokens": 500, "allowed_models": ["gpt-4o-mini"] },
+                "tenants": {
+                    "acme": { "daily_tokens": 1200, "allowed_models": ["gpt-4o", "gpt-4o-mini"] }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let reload_req = "POST /admin/policy/reload HTTP/1.1\r\nHost: localhost\r\nX-Ctxir-Api-Key: admin-key-88\r\nContent-Length: 0\r\n\r\n";
+        let reload_resp = http_request(addr, reload_req);
+        assert!(reload_resp.contains("200 OK"), "got: {reload_resp}");
+        assert!(reload_resp.contains("\"reloaded\":true"));
+
+        // acme can now use gpt-4o immediately with 1200 limit
+        let ok_4o = http_request(addr, &req_4o);
+        assert!(ok_4o.contains("200 OK"), "got: {ok_4o}");
+        assert!(ok_4o.contains("X-Ctxir-Tenant-Tokens-Limit: 1200"));
+
+        // 4. Corrupt policy JSON -> POST /admin/policy/reload returns 422 AND preserves active policy!
+        std::fs::write(&policy_path, "{broken json").unwrap();
+        let bad_reload = http_request(addr, reload_req);
+        assert!(
+            bad_reload.contains("422 Unprocessable Entity"),
+            "got: {bad_reload}"
+        );
+        assert!(http_request(addr, &req_4o).contains("200 OK"));
+
+        // 5. Write valid policy with daily_tokens=2500 and wait for background file watcher to auto-reload
+        std::fs::write(
+            &policy_path,
+            json!({
+                "tenants": {
+                    "acme": { "daily_tokens": 2500, "allowed_models": ["gpt-4o", "gpt-4o-mini"] }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut watched_ok = false;
+        while Instant::now() < deadline {
+            let r = http_request(addr, &req_4o);
+            if r.contains("X-Ctxir-Tenant-Tokens-Limit: 2500") {
+                watched_ok = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        assert!(watched_ok, "background policy watcher did not auto-reload");
+
+        // Capture metrics before restart
+        let m_before = http_request(addr, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let (_, m_body) = m_before.split_once("\r\n\r\n").unwrap();
+        let snap_before: Value = serde_json::from_str(m_body).unwrap();
+        let used_before = snap_before["tenant_tokens_today"]["acme"].as_u64().unwrap();
+        assert!(used_before > 0);
+        assert!(snap_before["policy_reloads"].as_u64().unwrap() >= 2);
+        assert!(snap_before["policy_reload_errors"].as_u64().unwrap() >= 1);
+
+        server.shutdown();
+
+        // 6. Restart brand-new ProxyServer pointing at the same state_file -> usage is restored!
+        let mut server2 = ProxyServer::start(cfg).unwrap();
+        let addr2 = server2.addr();
+        let m_after = http_request(addr2, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let (_, m2_body) = m_after.split_once("\r\n\r\n").unwrap();
+        let snap_after: Value = serde_json::from_str(m2_body).unwrap();
+        assert_eq!(
+            snap_after["tenant_tokens_today"]["acme"].as_u64(),
+            Some(used_before)
+        );
+        server2.shutdown();
+
+        let _ = std::fs::remove_file(&policy_path);
+        let _ = std::fs::remove_file(&state_path);
     }
 }

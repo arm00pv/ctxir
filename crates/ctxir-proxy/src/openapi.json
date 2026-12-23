@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "ctxir Prefix-Cache Reverse Proxy API",
-    "version": "1.7.0",
+    "version": "1.8.0",
     "summary": "Prefix-cache-safe LLM reverse proxy, multi-replica HRW affinity router, and multi-tenant gateway",
     "description": "Language-agnostic HTTP/HTTPS reverse proxy that automatically heals cache-busting volatile metadata out of system prompts, canonicalizes tool/MCP schemas, routes multi-turn sessions via BLAKE3 Rendezvous (HRW) hashing, enforces per-tenant policy tiers (RPM, token quotas, model allowlists), and emits HMAC-SHA256 signed governance webhooks.",
     "license": {
@@ -99,6 +99,8 @@
           "proxy_auth_enabled": { "type": "boolean" },
           "cors_enabled": { "type": "boolean" },
           "policy_loaded": { "type": "boolean" },
+          "policy_watch_enabled": { "type": "boolean" },
+          "state_file_enabled": { "type": "boolean" },
           "webhook_enabled": { "type": "boolean" },
           "rate_limit_rpm": { "type": "integer" },
           "tenant_daily_tokens": { "type": "integer" },
@@ -135,6 +137,8 @@
           "unauthorized_requests": { "type": "integer" },
           "quota_exceeded_requests": { "type": "integer" },
           "policy_denied_requests": { "type": "integer" },
+          "policy_reloads": { "type": "integer" },
+          "policy_reload_errors": { "type": "integer" },
           "otlp_spans_exported": { "type": "integer" },
           "otlp_export_errors": { "type": "integer" },
           "webhooks_delivered": { "type": "integer" },
@@ -187,13 +191,23 @@
           "tokens_limit": { "type": "integer" }
         }
       },
+      "PolicyReloadResponse": {
+        "type": "object",
+        "required": ["reloaded"],
+        "properties": {
+          "reloaded": { "type": "boolean" },
+          "tenants_count": { "type": "integer" },
+          "reload_count": { "type": "integer" },
+          "error": { "type": "string" }
+        }
+      },
       "WebhookEvent": {
         "type": "object",
         "required": ["event", "timestamp_unix_ms", "service", "version", "data"],
         "properties": {
           "event": {
             "type": "string",
-            "enum": ["quota_exceeded", "rate_limited", "policy_denied", "replica_failover"]
+            "enum": ["quota_exceeded", "rate_limited", "policy_denied", "replica_failover", "policy_reloaded"]
           },
           "timestamp_unix_ms": { "type": "integer" },
           "service": { "type": "string" },
@@ -268,6 +282,35 @@
           "200": {
             "description": "HTML dashboard",
             "content": { "text/html": { "schema": { "type": "string" } } }
+          }
+        }
+      }
+    },
+    "/admin/policy/reload": {
+      "post": {
+        "operationId": "reloadPolicy",
+        "summary": "Atomically hot-reload the configured --policy-file from disk without restarting",
+        "security": [{ "CtxirApiKeyAuth": [] }, { "BearerAuth": [] }, {}],
+        "responses": {
+          "200": {
+            "description": "Policy file validated and swapped into active memory",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/PolicyReloadResponse" }
+              }
+            }
+          },
+          "400": {
+            "description": "No --policy-file is configured on this proxy",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PolicyReloadResponse" } } }
+          },
+          "401": {
+            "description": "Unauthorized when proxy auth is enabled",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          },
+          "422": {
+            "description": "Policy file failed JSON/schema validation; previous active policy preserved",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PolicyReloadResponse" } } }
           }
         }
       }

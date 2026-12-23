@@ -6,6 +6,7 @@ import type {
   InspectResponse,
   InspectRoutePath,
   MetricsSnapshot,
+  PolicyReloadResponse,
   ProxyCallResult,
   RequestCallOptions,
   SdkFetchOptions,
@@ -217,6 +218,17 @@ export class CtxirClient {
     });
     if (!res.ok) await this.throwForError(res);
     return (await res.json()) as InspectResponse;
+  }
+
+  /** Trigger a zero-downtime hot-reload of the proxy's configured `--policy-file`. */
+  async reloadPolicy(opts?: RequestCallOptions): Promise<PolicyReloadResponse> {
+    const res = await this.fetchImpl(`${this.baseUrl}/admin/policy/reload`, {
+      method: "POST",
+      headers: this.buildHeaders(opts, false),
+      signal: opts?.signal,
+    });
+    if (!res.ok) await this.throwForError(res);
+    return (await res.json()) as PolicyReloadResponse;
   }
 
   private async postProxy<T>(

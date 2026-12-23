@@ -200,11 +200,13 @@ cmd /c "`"C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxili
 
 ---
 
-## 6. Phase 28 (`v1.7.0`) & Next Product / Extension Platform Milestones
+## 6. Phase 28–29 (`v1.7.0`–`v1.8.0`) & Next Product / Extension Platform Milestones
 - **Phase 28 (`v1.7.0`, Done)**: Implemented per-tenant JSON policy tiers (`--policy-file` / `CTXIR_POLICY_FILE` supporting `default` + `tenants` overrides for `rpm`, `burst`, `daily_tokens`, and `allowed_models` with exact/trailing-`*` wildcards and HTTP `403 Forbidden`) and non-blocking background governance webhooks (`--webhook-url`, `--webhook-secret`) signed via zero-crate pure-Rust FIPS 180-4 SHA-256 / RFC 2104 HMAC-SHA256 (`X-Ctxir-Signature-256: sha256=<hex>`, `X-Ctxir-Event: quota_exceeded|rate_limited|policy_denied|replica_failover`), mirrored in Python `ctxir proxy`, Helm (`proxy.policyConfigMap`, `proxy.webhookUrl`, `proxy.webhookSecret`), OpenAPI 3.1, and `@ctxir/sdk` (`verifyWebhookSignature` using WebCrypto `crypto.subtle` + `CtxirHttpError.isPolicyDenied`).
-- **Design Invariants Noted in Phase 28**:
+- **Phase 29 (`v1.8.0`, Done)**: Added zero-downtime live policy hot-reload (authenticated `POST /admin/policy/reload` + background `--policy-watch-interval` / `CTXIR_POLICY_WATCH_INTERVAL_S` polling raw policy file bytes so it works reliably across Kubernetes ConfigMap symlink swaps and coarse OS mtime granularity, atomically preserving the last valid policy on malformed JSON and emitting `"policy_reloaded"` webhooks) plus atomic temp-file+rename persistent rolling UTC-day tenant quota snapshots (`--state-file` / `CTXIR_STATE_FILE`, Helm `proxy.statePersistence` with `existingClaim` or `emptyDir` under `readOnlyRootFilesystem: true`, and `client.reloadPolicy()` in `@ctxir/sdk`).
+- **Design Invariants Noted in Phases 28–29**:
   - Represent `TenantPolicy.allowed_models` as `Option<Vec<String>>` (Rust) / `list[str] | None` (Python) so an enterprise tenant specifying `"allowed_models": []` explicitly overrides a restricted `default.allowed_models` back to unrestricted, whereas omitting the field inherits `default`.
   - Include CORS response headers on `401`, `403`, and `429` error responses so browser and IDE extensions can inspect structured error JSON (`error`, `model`, `allowed_models`, `retry_after_seconds`) without opaque CORS failures.
+  - Compare raw policy file bytes (not filesystem `mtime` alone) in the policy watch thread so fast updates and Kubernetes ConfigMap `..data` symlink flips never miss a reload due to 1-second timestamp granularity, while updating `last_bytes` on change so malformed files log a single reload error instead of spamming every interval.
 - **Next Milestones**:
-  - **Live Policy Hot-Reload (`SIGHUP` / mtime watch or authenticated `POST /admin/policy/reload`)** + **Persistent Quota / Usage Snapshots** so SaaS deployments can update tenant plans without restarting pods or losing intraday token counts.
+  - **Admin Usage & Policy Read-Only Introspection API (`GET /admin/tenants`, `GET /admin/policy`) + Web UI Governance Panel** so product dashboards and operators can inspect active tenant tiers, live daily token burn, and trigger one-click policy reloads directly from `/ui` or `@ctxir/sdk`.
   - **PyPI, npm (`@ctxir/sdk`) & `crates.io` Registry Publishing** once registry credentials / OIDC Trusted Publishers are configured.

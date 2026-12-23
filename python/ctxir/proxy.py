@@ -296,13 +296,64 @@ def _verify_proxy_auth(expected_key: str, headers: Any) -> bool:
 
 
 class _TenantDailyTokenQuota:
-    """Thread-safe per-tenant rolling UTC-day input token quota tracker."""
+    """Thread-safe per-tenant rolling UTC-day input token quota tracker with optional disk persistence."""
 
-    def __init__(self, daily_limit: int = 0) -> None:
+    def __init__(self, daily_limit: int = 0, state_file: str | None = None) -> None:
         self.daily_limit = int(daily_limit)
+        self.state_file = state_file
         self._day_epoch = int(time.time()) // 86_400
         self._usage: dict[str, int] = {}
         self._lock = threading.Lock()
+        if self.state_file and os.path.isfile(self.state_file):
+            try:
+                with open(self.state_file, encoding="utf-8") as fh:
+                    parsed = json.load(fh)
+            except Exception as exc:  # noqa: BLE001
+                raise ValueError(f"invalid JSON in state file {self.state_file!r}: {exc}") from exc
+            if isinstance(parsed, dict) and parsed.get("day_epoch") == self._day_epoch:
+                saved = parsed.get("tenant_tokens_today")
+                if isinstance(saved, dict):
+                    for tenant, val in saved.items():
+                        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                            if len(self._usage) < 4096:
+                                self._usage[str(tenant)] = int(val)
+
+    def usage_snapshot(self) -> dict[str, int]:
+        with self._lock:
+            return dict(self._usage)
+
+    def _persist_locked(self) -> None:
+        if not self.state_file:
+            return
+        parent = os.path.dirname(self.state_file)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        payload = {
+            "version": 1,
+            "day_epoch": self._day_epoch,
+            "tenant_tokens_today": self._usage,
+        }
+        raw = json.dumps(payload).encode("utf-8")
+        tmp_path = f"{self.state_file}.tmp.{os.getpid()}"
+        try:
+            with open(tmp_path, "wb") as fh:
+                fh.write(raw)
+            os.replace(tmp_path, self.state_file)
+        except OSError:
+            try:
+                with open(self.state_file, "wb") as fh:
+                    fh.write(raw)
+            except OSError:
+                pass
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+
+    def persist(self) -> None:
+        with self._lock:
+            self._persist_locked()
 
     def try_consume(
         self, tenant: str, tokens: int, *, daily_limit: int | None = None
@@ -324,6 +375,7 @@ class _TenantDailyTokenQuota:
                 return False, current, 0, secs_left, rolled
             if len(self._usage) < 4096 or tenant in self._usage:
                 self._usage[tenant] = nxt
+            self._persist_locked()
             return True, nxt, max(0, eff_limit - nxt), 0, rolled
 
 
@@ -354,6 +406,8 @@ class ProxyConfig:
     tenant_daily_tokens: int = 0
     cors_allow_origin: str | None = None
     policy_file: str | None = None
+    policy_watch_interval_s: float = 0.0
+    state_file: str | None = None
     webhook_url: str | None = None
     webhook_secret: str | None = None
     trace_recorder: TraceRecorder | None = None
@@ -409,6 +463,10 @@ class ProxyConfig:
                 or None
             ),
             "policy_file": (os.environ.get("CTXIR_POLICY_FILE") or "").strip() or None,
+            "policy_watch_interval_s": float(
+                os.environ.get("CTXIR_POLICY_WATCH_INTERVAL_S") or "0"
+            ),
+            "state_file": (os.environ.get("CTXIR_STATE_FILE") or "").strip() or None,
             "webhook_url": (os.environ.get("CTXIR_WEBHOOK_URL") or "").strip() or None,
             "webhook_secret": (os.environ.get("CTXIR_WEBHOOK_SECRET") or "").strip() or None,
             "trace_recorder": recorder,
@@ -435,6 +493,8 @@ class ProxyMetrics:
     unauthorized_requests: int = 0
     quota_exceeded_requests: int = 0
     policy_denied_requests: int = 0
+    policy_reloads: int = 0
+    policy_reload_errors: int = 0
     otlp_spans_exported: int = 0
     otlp_export_errors: int = 0
     webhooks_delivered: int = 0
@@ -525,6 +585,15 @@ class ProxyMetrics:
             self.requests_total += 1
             self.policy_denied_requests += 1
 
+    def record_policy_reloaded(self) -> int:
+        with self._lock:
+            self.policy_reloads += 1
+            return self.policy_reloads
+
+    def record_policy_reload_error(self) -> None:
+        with self._lock:
+            self.policy_reload_errors += 1
+
     def record_webhook_delivered(self) -> None:
         with self._lock:
             self.webhooks_delivered += 1
@@ -577,6 +646,8 @@ class ProxyMetrics:
                 "unauthorized_requests": self.unauthorized_requests,
                 "quota_exceeded_requests": self.quota_exceeded_requests,
                 "policy_denied_requests": self.policy_denied_requests,
+                "policy_reloads": self.policy_reloads,
+                "policy_reload_errors": self.policy_reload_errors,
                 "otlp_spans_exported": self.otlp_spans_exported,
                 "otlp_export_errors": self.otlp_export_errors,
                 "webhooks_delivered": self.webhooks_delivered,
@@ -625,6 +696,12 @@ class ProxyMetrics:
             "# HELP ctxir_proxy_policy_denied_requests_total Requests rejected with HTTP 403 by per-tenant model allowlist policy.",
             "# TYPE ctxir_proxy_policy_denied_requests_total counter",
             f"ctxir_proxy_policy_denied_requests_total {snap['policy_denied_requests']}",
+            "# HELP ctxir_proxy_policy_reloads_total Successful live policy file hot-reloads (via admin API or file watch).",
+            "# TYPE ctxir_proxy_policy_reloads_total counter",
+            f"ctxir_proxy_policy_reloads_total {snap['policy_reloads']}",
+            "# HELP ctxir_proxy_policy_reload_errors_total Failed live policy reload attempts (previous policy preserved).",
+            "# TYPE ctxir_proxy_policy_reload_errors_total counter",
+            f"ctxir_proxy_policy_reload_errors_total {snap['policy_reload_errors']}",
             "# HELP ctxir_proxy_otlp_spans_exported_total OpenTelemetry OTLP/JSON spans successfully pushed to the configured collector.",
             "# TYPE ctxir_proxy_otlp_spans_exported_total counter",
             f"ctxir_proxy_otlp_spans_exported_total {snap['otlp_spans_exported']}",
@@ -906,6 +983,46 @@ def _build_otlp_proxy_span_payload(
     }
 
 
+class _PolicyState:
+    """Thread-safe container supporting zero-downtime live policy hot-reload."""
+
+    def __init__(self, initial: PolicyConfig | None) -> None:
+        self._policy = initial
+        self._lock = threading.Lock()
+
+    def is_loaded(self) -> bool:
+        with self._lock:
+            return self._policy is not None
+
+    def resolve(
+        self,
+        tenant: str,
+        fallback_rpm: int,
+        fallback_burst: int,
+        fallback_daily_tokens: int,
+    ) -> ResolvedTenantPolicy:
+        with self._lock:
+            p = self._policy
+        if p is not None:
+            return p.resolve(
+                tenant,
+                fallback_rpm=fallback_rpm,
+                fallback_burst=fallback_burst,
+                fallback_daily_tokens=fallback_daily_tokens,
+            )
+        return ResolvedTenantPolicy(
+            rpm=fallback_rpm,
+            burst=fallback_burst,
+            daily_tokens=fallback_daily_tokens,
+            allowed_models=[],
+        )
+
+    def swap(self, new_policy: PolicyConfig) -> int:
+        with self._lock:
+            self._policy = new_policy
+            return len(new_policy.tenants)
+
+
 def _build_handler_class(
     config: ProxyConfig,
     middleware: ContextMiddleware,
@@ -914,13 +1031,14 @@ def _build_handler_class(
     ssl_context: ssl.SSLContext | None = None,
     otlp_queue: queue.Queue[dict[str, Any] | None] | None = None,
     webhook_queue: queue.Queue[tuple[str, dict[str, Any]] | None] | None = None,
-    policy: PolicyConfig | None = None,
+    policy_state: _PolicyState | None = None,
+    reload_policy_cb: Any = None,
     rate_limiter: _TenantRateLimiter | None = None,
     daily_quota: _TenantDailyTokenQuota | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     def _resolve_policy(tenant: str) -> ResolvedTenantPolicy:
-        if policy is not None:
-            return policy.resolve(
+        if policy_state is not None:
+            return policy_state.resolve(
                 tenant,
                 fallback_rpm=config.rate_limit_rpm,
                 fallback_burst=config.rate_limit_burst,
@@ -1084,6 +1202,52 @@ def _build_handler_class(
                 )
                 return
 
+            if method == "POST" and clean_path == "/admin/policy/reload":
+                content_length = int(self.headers.get("Content-Length") or "0")
+                if content_length > config.max_body_bytes:
+                    self._send_json(413, {"error": "request body exceeds max_body_bytes limit"})
+                    return
+                if content_length > 0:
+                    _ = self.rfile.read(content_length)
+                if config.proxy_api_key and not _verify_proxy_auth(
+                    config.proxy_api_key, self.headers
+                ):
+                    metrics.record_unauthorized()
+                    raw = json.dumps(
+                        {
+                            "error": "unauthorized: valid X-Ctxir-Api-Key or Bearer token required"
+                        }
+                    ).encode("utf-8")
+                    self.send_response(401)
+                    self.send_header("Content-Type", "application/json")
+                    for hk, hv in self._cors_headers().items():
+                        self.send_header(hk, hv)
+                    self.send_header("WWW-Authenticate", 'Bearer realm="ctxir-proxy"')
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                if not config.policy_file or reload_policy_cb is None:
+                    self._send_json(
+                        400, {"reloaded": False, "error": "no --policy-file configured"}
+                    )
+                    return
+                try:
+                    tenants_count, reload_count = reload_policy_cb("admin_api")
+                except ValueError as exc:
+                    self._send_json(422, {"reloaded": False, "error": str(exc)})
+                    return
+                self._send_json(
+                    200,
+                    {
+                        "reloaded": True,
+                        "tenants_count": tenants_count,
+                        "reload_count": reload_count,
+                    },
+                )
+                return
+
             if method == "GET" and clean_path == "/health":
                 from ctxir import __version__
 
@@ -1098,7 +1262,11 @@ def _build_handler_class(
                         "otlp_enabled": otlp_queue is not None,
                         "proxy_auth_enabled": bool(config.proxy_api_key),
                         "cors_enabled": bool(config.cors_allow_origin),
-                        "policy_loaded": policy is not None,
+                        "policy_loaded": policy_state.is_loaded() if policy_state else False,
+                        "policy_watch_enabled": bool(
+                            config.policy_file and config.policy_watch_interval_s > 0.0
+                        ),
+                        "state_file_enabled": bool(config.state_file),
                         "webhook_enabled": webhook_queue is not None,
                         "rate_limit_rpm": config.rate_limit_rpm,
                         "tenant_daily_tokens": config.tenant_daily_tokens,
@@ -1525,11 +1693,19 @@ class CtxirProxyServer:
         self.metrics = ProxyMetrics()
         self.metrics.init_replicas(self.config.effective_upstreams())
         self._ssl_context = _build_ssl_context(self.config.ca_cert_path)
-        self._policy = (
+        initial_policy = (
             PolicyConfig.from_json_file(self.config.policy_file)
             if self.config.policy_file
             else None
         )
+        self._policy_state = _PolicyState(initial_policy)
+        self._last_policy_bytes: bytes = b""
+        if self.config.policy_file and os.path.isfile(self.config.policy_file):
+            try:
+                with open(self.config.policy_file, "rb") as fh:
+                    self._last_policy_bytes = fh.read()
+            except OSError:
+                self._last_policy_bytes = b""
         self._otlp_queue: queue.Queue[dict[str, Any] | None] | None = (
             queue.Queue(maxsize=1024) if self.config.otlp_endpoint else None
         )
@@ -1542,7 +1718,11 @@ class CtxirProxyServer:
         self._rate_limiter = _TenantRateLimiter(
             self.config.rate_limit_rpm, self.config.rate_limit_burst
         )
-        self._daily_quota = _TenantDailyTokenQuota(self.config.tenant_daily_tokens)
+        self._daily_quota = _TenantDailyTokenQuota(
+            self.config.tenant_daily_tokens, state_file=self.config.state_file
+        )
+        for tenant_id, used_tokens in self._daily_quota.usage_snapshot().items():
+            self.metrics.set_tenant_tokens_today(tenant_id, used_tokens)
         self._mw_lock = threading.Lock()
         handler_cls = _build_handler_class(
             self.config,
@@ -1552,7 +1732,8 @@ class CtxirProxyServer:
             ssl_context=self._ssl_context,
             otlp_queue=self._otlp_queue,
             webhook_queue=self._webhook_queue,
-            policy=self._policy,
+            policy_state=self._policy_state,
+            reload_policy_cb=self.reload_policy,
             rate_limiter=self._rate_limiter,
             daily_quota=self._daily_quota,
         )
@@ -1560,6 +1741,68 @@ class CtxirProxyServer:
         self._thread: threading.Thread | None = None
         self._probe_stop = threading.Event()
         self._probe_thread: threading.Thread | None = None
+        self._policy_watch_thread: threading.Thread | None = None
+
+    def reload_policy(self, source: str = "admin_api") -> tuple[int, int]:
+        """Atomically reload `policy_file` from disk; preserves active policy on validation error."""
+        if not self.config.policy_file:
+            raise ValueError("no --policy-file configured")
+        try:
+            new_policy = PolicyConfig.from_json_file(self.config.policy_file)
+        except ValueError:
+            self.metrics.record_policy_reload_error()
+            raise
+        tenants_count = self._policy_state.swap(new_policy)
+        reload_count = self.metrics.record_policy_reloaded()
+        if self._webhook_queue is not None:
+            from ctxir import __version__
+
+            envelope = {
+                "event": "policy_reloaded",
+                "timestamp_unix_ms": int(time.time() * 1000),
+                "service": self.config.otlp_service_name,
+                "version": __version__,
+                "data": {
+                    "source": source,
+                    "tenants_count": tenants_count,
+                    "reload_count": reload_count,
+                },
+            }
+            try:
+                self._webhook_queue.put_nowait(("policy_reloaded", envelope))
+            except queue.Full:
+                pass
+        return tenants_count, reload_count
+
+    def _run_policy_watch_loop(self) -> None:
+        interval = self.config.policy_watch_interval_s
+        path = self.config.policy_file
+        if not path or interval <= 0.0:
+            return
+        while not self._probe_stop.wait(timeout=interval):
+            try:
+                with open(path, "rb") as fh:
+                    cur = fh.read()
+            except OSError:
+                continue
+            if cur != self._last_policy_bytes:
+                self._last_policy_bytes = cur
+                try:
+                    self.reload_policy(source="file_watch")
+                except ValueError:
+                    pass
+
+    def _start_policy_watcher(self) -> None:
+        if (
+            self.config.policy_file
+            and self.config.policy_watch_interval_s > 0.0
+            and self._policy_watch_thread is None
+        ):
+            self._probe_stop.clear()
+            self._policy_watch_thread = threading.Thread(
+                target=self._run_policy_watch_loop, daemon=True
+            )
+            self._policy_watch_thread.start()
 
     def _run_otlp_loop(self) -> None:
         assert self._otlp_queue is not None and self.config.otlp_endpoint
@@ -1670,6 +1913,7 @@ class CtxirProxyServer:
         self._start_otlp_worker()
         self._start_webhook_worker()
         self._start_prober()
+        self._start_policy_watcher()
         if self._thread is None:
             self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
             self._thread.start()
@@ -1680,10 +1924,11 @@ class CtxirProxyServer:
         self._start_otlp_worker()
         self._start_webhook_worker()
         self._start_prober()
+        self._start_policy_watcher()
         self._httpd.serve_forever()
 
     def shutdown(self) -> None:
-        """Stop the HTTP server, background health prober, OTLP & webhook workers, and release socket."""
+        """Stop the HTTP server, background health prober, policy watcher, OTLP & webhook workers, and persist state."""
         self._probe_stop.set()
         self._httpd.shutdown()
         self._httpd.server_close()
@@ -1693,6 +1938,10 @@ class CtxirProxyServer:
         if self._probe_thread is not None:
             self._probe_thread.join(timeout=5.0)
             self._probe_thread = None
+        if self._policy_watch_thread is not None:
+            self._policy_watch_thread.join(timeout=5.0)
+            self._policy_watch_thread = None
+        self._daily_quota.persist()
         if self._otlp_queue is not None and self._otlp_thread is not None:
             try:
                 self._otlp_queue.put_nowait(None)

@@ -12,6 +12,7 @@ export type {
   InspectResponse,
   InspectRoutePath,
   MetricsSnapshot,
+  PolicyReloadResponse,
   ProxyCallResult,
   RateLimitMeta,
   RecentEvent,

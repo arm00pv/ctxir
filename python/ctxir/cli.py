@@ -201,6 +201,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Optional JSON file defining per-tenant policy tiers (rpm, burst, daily_tokens, allowed_models; env: CTXIR_POLICY_FILE)",
     )
     p_proxy.add_argument(
+        "--policy-watch-interval",
+        type=float,
+        default=None,
+        help="Optional background poll interval in seconds to auto hot-reload --policy-file on change (env: CTXIR_POLICY_WATCH_INTERVAL_S, 0=off)",
+    )
+    p_proxy.add_argument(
+        "--state-file",
+        default=None,
+        help="Optional JSON file path to persist rolling UTC-day per-tenant token usage across restarts (env: CTXIR_STATE_FILE)",
+    )
+    p_proxy.add_argument(
         "--webhook-url",
         default=None,
         help="Optional HTTP(S) webhook URL for non-blocking governance events (env: CTXIR_WEBHOOK_URL)",
@@ -465,6 +476,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             tenant_daily_tokens=args.tenant_daily_tokens,
             cors_allow_origin=args.cors_origin,
             policy_file=args.policy_file,
+            policy_watch_interval_s=args.policy_watch_interval,
+            state_file=args.state_file,
             webhook_url=args.webhook_url,
             webhook_secret=args.webhook_secret,
             trace_recorder=recorder,

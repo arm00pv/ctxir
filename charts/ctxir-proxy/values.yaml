@@ -4,7 +4,7 @@ replicaCount: 2
 image:
   repository: ghcr.io/arm00pv/ctxir
   pullPolicy: IfNotPresent
-  tag: "1.7.0"
+  tag: "1.8.0"
 
 imagePullSecrets: []
 nameOverride: ""
@@ -55,6 +55,14 @@ proxy:
   policyConfigMap:
     existingConfigMap: ""
     key: "policy.json"
+  # Optional background poll interval in seconds to auto hot-reload mounted policy ConfigMap changes (0 disables).
+  policyWatchIntervalSeconds: 0
+  # Optional persistent rolling UTC-day tenant quota snapshot mounted at /var/lib/ctxir -> CTXIR_STATE_FILE
+  # (compatible with readOnlyRootFilesystem: true; uses existingClaim PVC or emptyDir when enabled).
+  statePersistence:
+    enabled: false
+    existingClaim: ""
+    fileName: "quota-state.json"
   # Optional HTTP(S) webhook URL for non-blocking signed governance events (quota_exceeded, rate_limited, policy_denied, replica_failover).
   webhookUrl: ""
   # Optional Kubernetes Secret holding `CTXIR_WEBHOOK_SECRET` for HMAC-SHA256 `X-Ctxir-Signature-256` signing.

@@ -20,7 +20,7 @@ from ctxir import CtxirProxyServer, PolicyConfig, ProxyConfig, hmac_sha256_hex
 
 
 def test_hmac_sha256_matches_rfc4231_and_policy_config_validation(tmp_path: Path) -> None:
-    assert ctxir.__version__ == "1.7.0"
+    assert ctxir.parse_version_tuple(ctxir.__version__) >= (1, 7, 0)
     assert (
         hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?")
         == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"

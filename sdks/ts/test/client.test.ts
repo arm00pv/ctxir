@@ -22,11 +22,13 @@ test("CtxirClient calls health, openapi, inspect, chatCompletions, SSE stream, a
       res.end(
         JSON.stringify({
           status: "ok",
-          version: "1.7.0",
+          version: "1.8.0",
           engine: "rust-native",
           tls_enabled: true,
           cors_enabled: true,
           policy_loaded: true,
+          policy_watch_enabled: true,
+          state_file_enabled: true,
           webhook_enabled: true,
           upstream: "http://127.0.0.1:11434",
           upstreams: ["http://127.0.0.1:11434"],
@@ -39,6 +41,17 @@ test("CtxirClient calls health, openapi, inspect, chatCompletions, SSE stream, a
     if (req.method === "GET" && req.url === "/openapi.json") {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ openapi: "3.1.0", paths: { "/v1/chat/completions": {} } }));
+      return;
+    }
+
+    if (req.method === "POST" && req.url === "/admin/policy/reload") {
+      if (req.headers["x-ctxir-api-key"] !== "secret-key-1") {
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "unauthorized" }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ reloaded: true, tenants_count: 3, reload_count: 1 }));
       return;
     }
 
@@ -133,10 +146,17 @@ test("CtxirClient calls health, openapi, inspect, chatCompletions, SSE stream, a
     });
 
     const health = await client.health();
-    assert.equal(health.version, "1.7.0");
+    assert.equal(health.version, "1.8.0");
     assert.equal(health.cors_enabled, true);
     assert.equal(health.policy_loaded, true);
+    assert.equal(health.policy_watch_enabled, true);
+    assert.equal(health.state_file_enabled, true);
     assert.equal(health.webhook_enabled, true);
+
+    const reloaded = await client.reloadPolicy();
+    assert.equal(reloaded.reloaded, true);
+    assert.equal(reloaded.tenants_count, 3);
+    assert.equal(reloaded.reload_count, 1);
 
     const spec = await client.openApi();
     assert.equal(spec.openapi, "3.1.0");

@@ -107,6 +107,14 @@ spec:
             - name: CTXIR_POLICY_FILE
               value: "/etc/ctxir/policy/{{ .Values.proxy.policyConfigMap.key | default "policy.json" }}"
             {{- end }}
+            {{- if gt (int .Values.proxy.policyWatchIntervalSeconds) 0 }}
+            - name: CTXIR_POLICY_WATCH_INTERVAL_S
+              value: {{ .Values.proxy.policyWatchIntervalSeconds | quote }}
+            {{- end }}
+            {{- if .Values.proxy.statePersistence.enabled }}
+            - name: CTXIR_STATE_FILE
+              value: "/var/lib/ctxir/{{ .Values.proxy.statePersistence.fileName | default "quota-state.json" }}"
+            {{- end }}
             {{- if .Values.proxy.webhookUrl }}
             - name: CTXIR_WEBHOOK_URL
               value: {{ .Values.proxy.webhookUrl | quote }}
@@ -138,7 +146,8 @@ spec:
             timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
           {{- $hasCa := or .Values.proxy.customCa.existingSecret .Values.proxy.customCa.existingConfigMap }}
           {{- $hasPolicy := .Values.proxy.policyConfigMap.existingConfigMap }}
-          {{- if or $hasCa $hasPolicy }}
+          {{- $hasState := .Values.proxy.statePersistence.enabled }}
+          {{- if or $hasCa $hasPolicy $hasState }}
           volumeMounts:
             {{- if $hasCa }}
             - name: custom-ca
@@ -150,10 +159,16 @@ spec:
               mountPath: /etc/ctxir/policy
               readOnly: true
             {{- end }}
+            {{- if $hasState }}
+            - name: quota-state
+              mountPath: /var/lib/ctxir
+              readOnly: false
+            {{- end }}
           {{- end }}
       {{- $hasCaVol := or .Values.proxy.customCa.existingSecret .Values.proxy.customCa.existingConfigMap }}
       {{- $hasPolicyVol := .Values.proxy.policyConfigMap.existingConfigMap }}
-      {{- if or $hasCaVol $hasPolicyVol }}
+      {{- $hasStateVol := .Values.proxy.statePersistence.enabled }}
+      {{- if or $hasCaVol $hasPolicyVol $hasStateVol }}
       volumes:
         {{- if $hasCaVol }}
         - name: custom-ca
@@ -169,6 +184,15 @@ spec:
         - name: tenant-policy
           configMap:
             name: {{ .Values.proxy.policyConfigMap.existingConfigMap }}
+        {{- end }}
+        {{- if $hasStateVol }}
+        - name: quota-state
+          {{- if .Values.proxy.statePersistence.existingClaim }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.proxy.statePersistence.existingClaim }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
         {{- end }}
       {{- end }}
       {{- with .Values.nodeSelector }}
