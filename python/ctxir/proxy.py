@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import socket
 import ssl
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -67,6 +69,8 @@ class ProxyConfig:
     health_check_interval_s: float = 0.0
     health_check_path: str = "/health"
     ca_cert_path: str | None = None
+    otlp_endpoint: str | None = None
+    otlp_service_name: str = "ctxir-proxy"
     trace_recorder: TraceRecorder | None = None
 
     def effective_upstreams(self) -> list[str]:
@@ -105,6 +109,11 @@ class ProxyConfig:
             "health_check_interval_s": float(env_health_int) if env_health_int else 0.0,
             "health_check_path": os.environ.get("CTXIR_HEALTH_PATH", "/health"),
             "ca_cert_path": (os.environ.get("CTXIR_CA_CERT") or "").strip() or None,
+            "otlp_endpoint": (os.environ.get("CTXIR_OTLP_ENDPOINT") or "").strip() or None,
+            "otlp_service_name": (
+                os.environ.get("CTXIR_OTLP_SERVICE_NAME") or "ctxir-proxy"
+            ).strip()
+            or "ctxir-proxy",
             "trace_recorder": recorder,
         }
         for key, value in overrides.items():
@@ -125,6 +134,8 @@ class ProxyMetrics:
     error_requests: int = 0
     volatile_lines_extracted: int = 0
     failover_events: int = 0
+    otlp_spans_exported: int = 0
+    otlp_export_errors: int = 0
     _sim_hit_sum: float = 0.0
     _sim_hit_count: int = 0
     _unique_prefixes: set[str] = field(default_factory=set)
@@ -190,6 +201,14 @@ class ProxyMetrics:
         with self._lock:
             self.failover_events += 1
 
+    def record_otlp_exported(self) -> None:
+        with self._lock:
+            self.otlp_spans_exported += 1
+
+    def record_otlp_error(self) -> None:
+        with self._lock:
+            self.otlp_export_errors += 1
+
     def record_passthrough(self) -> None:
         with self._lock:
             self.requests_total += 1
@@ -212,6 +231,8 @@ class ProxyMetrics:
                 "error_requests": self.error_requests,
                 "volatile_lines_extracted": self.volatile_lines_extracted,
                 "failover_events": self.failover_events,
+                "otlp_spans_exported": self.otlp_spans_exported,
+                "otlp_export_errors": self.otlp_export_errors,
                 "avg_simulated_cache_hit_ratio": round(avg_hit, 6),
                 "unique_stable_prefixes": len(self._unique_prefixes),
                 "requests_by_protocol": dict(sorted(self._protocol_counts.items())),
@@ -243,6 +264,12 @@ class ProxyMetrics:
             "# HELP ctxir_proxy_failover_events_total Automatic replica failover hops triggered by unreachable primaries.",
             "# TYPE ctxir_proxy_failover_events_total counter",
             f"ctxir_proxy_failover_events_total {snap['failover_events']}",
+            "# HELP ctxir_proxy_otlp_spans_exported_total OpenTelemetry OTLP/JSON spans successfully pushed to the configured collector.",
+            "# TYPE ctxir_proxy_otlp_spans_exported_total counter",
+            f"ctxir_proxy_otlp_spans_exported_total {snap['otlp_spans_exported']}",
+            "# HELP ctxir_proxy_otlp_export_errors_total Failed OpenTelemetry OTLP/JSON span export attempts.",
+            "# TYPE ctxir_proxy_otlp_export_errors_total counter",
+            f"ctxir_proxy_otlp_export_errors_total {snap['otlp_export_errors']}",
             "# HELP ctxir_proxy_avg_simulated_cache_hit_ratio Rolling average simulated KV-cache prefix hit ratio (0.0-1.0).",
             "# TYPE ctxir_proxy_avg_simulated_cache_hit_ratio gauge",
             f"ctxir_proxy_avg_simulated_cache_hit_ratio {snap['avg_simulated_cache_hit_ratio']}",
@@ -437,12 +464,81 @@ def _probe_replica_once(
         return False
 
 
+def _build_otlp_proxy_span_payload(
+    service_name: str,
+    *,
+    span_id_num: int,
+    start_ns: int,
+    end_ns: int,
+    protocol: str,
+    model: str,
+    route: str,
+    replica: str,
+    auto_healed: bool,
+    extracted_count: int,
+    sim_cache_hit_ratio: float,
+    stable_prefix_hash: str | None,
+    affinity_key: str | None,
+    http_status: int,
+) -> dict[str, Any]:
+    raw_trace = stable_prefix_hash or affinity_key or ""
+    hex_chars = "".join(c for c in raw_trace if c in "0123456789abcdefABCDEF")[:32]
+    trace_id = hex_chars.ljust(32, "0")
+    span_id = f"{max(1, span_id_num):016x}"
+    attrs: list[dict[str, Any]] = [
+        {"key": "ctxir.event", "value": {"stringValue": "proxy_request"}},
+        {"key": "gen_ai.system", "value": {"stringValue": protocol}},
+        {"key": "gen_ai.request.model", "value": {"stringValue": model}},
+        {"key": "http.route", "value": {"stringValue": route}},
+        {"key": "http.response.status_code", "value": {"intValue": str(http_status)}},
+        {"key": "ctxir.target_replica", "value": {"stringValue": replica}},
+        {"key": "ctxir.auto_healed", "value": {"boolValue": auto_healed}},
+        {"key": "ctxir.extracted_volatile_count", "value": {"intValue": str(extracted_count)}},
+        {"key": "ctxir.sim_cache_hit_ratio", "value": {"doubleValue": float(sim_cache_hit_ratio)}},
+    ]
+    if stable_prefix_hash:
+        attrs.append({"key": "ctxir.stable_prefix_hash", "value": {"stringValue": stable_prefix_hash}})
+    if affinity_key:
+        attrs.append({"key": "ctxir.affinity_key", "value": {"stringValue": affinity_key}})
+    from ctxir import __version__
+
+    return {
+        "resourceSpans": [
+            {
+                "resource": {
+                    "attributes": [
+                        {"key": "service.name", "value": {"stringValue": service_name}}
+                    ]
+                },
+                "scopeSpans": [
+                    {
+                        "scope": {"name": "ctxir.proxy", "version": __version__},
+                        "spans": [
+                            {
+                                "traceId": trace_id,
+                                "spanId": span_id,
+                                "name": "ctxir.proxy_request",
+                                "kind": 3,
+                                "startTimeUnixNano": str(start_ns),
+                                "endTimeUnixNano": str(max(start_ns, end_ns)),
+                                "attributes": attrs,
+                                "status": {"code": 1 if http_status < 500 else 2},
+                            }
+                        ],
+                    }
+                ],
+            }
+        ]
+    }
+
+
 def _build_handler_class(
     config: ProxyConfig,
     middleware: ContextMiddleware,
     mw_lock: threading.Lock,
     metrics: ProxyMetrics,
     ssl_context: ssl.SSLContext | None = None,
+    otlp_queue: queue.Queue[dict[str, Any] | None] | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     class _CtxirProxyHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -461,6 +557,7 @@ def _build_handler_class(
             self.wfile.write(raw)
 
         def _forward_request(self, method: str) -> None:
+            req_start_ns = time.time_ns()
             clean_path = self.path.split("?", 1)[0]
             if method == "GET" and clean_path in ("/", "/ui"):
                 raw = get_dashboard_html().encode("utf-8")
@@ -536,6 +633,7 @@ def _build_handler_class(
                         "engine": "python-stdlib",
                         "tls_enabled": True,
                         "custom_ca_loaded": ssl_context is not None,
+                        "otlp_enabled": otlp_queue is not None,
                         "upstream": config.upstream_base_url,
                         "upstreams": config.effective_upstreams(),
                         "replica_health": metrics.replica_health_snapshot(),
@@ -721,6 +819,26 @@ def _build_handler_class(
                             self.send_header("Connection", "close")
                             self.end_headers()
                             self.wfile.write(resp_bytes)
+                        if otlp_queue is not None and audit is not None:
+                            try:
+                                otlp_queue.put_nowait(
+                                    {
+                                        "start_ns": req_start_ns,
+                                        "end_ns": time.time_ns(),
+                                        "protocol": _detect_route_protocol(self.path) or "openai",
+                                        "model": audit.compiled.model,
+                                        "route": clean_path,
+                                        "replica": replica_base,
+                                        "auto_healed": bool(audit.extracted_volatile_lines),
+                                        "extracted_count": len(audit.extracted_volatile_lines),
+                                        "sim_cache_hit_ratio": audit.simulated_cache_hit_ratio,
+                                        "stable_prefix_hash": audit.frame.stable_prefix_hash(),
+                                        "affinity_key": affinity_key,
+                                        "http_status": int(status),
+                                    }
+                                )
+                            except queue.Full:
+                                pass
                         return
                 except urllib.error.HTTPError as exc:
                     if attempt > 0:
@@ -789,6 +907,11 @@ class CtxirProxyServer:
         self.metrics = ProxyMetrics()
         self.metrics.init_replicas(self.config.effective_upstreams())
         self._ssl_context = _build_ssl_context(self.config.ca_cert_path)
+        self._otlp_queue: queue.Queue[dict[str, Any] | None] | None = (
+            queue.Queue(maxsize=1024) if self.config.otlp_endpoint else None
+        )
+        self._otlp_thread: threading.Thread | None = None
+        self._otlp_span_seq = 0
         self._mw_lock = threading.Lock()
         handler_cls = _build_handler_class(
             self.config,
@@ -796,11 +919,48 @@ class CtxirProxyServer:
             self._mw_lock,
             self.metrics,
             ssl_context=self._ssl_context,
+            otlp_queue=self._otlp_queue,
         )
         self._httpd = ThreadingHTTPServer((self.config.host, self.config.port), handler_cls)
         self._thread: threading.Thread | None = None
         self._probe_stop = threading.Event()
         self._probe_thread: threading.Thread | None = None
+
+    def _run_otlp_loop(self) -> None:
+        assert self._otlp_queue is not None and self.config.otlp_endpoint
+        endpoint = self.config.otlp_endpoint.rstrip("/")
+        parsed = urllib.parse.urlparse(endpoint)
+        if not parsed.path or parsed.path == "/":
+            endpoint = f"{endpoint}/v1/traces"
+        while True:
+            item = self._otlp_queue.get()
+            if item is None:
+                break
+            self._otlp_span_seq += 1
+            payload = _build_otlp_proxy_span_payload(
+                self.config.otlp_service_name,
+                span_id_num=self._otlp_span_seq,
+                **item,
+            )
+            req = urllib.request.Request(
+                endpoint,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=5.0, context=self._ssl_context) as resp:
+                    if 200 <= int(resp.status) < 300:
+                        self.metrics.record_otlp_exported()
+                    else:
+                        self.metrics.record_otlp_error()
+            except Exception:  # noqa: BLE001
+                self.metrics.record_otlp_error()
+
+    def _start_otlp_worker(self) -> None:
+        if self._otlp_queue is not None and self._otlp_thread is None:
+            self._otlp_thread = threading.Thread(target=self._run_otlp_loop, daemon=True)
+            self._otlp_thread.start()
 
     def _run_probe_loop(self) -> None:
         interval = self.config.health_check_interval_s
@@ -834,6 +994,7 @@ class CtxirProxyServer:
 
     def start(self) -> CtxirProxyServer:
         """Start serving in a daemon background thread (and active health prober if enabled)."""
+        self._start_otlp_worker()
         self._start_prober()
         if self._thread is None:
             self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
@@ -842,11 +1003,12 @@ class CtxirProxyServer:
 
     def serve_forever(self) -> None:
         """Serve synchronously until interrupted."""
+        self._start_otlp_worker()
         self._start_prober()
         self._httpd.serve_forever()
 
     def shutdown(self) -> None:
-        """Stop the HTTP server, background health prober, and release the listening socket."""
+        """Stop the HTTP server, background health prober, OTLP worker, and release socket."""
         self._probe_stop.set()
         self._httpd.shutdown()
         self._httpd.server_close()
@@ -856,6 +1018,13 @@ class CtxirProxyServer:
         if self._probe_thread is not None:
             self._probe_thread.join(timeout=5.0)
             self._probe_thread = None
+        if self._otlp_queue is not None and self._otlp_thread is not None:
+            try:
+                self._otlp_queue.put_nowait(None)
+            except queue.Full:
+                pass
+            self._otlp_thread.join(timeout=5.0)
+            self._otlp_thread = None
 
     def __enter__(self) -> CtxirProxyServer:
         return self.start()

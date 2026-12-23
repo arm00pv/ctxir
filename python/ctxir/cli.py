@@ -152,6 +152,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Optional PEM CA certificate bundle for internal-PKI HTTPS upstreams (env: CTXIR_CA_CERT)",
     )
     p_proxy.add_argument(
+        "--otlp-endpoint",
+        default=None,
+        help="Optional OpenTelemetry OTLP/JSON traces collector URL (env: CTXIR_OTLP_ENDPOINT)",
+    )
+    p_proxy.add_argument(
+        "--otlp-service-name",
+        default=None,
+        help="Service name for exported OTLP spans (env: CTXIR_OTLP_SERVICE_NAME, default: ctxir-proxy)",
+    )
+    p_proxy.add_argument(
         "--anthropic-ttl",
         choices=["5m", "1h"],
         default=None,
@@ -397,6 +407,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             health_check_interval_s=args.health_interval,
             health_check_path=args.health_path,
             ca_cert_path=args.ca_cert,
+            otlp_endpoint=args.otlp_endpoint,
+            otlp_service_name=args.otlp_service_name,
             trace_recorder=recorder,
         )
         server = CtxirProxyServer(cfg)

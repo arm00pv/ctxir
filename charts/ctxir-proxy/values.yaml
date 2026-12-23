@@ -4,7 +4,7 @@ replicaCount: 2
 image:
   repository: ghcr.io/arm00pv/ctxir
   pullPolicy: IfNotPresent
-  tag: "1.2.0"
+  tag: "1.3.0"
 
 imagePullSecrets: []
 nameOverride: ""
@@ -33,6 +33,9 @@ proxy:
     existingSecret: ""
     existingConfigMap: ""
     key: "ca.pem"
+  # Optional OpenTelemetry OTLP/JSON traces collector URL (e.g. http://otel-collector:4318/v1/traces).
+  otlpEndpoint: ""
+  otlpServiceName: "ctxir-proxy"
 
 service:
   type: ClusterIP

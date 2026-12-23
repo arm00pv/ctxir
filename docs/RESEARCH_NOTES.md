@@ -199,7 +199,7 @@ cmd /c "`"C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxili
 
 ---
 
-## 6. Post-`v1.2.0` Optional Enhancements
+## 6. Post-`v1.3.0` Optional Enhancements
 - Flip `ENABLE_PYPI_PUBLISH=true` (after registering PyPI Trusted Publisher on `pypi.org`) and/or publish `ctxir-core` / `ctxir-cli` / `ctxir-proxy` to `crates.io`.
-- Publish the `charts/ctxir-proxy` Helm chart as an OCI artifact to `oci://ghcr.io/arm00pv/charts/ctxir-proxy` alongside container releases.
-- Optional OpenTelemetry OTLP span emission directly from native Rust `ctxir-proxy`.
+- Optional token-bucket / tenant-key rate limiting or multi-tenant quota headers in `ctxir-proxy`.
+- Optional `CTXIR_OTLP_HEADERS` support (e.g. `Authorization=Bearer ...`) for SaaS OpenTelemetry collectors (Honeycomb, Datadog, Grafana Cloud).

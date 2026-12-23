@@ -43,6 +43,7 @@ Modern inference engines save 50–90% on GPU prefill compute and API costs by r
 - **Phase 21 (Done — `v1.0.0` Stable):** Active background replica health probing (`--health-interval`, `--health-path`, `CTXIR_HEALTH_INTERVAL_S`) with proactive healthy-first HRW routing and automatic recovery, `ctxir_proxy_replica_healthy` Prometheus gauge, live green/red replica dots in `/ui`, and stable `1.0.0` production release.
 - **Phase 22 (Done — `v1.1.0`):** Native pure-Rust `rustls` HTTPS upstream support (default-enabled `tls` feature with Mozilla `webpki-roots`), HTTP/1.1 `Transfer-Encoding: chunked` JSON & SSE response decoding in standalone `ctxir-proxy`, active HTTPS health probing, and live automated GHCR sidecar publishing (`ghcr.io/arm00pv/ctxir`).
 - **Phase 23 (Done — `v1.2.0`):** Enterprise internal-PKI custom PEM CA bundle support (`--ca-cert` / `CTXIR_CA_CERT`) across both Rust `ctxir-proxy` and Python `ctxir proxy`, plus a hardened Kubernetes Helm v3 chart ([charts/ctxir-proxy](charts/ctxir-proxy)) with optional `ServiceMonitor`, `PodDisruptionBudget`, and Grafana dashboard ConfigMap.
+- **Phase 24 (Done — `v1.3.0`):** Native non-blocking OpenTelemetry OTLP/JSON span push (`--otlp-endpoint` / `CTXIR_OTLP_ENDPOINT`) in both Rust `ctxir-proxy` and Python `ctxir proxy`, plus automated OCI Helm chart publishing to `oci://ghcr.io/arm00pv/charts/ctxir-proxy`.
 
 ## Quickstart
 
@@ -67,8 +68,8 @@ ctxir-proxy --port 8787 --upstream https://api.openai.com
 # Or pull the prebuilt non-root container sidecar from GHCR:
 docker run --rm -p 8787:8787 -e CTXIR_UPSTREAM=https://api.openai.com ghcr.io/arm00pv/ctxir:latest
 
-# Or deploy on Kubernetes with Helm (supports multi-replica HRW, ServiceMonitor, Grafana & custom CA):
-helm upgrade --install ctxir-proxy ./charts/ctxir-proxy --namespace ai-infra --create-namespace
+# Or deploy on Kubernetes with Helm directly from GHCR OCI (zero git clone required):
+helm upgrade --install ctxir-proxy oci://ghcr.io/arm00pv/charts/ctxir-proxy --namespace ai-infra --create-namespace
 
 # Multi-replica KV-cache-aware Rendezvous (HRW) routing with active health probing & failover:
 ctxir proxy --port 8787 --upstreams http://gpu-1:8000,http://gpu-2:8000,http://gpu-3:8000 --health-interval 5

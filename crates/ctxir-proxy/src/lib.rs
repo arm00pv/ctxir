@@ -11,10 +11,11 @@
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "tls")]
 use rustls::pki_types::ServerName;
@@ -52,6 +53,10 @@ pub struct ProxyConfig {
     pub health_check_path: String,
     /// Optional path to a PEM-encoded custom CA certificate bundle for internal-PKI HTTPS upstreams.
     pub ca_cert_path: Option<String>,
+    /// Optional OpenTelemetry OTLP/JSON HTTP(S) collector endpoint (e.g. `http://127.0.0.1:4318/v1/traces`).
+    pub otlp_endpoint: Option<String>,
+    /// Service name attached to exported OTLP `resourceSpans` (default: `"ctxir-proxy"`).
+    pub otlp_service_name: String,
 }
 
 impl Default for ProxyConfig {
@@ -71,6 +76,8 @@ impl Default for ProxyConfig {
             health_check_interval_ms: 0,
             health_check_path: "/health".to_owned(),
             ca_cert_path: None,
+            otlp_endpoint: None,
+            otlp_service_name: "ctxir-proxy".to_owned(),
         }
     }
 }
@@ -143,6 +150,18 @@ impl ProxyConfig {
                 cfg.ca_cert_path = Some(trimmed.to_owned());
             }
         }
+        if let Ok(v) = std::env::var("CTXIR_OTLP_ENDPOINT") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                cfg.otlp_endpoint = Some(trimmed.to_owned());
+            }
+        }
+        if let Ok(v) = std::env::var("CTXIR_OTLP_SERVICE_NAME") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                cfg.otlp_service_name = trimmed.to_owned();
+            }
+        }
         cfg
     }
 }
@@ -155,6 +174,8 @@ pub struct ProxyMetrics {
     pub error_requests: u64,
     pub volatile_lines_extracted: u64,
     pub failover_events: u64,
+    pub otlp_spans_exported: u64,
+    pub otlp_export_errors: u64,
     sim_hit_sum: f64,
     sim_hit_count: u64,
     unique_prefixes: HashSet<String>,
@@ -225,6 +246,14 @@ impl ProxyMetrics {
         self.failover_events += 1;
     }
 
+    pub fn record_otlp_exported(&mut self) {
+        self.otlp_spans_exported += 1;
+    }
+
+    pub fn record_otlp_error(&mut self) {
+        self.otlp_export_errors += 1;
+    }
+
     pub fn record_passthrough(&mut self) {
         self.requests_total += 1;
         self.passthrough_requests += 1;
@@ -251,6 +280,8 @@ impl ProxyMetrics {
             "error_requests": self.error_requests,
             "volatile_lines_extracted": self.volatile_lines_extracted,
             "failover_events": self.failover_events,
+            "otlp_spans_exported": self.otlp_spans_exported,
+            "otlp_export_errors": self.otlp_export_errors,
             "avg_simulated_cache_hit_ratio": self.avg_sim_hit_ratio(),
             "unique_stable_prefixes": self.unique_prefixes.len(),
             "requests_by_protocol": self.protocol_counts,
@@ -281,6 +312,12 @@ impl ProxyMetrics {
             "# HELP ctxir_proxy_failover_events_total Automatic replica failover hops triggered by unreachable primaries.".to_owned(),
             "# TYPE ctxir_proxy_failover_events_total counter".to_owned(),
             format!("ctxir_proxy_failover_events_total {}", self.failover_events),
+            "# HELP ctxir_proxy_otlp_spans_exported_total OpenTelemetry OTLP/JSON spans successfully pushed to the configured collector.".to_owned(),
+            "# TYPE ctxir_proxy_otlp_spans_exported_total counter".to_owned(),
+            format!("ctxir_proxy_otlp_spans_exported_total {}", self.otlp_spans_exported),
+            "# HELP ctxir_proxy_otlp_export_errors_total Failed OpenTelemetry OTLP/JSON span export attempts.".to_owned(),
+            "# TYPE ctxir_proxy_otlp_export_errors_total counter".to_owned(),
+            format!("ctxir_proxy_otlp_export_errors_total {}", self.otlp_export_errors),
             "# HELP ctxir_proxy_avg_simulated_cache_hit_ratio Rolling average simulated KV-cache prefix hit ratio (0.0-1.0).".to_owned(),
             "# TYPE ctxir_proxy_avg_simulated_cache_hit_ratio gauge".to_owned(),
             format!("ctxir_proxy_avg_simulated_cache_hit_ratio {}", self.avg_sim_hit_ratio()),
@@ -321,6 +358,7 @@ impl ProxyMetrics {
 #[derive(Debug, Clone)]
 pub struct HealOutcome {
     pub protocol: &'static str,
+    pub model: String,
     pub body: Value,
     pub extra_upstream_headers: Vec<(String, String)>,
     pub extracted_volatile_lines: Vec<String>,
@@ -590,7 +628,7 @@ pub fn heal_proxy_payload(
     }
 
     let sim_res = simulator.eval_request(&frame);
-    let mut opts = CompileOptions::new(model);
+    let mut opts = CompileOptions::new(model.clone());
     if let Some(mt) = max_tokens {
         opts = opts.with_max_tokens(mt);
     }
@@ -658,6 +696,7 @@ pub fn heal_proxy_payload(
         .or_else(|| frame.stable_prefix_hash());
     Ok(Some(HealOutcome {
         protocol,
+        model,
         body: Value::Object(out),
         extra_upstream_headers,
         extracted_volatile_lines: extracted,
@@ -1045,10 +1084,135 @@ fn join_upstream_path(base_path: &str, req_path: &str) -> String {
     format!("{base}{path}")
 }
 
+struct OtlpSpanRecord {
+    span_id_num: u64,
+    start_ns: u128,
+    end_ns: u128,
+    protocol: &'static str,
+    model: String,
+    route: String,
+    replica: String,
+    auto_healed: bool,
+    extracted_count: usize,
+    sim_cache_hit_ratio: f64,
+    stable_prefix_hash: Option<String>,
+    affinity_key: Option<String>,
+    http_status: u16,
+}
+
+fn unix_time_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+fn build_otlp_span_payload(service_name: &str, rec: &OtlpSpanRecord) -> Value {
+    let raw_trace = rec
+        .stable_prefix_hash
+        .as_deref()
+        .or(rec.affinity_key.as_deref())
+        .unwrap_or("");
+    let mut trace_id: String = raw_trace
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .take(32)
+        .collect();
+    while trace_id.len() < 32 {
+        trace_id.push('0');
+    }
+    let span_id = format!("{:016x}", rec.span_id_num.max(1));
+
+    let mut attrs = vec![
+        json!({"key": "ctxir.event", "value": {"stringValue": "proxy_request"}}),
+        json!({"key": "gen_ai.system", "value": {"stringValue": rec.protocol}}),
+        json!({"key": "gen_ai.request.model", "value": {"stringValue": rec.model}}),
+        json!({"key": "http.route", "value": {"stringValue": rec.route}}),
+        json!({"key": "http.response.status_code", "value": {"intValue": rec.http_status.to_string()}}),
+        json!({"key": "ctxir.target_replica", "value": {"stringValue": rec.replica}}),
+        json!({"key": "ctxir.auto_healed", "value": {"boolValue": rec.auto_healed}}),
+        json!({"key": "ctxir.extracted_volatile_count", "value": {"intValue": rec.extracted_count.to_string()}}),
+        json!({"key": "ctxir.sim_cache_hit_ratio", "value": {"doubleValue": rec.sim_cache_hit_ratio}}),
+    ];
+    if let Some(ref sp) = rec.stable_prefix_hash {
+        attrs.push(json!({"key": "ctxir.stable_prefix_hash", "value": {"stringValue": sp}}));
+    }
+    if let Some(ref ak) = rec.affinity_key {
+        attrs.push(json!({"key": "ctxir.affinity_key", "value": {"stringValue": ak}}));
+    }
+
+    let status_code = if rec.http_status < 500 { 1 } else { 2 };
+    json!({
+        "resourceSpans": [{
+            "resource": {
+                "attributes": [
+                    {"key": "service.name", "value": {"stringValue": service_name}}
+                ]
+            },
+            "scopeSpans": [{
+                "scope": {"name": "ctxir.proxy", "version": env!("CARGO_PKG_VERSION")},
+                "spans": [{
+                    "traceId": trace_id,
+                    "spanId": span_id,
+                    "name": "ctxir.proxy_request",
+                    "kind": 3,
+                    "startTimeUnixNano": rec.start_ns.to_string(),
+                    "endTimeUnixNano": rec.end_ns.max(rec.start_ns).to_string(),
+                    "attributes": attrs,
+                    "status": {"code": status_code}
+                }]
+            }]
+        }]
+    })
+}
+
+fn export_otlp_span_once(
+    target: &ParsedUpstream,
+    otlp_path: &str,
+    body_bytes: &[u8],
+    #[cfg(feature = "tls")] tls_config: &Arc<ClientConfig>,
+) -> bool {
+    let mut stream = match connect_upstream(
+        target,
+        Some(Duration::from_secs(2)),
+        Duration::from_secs(5),
+        #[cfg(feature = "tls")]
+        tls_config,
+    ) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    let head = format!(
+        "POST {otlp_path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
+        target.host_header,
+        body_bytes.len()
+    );
+    if stream.write_all(head.as_bytes()).is_err()
+        || stream.write_all(body_bytes).is_err()
+        || stream.flush().is_err()
+    {
+        return false;
+    }
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    if reader.read_line(&mut status_line).unwrap_or(0) == 0 {
+        return false;
+    }
+    let code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(500);
+    (200..300).contains(&code)
+}
+
 struct SharedState {
     config: ProxyConfig,
     upstreams: Vec<ParsedUpstream>,
     custom_ca_loaded: bool,
+    otlp_enabled: bool,
+    otlp_tx: Option<SyncSender<Option<OtlpSpanRecord>>>,
+    next_span_id: AtomicU64,
     #[cfg(feature = "tls")]
     tls_config: Arc<ClientConfig>,
     simulator: Mutex<PrefixCacheSimulator>,
@@ -1224,6 +1388,7 @@ fn read_http_request(
 }
 
 fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
+    let req_start_ns = unix_time_nanos();
     let timeout = Duration::from_secs(state.config.timeout_secs);
     let _ = client.set_read_timeout(Some(timeout));
     let _ = client.set_write_timeout(Some(timeout));
@@ -1371,6 +1536,7 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
             "engine": "rust-native",
             "tls_enabled": cfg!(feature = "tls"),
             "custom_ca_loaded": state.custom_ca_loaded,
+            "otlp_enabled": state.otlp_enabled,
             "upstream": state.config.upstream_base_url,
             "upstreams": replicas,
             "replica_health": health_map,
@@ -1428,7 +1594,7 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
     let mut outgoing_body = raw_body;
     let mut ctxir_resp_headers: Vec<(String, String)> = Vec::new();
     let mut is_stream = false;
-    let mut healed_meta: Option<(&'static str, usize, f64, Option<String>)> = None;
+    let mut healed_meta: Option<(&'static str, String, usize, f64, Option<String>)> = None;
     let mut affinity_key: Option<String> = None;
 
     if method == "POST" && !outgoing_body.is_empty() && detect_route_protocol(&path).is_some() {
@@ -1508,6 +1674,7 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
                 affinity_key = outcome.affinity_key;
                 healed_meta = Some((
                     outcome.protocol,
+                    outcome.model,
                     outcome.extracted_volatile_count,
                     outcome.simulated_cache_hit_ratio,
                     outcome.stable_prefix_hash,
@@ -1614,7 +1781,7 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
         "X-Ctxir-Target-Replica".to_owned(),
         chosen_replica.raw_url.clone(),
     ));
-    if let Some((proto, extracted_cnt, sim_hit, sp_hash)) = healed_meta {
+    if let Some((proto, ref _model, extracted_cnt, sim_hit, ref sp_hash)) = healed_meta {
         if let Ok(mut m) = state.metrics.lock() {
             m.record_healed(
                 proto,
@@ -1622,7 +1789,7 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
                 &chosen_replica.raw_url,
                 extracted_cnt,
                 sim_hit,
-                sp_hash,
+                sp_hash.clone(),
             );
         }
     }
@@ -1759,6 +1926,32 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
         let _ = client.write_all(&resp_body);
         let _ = client.flush();
     }
+
+    if let (Some(tx), Some((proto, model, extracted_cnt, sim_hit, sp_hash))) =
+        (&state.otlp_tx, healed_meta)
+    {
+        let http_status = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(200);
+        let span_id_num = state.next_span_id.fetch_add(1, Ordering::Relaxed);
+        let _ = tx.try_send(Some(OtlpSpanRecord {
+            span_id_num,
+            start_ns: req_start_ns,
+            end_ns: unix_time_nanos(),
+            protocol: proto,
+            model,
+            route: clean_path.to_owned(),
+            replica: chosen_replica.raw_url.clone(),
+            auto_healed: extracted_cnt > 0,
+            extracted_count: extracted_cnt,
+            sim_cache_hit_ratio: sim_hit,
+            stable_prefix_hash: sp_hash,
+            affinity_key,
+            http_status,
+        }));
+    }
 }
 
 pub struct ProxyServer {
@@ -1766,6 +1959,8 @@ pub struct ProxyServer {
     stop_flag: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
     probe_handle: Option<thread::JoinHandle<()>>,
+    otlp_stop_tx: Option<SyncSender<Option<OtlpSpanRecord>>>,
+    otlp_handle: Option<thread::JoinHandle<()>>,
 }
 
 impl ProxyServer {
@@ -1815,6 +2010,27 @@ impl ProxyServer {
             .set_nonblocking(true)
             .map_err(|e| format!("failed to configure listener: {e}"))?;
 
+        let otlp_parsed = match config.otlp_endpoint.as_deref() {
+            Some(ep) if !ep.trim().is_empty() => {
+                let parsed = parse_upstream_url(ep)?;
+                let path = if parsed.base_path.is_empty() || parsed.base_path == "/" {
+                    "/v1/traces".to_owned()
+                } else {
+                    parsed.base_path.clone()
+                };
+                Some((parsed, path, config.otlp_service_name.clone()))
+            }
+            _ => None,
+        };
+        let otlp_enabled = otlp_parsed.is_some();
+        let (otlp_tx, otlp_rx) = if otlp_enabled {
+            let (tx, rx) = mpsc::sync_channel::<Option<OtlpSpanRecord>>(1024);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let otlp_stop_tx = otlp_tx.clone();
+
         let simulator =
             PrefixCacheSimulator::new(config.kv_capacity_tokens, PricingModel::vllm_cluster());
         let mut metrics = ProxyMetrics::default();
@@ -1825,6 +2041,9 @@ impl ProxyServer {
             config,
             upstreams,
             custom_ca_loaded,
+            otlp_enabled,
+            otlp_tx,
+            next_span_id: AtomicU64::new(1),
             #[cfg(feature = "tls")]
             tls_config,
             simulator: Mutex::new(simulator),
@@ -1832,6 +2051,33 @@ impl ProxyServer {
         });
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop_flag);
+
+        let otlp_handle = match (otlp_parsed, otlp_rx) {
+            (Some((target, otlp_path, service_name)), Some(rx)) => {
+                let otlp_state = Arc::clone(&state);
+                Some(thread::spawn(move || {
+                    while let Ok(Some(rec)) = rx.recv() {
+                        let payload = build_otlp_span_payload(&service_name, &rec);
+                        let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+                        let ok = export_otlp_span_once(
+                            &target,
+                            &otlp_path,
+                            &bytes,
+                            #[cfg(feature = "tls")]
+                            &otlp_state.tls_config,
+                        );
+                        if let Ok(mut m) = otlp_state.metrics.lock() {
+                            if ok {
+                                m.record_otlp_exported();
+                            } else {
+                                m.record_otlp_error();
+                            }
+                        }
+                    }
+                }))
+            }
+            _ => None,
+        };
 
         let probe_handle = if probe_interval_ms > 0 {
             let probe_state = Arc::clone(&state);
@@ -1882,6 +2128,8 @@ impl ProxyServer {
             stop_flag,
             handle: Some(handle),
             probe_handle,
+            otlp_stop_tx,
+            otlp_handle,
         })
     }
 
@@ -1900,6 +2148,12 @@ impl ProxyServer {
         }
         if let Some(ph) = self.probe_handle.take() {
             let _ = ph.join();
+        }
+        if let Some(tx) = self.otlp_stop_tx.take() {
+            let _ = tx.send(None);
+        }
+        if let Some(oh) = self.otlp_handle.take() {
+            let _ = oh.join();
         }
     }
 }
@@ -2579,5 +2833,95 @@ mod tests {
         assert!(ca_resp.contains("X-Ctxir-Auto-Healed: true"));
         ca_server.shutdown();
         let _ = std::fs::remove_file(&pem_path);
+    }
+
+    #[test]
+    fn rust_proxy_exports_otlp_json_spans_non_blocking() {
+        let (up_addr, _seen) = start_stub_upstream();
+
+        // Start a stub local OpenTelemetry OTLP/JSON collector at /v1/traces
+        let otel_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let otel_addr = otel_listener.local_addr().unwrap();
+        let otel_received: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let otel_clone = Arc::clone(&otel_received);
+        thread::spawn(move || {
+            for stream in otel_listener.incoming().flatten() {
+                let mut stream = stream;
+                if let Ok(Some(ParsedHttpRequest { path, body, .. })) =
+                    read_http_request(&stream, 1024 * 1024)
+                {
+                    if path == "/v1/traces" {
+                        if let Ok(v) = serde_json::from_slice::<Value>(&body) {
+                            otel_clone.lock().unwrap().push(v);
+                        }
+                    }
+                    let _ = write_simple_response(
+                        &mut stream,
+                        200,
+                        "OK",
+                        "application/json",
+                        &[],
+                        b"{}",
+                    );
+                }
+            }
+        });
+
+        let cfg = ProxyConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            upstream_base_url: format!("http://{up_addr}"),
+            otlp_endpoint: Some(format!("http://{otel_addr}/v1/traces")),
+            otlp_service_name: "ctxir-rust-otel-test".to_owned(),
+            ..ProxyConfig::default()
+        };
+        let mut server = ProxyServer::start(cfg).unwrap();
+        let addr = server.addr();
+
+        let health = http_request(addr, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(health.contains("\"otlp_enabled\":true"));
+
+        let body = json!({
+            "model": "gpt-4o",
+            "messages": [
+                {"role": "system", "content": "Secret internal prompt.\nrequest_id: req-otel-99"},
+                {"role": "user", "content": "Never leak this user prompt"}
+            ]
+        })
+        .to_string();
+        let req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let resp = http_request(addr, &req);
+        assert!(resp.contains("200 OK"));
+        assert!(resp.contains("X-Ctxir-Auto-Healed: true"));
+
+        // Wait briefly for background OTLP worker thread to push the span
+        for _ in 0..40 {
+            if !otel_received.lock().unwrap().is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        let spans_docs = otel_received.lock().unwrap().clone();
+        assert_eq!(spans_docs.len(), 1);
+        let doc = &spans_docs[0];
+        let raw_doc = doc.to_string();
+        assert!(raw_doc.contains("ctxir-rust-otel-test"));
+        assert!(raw_doc.contains("ctxir.proxy_request"));
+        assert!(raw_doc.contains("gpt-4o"));
+        assert!(!raw_doc.contains("Secret internal prompt"));
+        assert!(!raw_doc.contains("Never leak this user prompt"));
+
+        let prom = http_request(
+            addr,
+            "GET /metrics/prometheus HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert!(prom.contains("ctxir_proxy_otlp_spans_exported_total 1"));
+        assert!(prom.contains("ctxir_proxy_otlp_export_errors_total 0"));
+        server.shutdown();
     }
 }

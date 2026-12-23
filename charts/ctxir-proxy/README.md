@@ -4,7 +4,16 @@ Production-hardened Helm v3 chart deploying the `ctxir` prefix-cache-safe HTTP/H
 
 ## Install
 
-### 1. Single Cloud HTTPS Upstream (OpenAI / Anthropic / DeepSeek)
+### 1. Direct from GHCR OCI Registry (Zero Clone Required)
+```bash
+helm upgrade --install ctxir-proxy oci://ghcr.io/arm00pv/charts/ctxir-proxy \
+  --version 1.3.0 \
+  --namespace ai-infra --create-namespace \
+  --set proxy.upstream=https://api.openai.com \
+  --set proxy.otlpEndpoint=http://otel-collector:4318/v1/traces
+```
+
+### 2. Local Checkout (Single Cloud HTTPS Upstream)
 ```bash
 helm upgrade --install ctxir-proxy ./charts/ctxir-proxy \
   --namespace ai-infra --create-namespace \

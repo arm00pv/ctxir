@@ -53,3 +53,38 @@ jobs:
             .
           docker push "${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}"
           docker push "${{ steps.meta.outputs.image }}:latest"
+
+  publish_helm_oci:
+    if: github.event_name == 'workflow_dispatch' || vars.ENABLE_GHCR_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Determine OCI chart version
+        id: meta
+        run: |
+          OWNER_LOWER="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME#v}"
+          fi
+          if [ "${TAG}" = "latest" ]; then
+            TAG="$(grep '^version:' charts/ctxir-proxy/Chart.yaml | awk '{print $2}')"
+          fi
+          echo "registry=oci://ghcr.io/${OWNER_LOWER}/charts" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG}" >> "$GITHUB_OUTPUT"
+      - name: Log in to GHCR OCI Helm registry
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "${GHCR_TOKEN}" | helm registry login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+      - name: Lint, package, and push OCI Helm chart
+        run: |
+          helm lint charts/ctxir-proxy
+          helm package charts/ctxir-proxy \
+            --version "${{ steps.meta.outputs.version }}" \
+            --app-version "${{ steps.meta.outputs.version }}" \
+            --destination /tmp/charts
+          helm push "/tmp/charts/ctxir-proxy-${{ steps.meta.outputs.version }}.tgz" "${{ steps.meta.outputs.registry }}"

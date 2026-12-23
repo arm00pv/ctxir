@@ -11,11 +11,14 @@ USAGE:
   ctxir-proxy [--host <ip>] [--port <port>] [--upstream <http(s)://host[:port]>]
               [--upstreams <url1,url2,...>] [--health-interval <secs>]
               [--health-path <path>] [--ca-cert <pem-path>]
-              [--anthropic-ttl 5m|1h] [--strict-lint] [--no-extract-volatile]
+              [--otlp-endpoint <http(s)://collector:4318/v1/traces>]
+              [--otlp-service-name <name>] [--anthropic-ttl 5m|1h]
+              [--strict-lint] [--no-extract-volatile]
 
 ENVIRONMENT VARIABLES:
   CTXIR_HOST, CTXIR_PORT, CTXIR_UPSTREAM, CTXIR_UPSTREAMS,
   CTXIR_HEALTH_INTERVAL_S, CTXIR_HEALTH_PATH, CTXIR_CA_CERT,
+  CTXIR_OTLP_ENDPOINT, CTXIR_OTLP_SERVICE_NAME,
   CTXIR_ANTHROPIC_TTL, CTXIR_STRICT_LINT, CTXIR_NO_EXTRACT_VOLATILE
 
 ENDPOINTS:
@@ -123,6 +126,24 @@ fn main() -> ExitCode {
                     cfg.ca_cert_path = Some(v.clone());
                 } else {
                     eprintln!("error: --ca-cert requires a PEM file path");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--otlp-endpoint" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.otlp_endpoint = Some(v.clone());
+                } else {
+                    eprintln!("error: --otlp-endpoint requires an OTLP HTTP(S) URL");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--otlp-service-name" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.otlp_service_name = v.clone();
+                } else {
+                    eprintln!("error: --otlp-service-name requires a service name");
                     return ExitCode::FAILURE;
                 }
             }

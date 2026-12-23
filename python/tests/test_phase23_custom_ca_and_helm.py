@@ -108,7 +108,7 @@ def _der_to_pem(label: str, der: bytes) -> str:
 def test_python_proxy_custom_ca_bundle_https_and_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert ctxir.__version__ == "1.2.0"
+    assert ctxir.parse_version_tuple(ctxir.__version__) >= (1, 2, 0)
 
     ca_pem = tmp_path / "corp-ca.pem"
     leaf_pem = tmp_path / "leaf.pem"

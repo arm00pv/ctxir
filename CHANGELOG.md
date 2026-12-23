@@ -2,6 +2,16 @@
 
 All notable changes to `ctxir` are documented in this file.
 
+## [1.3.0] - 2026-12-23
+
+Native non-blocking OpenTelemetry OTLP/JSON span push (`--otlp-endpoint` / `CTXIR_OTLP_ENDPOINT`) in both Rust `ctxir-proxy` and Python `ctxir proxy`, plus automated OCI Helm chart publishing to `oci://ghcr.io/arm00pv/charts/ctxir-proxy`.
+
+### Added
+- **Phase 24 — Native Proxy OTLP/JSON Span Exporter & OCI Helm Chart Publishing**:
+  - Added bounded non-blocking background OpenTelemetry OTLP/JSON trace export (`--otlp-endpoint` / `CTXIR_OTLP_ENDPOINT`, `--otlp-service-name` / `CTXIR_OTLP_SERVICE_NAME`) to both native Rust `ctxir-proxy` (zero new crates, reuses `UpstreamStream` HTTP/HTTPS/`--ca-cert` transport) and Python `ctxir proxy`.
+  - Emits sanitized `resourceSpans` with GenAI & `ctxir` KV-cache attributes (`gen_ai.system`, `gen_ai.request.model`, `ctxir.auto_healed`, `ctxir.stable_prefix_hash`, `ctxir.affinity_key`, `ctxir.target_replica`, `ctxir.sim_cache_hit_ratio`) without leaking prompt content or secrets, and exposes `otlp_enabled` in `GET /health` plus `ctxir_proxy_otlp_spans_exported_total` / `ctxir_proxy_otlp_export_errors_total` in Prometheus metrics.
+  - Added `proxy.otlpEndpoint` / `proxy.otlpServiceName` to `charts/ctxir-proxy` and added automated `publish_helm_oci` job to `.github/workflows/publish-ghcr.yml` pushing `oci://ghcr.io/arm00pv/charts/ctxir-proxy:<version>` on every `v*` release tag.
+
 ## [1.2.0] - 2026-12-22
 
 Enterprise custom PEM CA certificate bundle support (`--ca-cert` / `CTXIR_CA_CERT`) across both native Rust `ctxir-proxy` and Python `ctxir proxy`, plus a production-hardened Kubernetes Helm v3 chart (`charts/ctxir-proxy/`).

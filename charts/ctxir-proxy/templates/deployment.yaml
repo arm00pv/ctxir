@@ -67,6 +67,12 @@ spec:
             - name: CTXIR_CA_CERT
               value: "/etc/ctxir/certs/{{ .Values.proxy.customCa.key }}"
             {{- end }}
+            {{- if .Values.proxy.otlpEndpoint }}
+            - name: CTXIR_OTLP_ENDPOINT
+              value: {{ .Values.proxy.otlpEndpoint | quote }}
+            - name: CTXIR_OTLP_SERVICE_NAME
+              value: {{ .Values.proxy.otlpServiceName | default "ctxir-proxy" | quote }}
+            {{- end }}
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
           resources:
