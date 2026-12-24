@@ -126,6 +126,8 @@ export function extractCtxirMeta(headers: Headers): CtxirResponseMeta {
     simCacheHit: parseOptionalFloat(headers.get("x-ctxir-sim-cache-hit")),
     estimatedCostUsd: parseOptionalFloat(headers.get("x-ctxir-est-cost-usd")),
     estimatedSavingsUsd: parseOptionalFloat(headers.get("x-ctxir-est-savings-usd")),
+    upstreamPromptTokens: parseOptionalInt(headers.get("x-ctxir-upstream-prompt-tokens")),
+    upstreamCachedTokens: parseOptionalInt(headers.get("x-ctxir-upstream-cached-tokens")),
     rateLimit:
       rlLimit !== null && rlRem !== null ? { limit: rlLimit, remaining: rlRem } : null,
     tenantQuota:

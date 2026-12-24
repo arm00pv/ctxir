@@ -106,7 +106,11 @@ class PulseStore:
                     cached_tokens INTEGER NOT NULL,
                     hit_ratio REAL NOT NULL,
                     est_cost_usd REAL NOT NULL,
-                    est_savings_usd REAL NOT NULL
+                    est_savings_usd REAL NOT NULL,
+                    real_prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                    real_cached_tokens INTEGER NOT NULL DEFAULT 0,
+                    real_cost_usd REAL NOT NULL DEFAULT 0.0,
+                    real_savings_usd REAL NOT NULL DEFAULT 0.0
                 );
                 CREATE TABLE IF NOT EXISTS governance_alerts (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -128,6 +132,18 @@ class PulseStore:
                 );
                 """
             )
+            existing_cols = {
+                row["name"]
+                for row in self._conn.execute("PRAGMA table_info(telemetry_events)").fetchall()
+            }
+            for col_name, col_ddl in (
+                ("real_prompt_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                ("real_cached_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                ("real_cost_usd", "REAL NOT NULL DEFAULT 0.0"),
+                ("real_savings_usd", "REAL NOT NULL DEFAULT 0.0"),
+            ):
+                if col_name not in existing_cols:
+                    self._conn.execute(f"ALTER TABLE telemetry_events ADD COLUMN {col_name} {col_ddl}")
             self._conn.commit()
 
     def close(self) -> None:
@@ -195,12 +211,21 @@ class PulseStore:
                     attrs = _otlp_attrs_to_dict(span.get("attributes"))
                     tenant = str(attrs.get("ctxir.tenant") or attrs.get("tenant") or "default")
                     model = str(attrs.get("ctxir.model") or attrs.get("gen_ai.request.model") or "unknown")
-                    status = int(attrs.get("http.status_code") or 200)
+                    status = int(attrs.get("http.response.status_code") or attrs.get("http.status_code") or 200)
                     input_tokens = int(attrs.get("ctxir.est_tokens") or attrs.get("ctxir.input_tokens") or 0)
-                    hit_ratio = float(attrs.get("ctxir.prefix_hit_ratio") or attrs.get("ctxir.hit_ratio") or 0.0)
+                    hit_ratio = float(
+                        attrs.get("ctxir.prefix_hit_ratio")
+                        or attrs.get("ctxir.sim_cache_hit_ratio")
+                        or attrs.get("ctxir.hit_ratio")
+                        or 0.0
+                    )
                     cached_tokens = int(round(input_tokens * hit_ratio)) if input_tokens > 0 else 0
                     est_cost = float(attrs.get("ctxir.actual_cost_usd") or attrs.get("ctxir.est_cost_usd") or 0.0)
                     est_savings = float(attrs.get("ctxir.saved_usd") or attrs.get("ctxir.est_savings_usd") or 0.0)
+                    real_pt = int(attrs.get("ctxir.upstream_prompt_tokens") or 0)
+                    real_ct = int(attrs.get("ctxir.upstream_cached_tokens") or 0)
+                    real_cost = float(attrs.get("ctxir.real_upstream_cost_usd") or 0.0)
+                    real_sav = float(attrs.get("ctxir.real_upstream_savings_usd") or 0.0)
                     decision = "allowed" if status < 400 else f"http_{status}"
                     rows.append(
                         (
@@ -216,6 +241,10 @@ class PulseStore:
                             hit_ratio,
                             est_cost,
                             est_savings,
+                            real_pt,
+                            real_ct,
+                            real_cost,
+                            real_sav,
                         )
                     )
                     ingested += 1
@@ -225,8 +254,9 @@ class PulseStore:
                     """
                     INSERT INTO telemetry_events (
                         ts_epoch, source, cluster, tenant, model, decision, http_status,
-                        input_tokens, cached_tokens, hit_ratio, est_cost_usd, est_savings_usd
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        input_tokens, cached_tokens, hit_ratio, est_cost_usd, est_savings_usd,
+                        real_prompt_tokens, real_cached_tokens, real_cost_usd, real_savings_usd
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     rows,
                 )
@@ -310,7 +340,11 @@ class PulseStore:
                     COALESCE(SUM(cached_tokens), 0) AS total_cached_tokens,
                     COALESCE(AVG(hit_ratio), 0.0) AS avg_hit_ratio,
                     COALESCE(SUM(est_cost_usd), 0.0) AS total_cost_usd,
-                    COALESCE(SUM(est_savings_usd), 0.0) AS total_savings_usd
+                    COALESCE(SUM(est_savings_usd), 0.0) AS total_savings_usd,
+                    COALESCE(SUM(real_prompt_tokens), 0) AS real_prompt_tokens,
+                    COALESCE(SUM(real_cached_tokens), 0) AS real_cached_tokens,
+                    COALESCE(SUM(real_cost_usd), 0.0) AS real_cost_usd,
+                    COALESCE(SUM(real_savings_usd), 0.0) AS real_savings_usd
                 FROM telemetry_events
                 {where_ts}
                 """,
@@ -367,6 +401,9 @@ class PulseStore:
         total_in = int(tot["total_input_tokens"])
         total_cached = int(tot["total_cached_tokens"])
         weighted_hit = (total_cached / total_in) if total_in > 0 else float(tot["avg_hit_ratio"])
+        real_pt = int(tot["real_prompt_tokens"])
+        real_ct = int(tot["real_cached_tokens"])
+        real_hit = round(real_ct / real_pt, 6) if real_pt > 0 else None
         return {
             "since_hours": since_hours,
             "total_events": int(tot["total_events"]),
@@ -375,6 +412,11 @@ class PulseStore:
             "fleet_hit_ratio": weighted_hit,
             "total_est_cost_usd": float(tot["total_cost_usd"]),
             "total_est_savings_usd": float(tot["total_savings_usd"]),
+            "real_upstream_prompt_tokens": real_pt,
+            "real_upstream_cached_tokens": real_ct,
+            "real_upstream_hit_ratio": real_hit,
+            "real_upstream_cost_usd": round(float(tot["real_cost_usd"]), 6),
+            "real_upstream_savings_usd": round(float(tot["real_savings_usd"]), 6),
             "policy_revisions_pushed": int(rev_count),
             "alerts_by_type": {str(r["event_type"]): int(r["cnt"]) for r in alert_rows},
             "tenants": [dict(r) for r in tenant_rows],
@@ -399,6 +441,15 @@ class PulseStore:
             "# HELP ctxir_pulse_total_savings_usd Total estimated KV-cache USD savings across fleet.",
             "# TYPE ctxir_pulse_total_savings_usd gauge",
             f"ctxir_pulse_total_savings_usd {s['total_est_savings_usd']:.6f}",
+            "# HELP ctxir_pulse_real_upstream_hit_ratio Fleet-wide real upstream-reported KV-cache hit ratio.",
+            "# TYPE ctxir_pulse_real_upstream_hit_ratio gauge",
+            f"ctxir_pulse_real_upstream_hit_ratio {(s['real_upstream_hit_ratio'] or 0.0):.6f}",
+            "# HELP ctxir_pulse_real_upstream_cost_usd Fleet-wide reconciled real upstream USD input cost.",
+            "# TYPE ctxir_pulse_real_upstream_cost_usd gauge",
+            f"ctxir_pulse_real_upstream_cost_usd {s['real_upstream_cost_usd']:.6f}",
+            "# HELP ctxir_pulse_real_upstream_savings_usd Fleet-wide reconciled real upstream KV-cache USD savings.",
+            "# TYPE ctxir_pulse_real_upstream_savings_usd gauge",
+            f"ctxir_pulse_real_upstream_savings_usd {s['real_upstream_savings_usd']:.6f}",
             "# HELP ctxir_pulse_policy_revisions_total Total centralized policy revisions pushed.",
             "# TYPE ctxir_pulse_policy_revisions_total counter",
             f"ctxir_pulse_policy_revisions_total {s['policy_revisions_pushed']}",

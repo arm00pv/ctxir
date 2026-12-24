@@ -130,6 +130,8 @@ export interface CtxirResponseMeta {
   simCacheHit: number | null;
   estimatedCostUsd: number | null;
   estimatedSavingsUsd: number | null;
+  upstreamPromptTokens?: number | null;
+  upstreamCachedTokens?: number | null;
   rateLimit: RateLimitMeta | null;
   tenantQuota: TenantQuotaMeta | null;
   tenantBudget: TenantBudgetMeta | null;

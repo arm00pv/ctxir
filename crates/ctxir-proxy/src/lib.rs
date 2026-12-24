@@ -37,7 +37,7 @@ const OPENAPI_JSON: &str = include_str!("openapi.json");
 const DASHBOARD_CSP: &str = "default-src 'self' 'unsafe-inline'; connect-src 'self' https://api.github.com; frame-ancestors 'none'";
 const CORS_ALLOW_METHODS: &str = "GET, POST, PUT, DELETE, OPTIONS";
 const CORS_ALLOW_HEADERS: &str = "Authorization, Content-Type, X-Ctxir-Api-Key, X-Ctxir-Tenant, X-Tenant-Id, x-api-key, anthropic-version, anthropic-beta";
-const CORS_EXPOSE_HEADERS: &str = "X-Ctxir-Auto-Healed, X-Ctxir-Extracted-Count, X-Ctxir-Stable-Prefix-Hash, X-Ctxir-Affinity-Key, X-Ctxir-Target-Replica, X-Ctxir-Sim-Cache-Hit, X-Ctxir-Est-Cost-Usd, X-Ctxir-Est-Savings-Usd, X-RateLimit-Limit, X-RateLimit-Remaining, X-Ctxir-Tenant-Tokens-Used, X-Ctxir-Tenant-Tokens-Remaining, X-Ctxir-Tenant-Tokens-Limit, X-Ctxir-Tenant-Budget-Used-Usd, X-Ctxir-Tenant-Budget-Remaining-Usd, X-Ctxir-Tenant-Budget-Limit-Usd, Retry-After";
+const CORS_EXPOSE_HEADERS: &str = "X-Ctxir-Auto-Healed, X-Ctxir-Extracted-Count, X-Ctxir-Stable-Prefix-Hash, X-Ctxir-Affinity-Key, X-Ctxir-Target-Replica, X-Ctxir-Sim-Cache-Hit, X-Ctxir-Est-Cost-Usd, X-Ctxir-Est-Savings-Usd, X-Ctxir-Upstream-Prompt-Tokens, X-Ctxir-Upstream-Cached-Tokens, X-RateLimit-Limit, X-RateLimit-Remaining, X-Ctxir-Tenant-Tokens-Used, X-Ctxir-Tenant-Tokens-Remaining, X-Ctxir-Tenant-Tokens-Limit, X-Ctxir-Tenant-Budget-Used-Usd, X-Ctxir-Tenant-Budget-Remaining-Usd, X-Ctxir-Tenant-Budget-Limit-Usd, Retry-After";
 
 #[derive(Debug, Clone)]
 pub struct ProxyConfig {
@@ -2196,13 +2196,21 @@ struct OtlpSpanRecord {
     span_id_num: u64,
     start_ns: u128,
     end_ns: u128,
+    tenant: String,
     protocol: &'static str,
     model: String,
     route: String,
     replica: String,
     auto_healed: bool,
     extracted_count: usize,
+    input_tokens: usize,
     sim_cache_hit_ratio: f64,
+    est_cost_usd: f64,
+    est_savings_usd: f64,
+    upstream_prompt_tokens: Option<u64>,
+    upstream_cached_tokens: Option<u64>,
+    real_upstream_cost_usd: Option<f64>,
+    real_upstream_savings_usd: Option<f64>,
     stable_prefix_hash: Option<String>,
     affinity_key: Option<String>,
     http_status: u16,
@@ -2233,6 +2241,7 @@ fn build_otlp_span_payload(service_name: &str, rec: &OtlpSpanRecord) -> Value {
 
     let mut attrs = vec![
         json!({"key": "ctxir.event", "value": {"stringValue": "proxy_request"}}),
+        json!({"key": "ctxir.tenant", "value": {"stringValue": rec.tenant}}),
         json!({"key": "gen_ai.system", "value": {"stringValue": rec.protocol}}),
         json!({"key": "gen_ai.request.model", "value": {"stringValue": rec.model}}),
         json!({"key": "http.route", "value": {"stringValue": rec.route}}),
@@ -2240,8 +2249,23 @@ fn build_otlp_span_payload(service_name: &str, rec: &OtlpSpanRecord) -> Value {
         json!({"key": "ctxir.target_replica", "value": {"stringValue": rec.replica}}),
         json!({"key": "ctxir.auto_healed", "value": {"boolValue": rec.auto_healed}}),
         json!({"key": "ctxir.extracted_volatile_count", "value": {"intValue": rec.extracted_count.to_string()}}),
+        json!({"key": "ctxir.input_tokens", "value": {"intValue": rec.input_tokens.to_string()}}),
         json!({"key": "ctxir.sim_cache_hit_ratio", "value": {"doubleValue": rec.sim_cache_hit_ratio}}),
+        json!({"key": "ctxir.est_cost_usd", "value": {"doubleValue": rec.est_cost_usd}}),
+        json!({"key": "ctxir.est_savings_usd", "value": {"doubleValue": rec.est_savings_usd}}),
     ];
+    if let Some(pt) = rec.upstream_prompt_tokens {
+        attrs.push(json!({"key": "ctxir.upstream_prompt_tokens", "value": {"intValue": pt.to_string()}}));
+    }
+    if let Some(ct) = rec.upstream_cached_tokens {
+        attrs.push(json!({"key": "ctxir.upstream_cached_tokens", "value": {"intValue": ct.to_string()}}));
+    }
+    if let Some(rc) = rec.real_upstream_cost_usd {
+        attrs.push(json!({"key": "ctxir.real_upstream_cost_usd", "value": {"doubleValue": rc}}));
+    }
+    if let Some(rs) = rec.real_upstream_savings_usd {
+        attrs.push(json!({"key": "ctxir.real_upstream_savings_usd", "value": {"doubleValue": rs}}));
+    }
     if let Some(ref sp) = rec.stable_prefix_hash {
         attrs.push(json!({"key": "ctxir.stable_prefix_hash", "value": {"stringValue": sp}}));
     }
@@ -4416,6 +4440,14 @@ fn handle_single_request(
         if resp_body.first() == Some(&b'{') {
             if let Ok(val) = serde_json::from_slice::<Value>(&resp_body) {
                 real_usage = extract_upstream_usage_from_value(&val);
+                if let Some((pt, ct, has_cache)) = real_usage {
+                    ctxir_resp_headers
+                        .push(("X-Ctxir-Upstream-Prompt-Tokens".to_owned(), pt.to_string()));
+                    if has_cache {
+                        ctxir_resp_headers
+                            .push(("X-Ctxir-Upstream-Cached-Tokens".to_owned(), ct.to_string()));
+                    }
+                }
             }
         }
         let mut resp_head = format!("{}\r\n", status_line.trim_end_matches(&['\r', '\n'][..]));
@@ -4442,6 +4474,8 @@ fn handle_single_request(
         }
     }
 
+    let mut real_cost_opt: Option<f64> = None;
+    let mut real_sav_opt: Option<f64> = None;
     if let Some((pt, ct, has_cache)) = real_usage {
         let prefill = pt.saturating_sub(ct) as usize;
         let cached = ct as usize;
@@ -4459,6 +4493,8 @@ fn handle_single_request(
             .unwrap_or("default");
         let (real_cost, real_sav) =
             state.resolve_model_cost(model_name, cached, prefill, base_cost, base_sav);
+        real_cost_opt = Some(round_usd(real_cost));
+        real_sav_opt = Some(round_usd(real_sav));
         if let Ok(mut m) = state.metrics.lock() {
             m.record_upstream_usage(pt, ct, has_cache, real_cost, real_sav);
         }
@@ -4511,13 +4547,21 @@ fn handle_single_request(
                 span_id_num,
                 start_ns: req_start_ns,
                 end_ns: unix_time_nanos(),
+                tenant: tenant_key,
                 protocol: hm.protocol,
                 model: hm.model,
                 route: clean_path.to_owned(),
                 replica: chosen_replica.raw_url.clone(),
                 auto_healed: hm.extracted_count > 0,
                 extracted_count: hm.extracted_count,
+                input_tokens: hm.input_tokens,
                 sim_cache_hit_ratio: hm.sim_hit_ratio,
+                est_cost_usd: round_usd(hm.estimated_cost_usd),
+                est_savings_usd: round_usd(hm.estimated_savings_usd),
+                upstream_prompt_tokens: real_usage.map(|(pt, _, _)| pt),
+                upstream_cached_tokens: real_usage.and_then(|(_, ct, hc)| if hc { Some(ct) } else { None }),
+                real_upstream_cost_usd: real_cost_opt,
+                real_upstream_savings_usd: real_sav_opt,
                 stable_prefix_hash: hm.stable_prefix_hash,
                 affinity_key,
                 http_status,

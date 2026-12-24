@@ -335,16 +335,16 @@ def test_rust_proxy_http11_keepalive_reuse_and_sanitized_debug_requests() -> Non
 
         # Verify Python CtxirProxyServer --debug-requests emits matching sanitized line
         py_err_buf = io.StringIO()
-        with CtxirProxyServer(
-            ProxyConfig(
-                upstream_base_url=up_url,
-                host="127.0.0.1",
-                port=0,
-                proxy_api_key=secret_key,
-                debug_requests=True,
-            )
-        ) as py_proxy:
-            with redirect_stderr(py_err_buf):
+        with redirect_stderr(py_err_buf):
+            with CtxirProxyServer(
+                ProxyConfig(
+                    upstream_base_url=up_url,
+                    host="127.0.0.1",
+                    port=0,
+                    proxy_api_key=secret_key,
+                    debug_requests=True,
+                )
+            ) as py_proxy:
                 st, _, _ = _http_call(
                     "POST",
                     f"{py_proxy.base_url}/v1/chat/completions",
@@ -358,6 +358,7 @@ def test_rust_proxy_http11_keepalive_reuse_and_sanitized_debug_requests() -> Non
                     },
                 )
                 assert st == 200
+                time.sleep(0.05)
         py_err_text = py_err_buf.getvalue()
         assert "[ctxir-debug] POST /v1/chat/completions proto=openai status=200" in py_err_text
         assert "healed=true volatile=1" in py_err_text

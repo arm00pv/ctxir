@@ -47,6 +47,7 @@ _CORS_EXPOSE_HEADERS = (
     "X-Ctxir-Auto-Healed, X-Ctxir-Extracted-Count, X-Ctxir-Stable-Prefix-Hash, "
     "X-Ctxir-Affinity-Key, X-Ctxir-Target-Replica, X-Ctxir-Sim-Cache-Hit, "
     "X-Ctxir-Est-Cost-Usd, X-Ctxir-Est-Savings-Usd, "
+    "X-Ctxir-Upstream-Prompt-Tokens, X-Ctxir-Upstream-Cached-Tokens, "
     "X-RateLimit-Limit, X-RateLimit-Remaining, X-Ctxir-Tenant-Tokens-Used, "
     "X-Ctxir-Tenant-Tokens-Remaining, X-Ctxir-Tenant-Tokens-Limit, "
     "X-Ctxir-Tenant-Budget-Used-Usd, X-Ctxir-Tenant-Budget-Remaining-Usd, "
@@ -1457,6 +1458,14 @@ def _build_otlp_proxy_span_payload(
     stable_prefix_hash: str | None,
     affinity_key: str | None,
     http_status: int,
+    tenant: str = "default",
+    input_tokens: int = 0,
+    est_cost_usd: float = 0.0,
+    est_savings_usd: float = 0.0,
+    upstream_prompt_tokens: int | None = None,
+    upstream_cached_tokens: int | None = None,
+    real_upstream_cost_usd: float | None = None,
+    real_upstream_savings_usd: float | None = None,
 ) -> dict[str, Any]:
     raw_trace = stable_prefix_hash or affinity_key or ""
     hex_chars = "".join(c for c in raw_trace if c in "0123456789abcdefABCDEF")[:32]
@@ -1464,6 +1473,7 @@ def _build_otlp_proxy_span_payload(
     span_id = f"{max(1, span_id_num):016x}"
     attrs: list[dict[str, Any]] = [
         {"key": "ctxir.event", "value": {"stringValue": "proxy_request"}},
+        {"key": "ctxir.tenant", "value": {"stringValue": tenant}},
         {"key": "gen_ai.system", "value": {"stringValue": protocol}},
         {"key": "gen_ai.request.model", "value": {"stringValue": model}},
         {"key": "http.route", "value": {"stringValue": route}},
@@ -1471,8 +1481,19 @@ def _build_otlp_proxy_span_payload(
         {"key": "ctxir.target_replica", "value": {"stringValue": replica}},
         {"key": "ctxir.auto_healed", "value": {"boolValue": auto_healed}},
         {"key": "ctxir.extracted_volatile_count", "value": {"intValue": str(extracted_count)}},
+        {"key": "ctxir.input_tokens", "value": {"intValue": str(int(input_tokens))}},
         {"key": "ctxir.sim_cache_hit_ratio", "value": {"doubleValue": float(sim_cache_hit_ratio)}},
+        {"key": "ctxir.est_cost_usd", "value": {"doubleValue": float(est_cost_usd)}},
+        {"key": "ctxir.est_savings_usd", "value": {"doubleValue": float(est_savings_usd)}},
     ]
+    if upstream_prompt_tokens is not None:
+        attrs.append({"key": "ctxir.upstream_prompt_tokens", "value": {"intValue": str(int(upstream_prompt_tokens))}})
+    if upstream_cached_tokens is not None:
+        attrs.append({"key": "ctxir.upstream_cached_tokens", "value": {"intValue": str(int(upstream_cached_tokens))}})
+    if real_upstream_cost_usd is not None:
+        attrs.append({"key": "ctxir.real_upstream_cost_usd", "value": {"doubleValue": float(real_upstream_cost_usd)}})
+    if real_upstream_savings_usd is not None:
+        attrs.append({"key": "ctxir.real_upstream_savings_usd", "value": {"doubleValue": float(real_upstream_savings_usd)}})
     if stable_prefix_hash:
         attrs.append({"key": "ctxir.stable_prefix_hash", "value": {"stringValue": stable_prefix_hash}})
     if affinity_key:
@@ -2476,6 +2497,11 @@ def _build_handler_class(
                                     real_usage = _extract_upstream_usage_from_obj(
                                         json.loads(resp_bytes.decode("utf-8"))
                                     )
+                                    if real_usage is not None:
+                                        pt_h, ct_h, hc_h = real_usage
+                                        ctxir_resp_headers["X-Ctxir-Upstream-Prompt-Tokens"] = str(pt_h)
+                                        if hc_h:
+                                            ctxir_resp_headers["X-Ctxir-Upstream-Cached-Tokens"] = str(ct_h)
                                 except Exception:
                                     pass
                             self.send_response(status)
@@ -2488,6 +2514,8 @@ def _build_handler_class(
                             self.send_header("Connection", "close")
                             self.end_headers()
                             self.wfile.write(resp_bytes)
+                        real_cost_opt: float | None = None
+                        real_sav_opt: float | None = None
                         if real_usage is not None:
                             pt, ct, has_cache = real_usage
                             prefill = max(0, pt - ct)
@@ -2510,6 +2538,8 @@ def _build_handler_class(
                                 )
                             else:
                                 real_cost, real_sav = base_cost, base_sav
+                            real_cost_opt = round(real_cost, 6)
+                            real_sav_opt = round(real_sav, 6)
                             metrics.record_upstream_usage(pt, ct, has_cache, real_cost, real_sav)
                         if config.debug_requests:
                             elapsed_ms = max(0, int((time.time_ns() - req_start_ns) // 1_000_000))
@@ -2547,13 +2577,23 @@ def _build_handler_class(
                                     {
                                         "start_ns": req_start_ns,
                                         "end_ns": time.time_ns(),
+                                        "tenant": tenant_key,
                                         "protocol": _detect_route_protocol(self.path) or "openai",
                                         "model": audit.compiled.model,
                                         "route": clean_path,
                                         "replica": replica_base,
                                         "auto_healed": bool(audit.extracted_volatile_lines),
                                         "extracted_count": len(audit.extracted_volatile_lines),
+                                        "input_tokens": int(audit.frame.estimated_tokens()),
                                         "sim_cache_hit_ratio": audit.simulated_cache_hit_ratio,
+                                        "est_cost_usd": round(eff_cost_usd, 6),
+                                        "est_savings_usd": round(eff_savings_usd, 6),
+                                        "upstream_prompt_tokens": real_usage[0] if real_usage else None,
+                                        "upstream_cached_tokens": (
+                                            real_usage[1] if (real_usage and real_usage[2]) else None
+                                        ),
+                                        "real_upstream_cost_usd": real_cost_opt,
+                                        "real_upstream_savings_usd": real_sav_opt,
                                         "stable_prefix_hash": audit.frame.stable_prefix_hash(),
                                         "affinity_key": affinity_key,
                                         "http_status": int(status),
