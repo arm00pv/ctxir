@@ -6055,4 +6055,118 @@ mod tests {
         let _ = std::fs::remove_file(&policy_path);
         let _ = std::fs::remove_file(&audit_path);
     }
+
+    #[test]
+    fn rust_proxy_concurrent_budget_cap_and_live_reload_race_safety() {
+        let (up_addr, _seen) = start_stub_upstream();
+        let nonce = unix_time_nanos();
+        let policy_path = std::env::temp_dir().join(format!("ctxir_chaos_pol_{nonce}.json"));
+        let audit_path = std::env::temp_dir().join(format!("ctxir_chaos_audit_{nonce}.jsonl"));
+        // Each ~250-token uncached call at $10/M costs ~$0.0025; cap at $0.008 allows <=3 calls!
+        let cap_usd = 0.008;
+        std::fs::write(
+            &policy_path,
+            json!({
+                "model_pricing": {
+                    "stress-model": {
+                        "input_per_million_usd": 10.0,
+                        "cached_input_per_million_usd": 10.0
+                    }
+                },
+                "tenants": {
+                    "race-tenant": {
+                        "daily_budget_usd": cap_usd
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let cfg = ProxyConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            upstream_base_url: format!("http://{up_addr}"),
+            proxy_api_key: Some("chaos-key".to_owned()),
+            policy_file: Some(policy_path.to_string_lossy().into_owned()),
+            audit_log_path: Some(audit_path.to_string_lossy().into_owned()),
+            ..ProxyConfig::default()
+        };
+        let mut server = ProxyServer::start(cfg).expect("start chaos proxy");
+        let addr = server.addr();
+
+        let mut handles = Vec::new();
+        for i in 0..16usize {
+            handles.push(thread::spawn(move || {
+                let unique_prompt = format!("unique-race-turn-{i} {}", "secret-pii-marker ".repeat(60));
+                let body = json!({
+                    "model": "stress-model",
+                    "messages": [{"role": "user", "content": unique_prompt}]
+                })
+                .to_string();
+                let req = format!(
+                    "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nX-Ctxir-Api-Key: chaos-key\r\nX-Ctxir-Tenant: race-tenant\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                http_request(addr, &req)
+            }));
+        }
+        for _ in 0..2 {
+            handles.push(thread::spawn(move || {
+                http_request(
+                    addr,
+                    "POST /admin/policy/reload HTTP/1.1\r\nHost: localhost\r\nX-Ctxir-Api-Key: chaos-key\r\nContent-Length: 2\r\n\r\n{}",
+                )
+            }));
+        }
+
+        let mut ok_count = 0usize;
+        let mut budget_429_count = 0usize;
+        let mut reload_ok = 0usize;
+        for h in handles {
+            let resp = h.join().expect("thread must not panic");
+            if resp.contains("\"reloaded\":true") {
+                reload_ok += 1;
+            } else if resp.contains("200 OK") {
+                ok_count += 1;
+            } else if resp.contains("429 Too Many Requests") {
+                budget_429_count += 1;
+            } else {
+                panic!("unexpected chaos response: {resp}");
+            }
+        }
+        assert_eq!(reload_ok, 2);
+        assert_eq!(ok_count + budget_429_count, 16);
+        assert!(ok_count >= 1 && budget_429_count >= 1);
+
+        // Verify atomic budget invariant: total recorded spend NEVER exceeds cap_usd!
+        let tenants_raw = http_request(
+            addr,
+            "GET /admin/tenants HTTP/1.1\r\nHost: localhost\r\nX-Ctxir-Api-Key: chaos-key\r\n\r\n",
+        );
+        let body_json = tenants_raw.split("\r\n\r\n").nth(1).unwrap();
+        let parsed: Value = serde_json::from_str(body_json).unwrap();
+        let spent = parsed["tenants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["tenant"] == "race-tenant")
+            .unwrap()["estimated_cost_usd_today"]
+            .as_f64()
+            .unwrap();
+        assert!(
+            spent <= cap_usd + 1e-9,
+            "ATOMIC BUDGET RACE DETECTED: spent {spent} > cap {cap_usd}"
+        );
+
+        server.shutdown();
+        let audit_raw = std::fs::read_to_string(&audit_path).unwrap();
+        assert!(!audit_raw.contains("secret-pii-marker"));
+        assert!(!audit_raw.contains("chaos-key"));
+        assert!(audit_raw.lines().count() >= 18);
+
+        let _ = std::fs::remove_file(&policy_path);
+        let _ = std::fs::remove_file(&audit_path);
+    }
 }

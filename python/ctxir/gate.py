@@ -9,6 +9,7 @@ exit codes, structured JSON, and GitHub Pull Request Markdown reports.
 from __future__ import annotations
 
 import json
+import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
@@ -22,14 +23,38 @@ from ctxir._core import (
 from ctxir.adapters import messages_to_frame
 
 
-def _pricing_model(name: str) -> PricingModel:
+def _pricing_model(
+    name: str | PricingModel,
+    *,
+    input_per_million_usd: float | None = None,
+    cached_input_per_million_usd: float | None = None,
+    cache_write_per_million_usd: float | None = None,
+    min_cache_tokens: int = 16,
+) -> tuple[PricingModel, str]:
+    if isinstance(name, PricingModel):
+        return name, "custom"
+    if input_per_million_usd is not None:
+        cached = (
+            cached_input_per_million_usd
+            if cached_input_per_million_usd is not None
+            else input_per_million_usd * 0.1
+        )
+        return (
+            PricingModel(
+                input_per_million_usd=input_per_million_usd,
+                cached_input_per_million_usd=cached,
+                cache_write_per_million_usd=cache_write_per_million_usd,
+                min_cache_tokens=min_cache_tokens,
+            ),
+            f"custom(${input_per_million_usd:.2f}/${cached:.2f}/M)",
+        )
     key = name.strip().lower()
     if key == "vllm":
-        return PricingModel.vllm_cluster()
+        return PricingModel.vllm_cluster(), "vllm"
     if key == "openai":
-        return PricingModel.openai_like()
+        return PricingModel.openai_like(), "openai"
     if key == "anthropic":
-        return PricingModel.anthropic_like()
+        return PricingModel.anthropic_like(), "anthropic"
     raise ValueError(f"unknown pricing profile {name!r}; expected vllm, openai, or anthropic")
 
 
@@ -154,6 +179,34 @@ class GateReport:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+    def to_junit_xml(self, *, suite_name: str = "ctxir-gate", case_name: str = "trace") -> str:
+        """Render a standard JUnit XML document for GitHub Checks, GitLab CI, and Jenkins."""
+        suite = ET.Element(
+            "testsuite",
+            attrib={
+                "name": suite_name,
+                "tests": "1",
+                "failures": "0" if self.passed else "1",
+                "errors": "0",
+            },
+        )
+        tc = ET.SubElement(
+            suite,
+            "testcase",
+            attrib={
+                "classname": suite_name,
+                "name": case_name,
+            },
+        )
+        if not self.passed:
+            fail = ET.SubElement(
+                tc,
+                "failure",
+                attrib={"message": "; ".join(self.violations) or "ctxir-gate threshold violation"},
+            )
+            fail.text = self.to_markdown()
+        return ET.tostring(suite, encoding="unicode", xml_declaration=True)
 
     def to_markdown(self) -> str:
         badge = "PASS" if self.passed else "FAIL"
@@ -322,13 +375,23 @@ def evaluate_gate(
     *,
     baseline_frames: Sequence[ContextFrame] | None = None,
     healed_frames: Sequence[ContextFrame] | None = None,
-    pricing: str = "anthropic",
+    pricing: str | PricingModel = "anthropic",
+    input_per_million_usd: float | None = None,
+    cached_input_per_million_usd: float | None = None,
+    cache_write_per_million_usd: float | None = None,
+    min_cache_tokens: int = 16,
     capacity_tokens: int = 500_000,
     thresholds: GateThresholds | None = None,
 ) -> GateReport:
     """Run `ctxir-gate` evaluation on candidate frames against optional baseline & thresholds."""
     policy = thresholds or GateThresholds()
-    pricing_model = _pricing_model(pricing)
+    pricing_model, pricing_label = _pricing_model(
+        pricing,
+        input_per_million_usd=input_per_million_usd,
+        cached_input_per_million_usd=cached_input_per_million_usd,
+        cache_write_per_million_usd=cache_write_per_million_usd,
+        min_cache_tokens=min_cache_tokens,
+    )
 
     cand_metrics, cand_findings = _measure_frames(candidate_frames, pricing_model, capacity_tokens)
     base_metrics: GateMetrics | None = None
@@ -380,7 +443,7 @@ def evaluate_gate(
 
     return GateReport(
         passed=len(violations) == 0,
-        pricing_profile=pricing.strip().lower(),
+        pricing_profile=pricing_label,
         candidate=cand_metrics,
         baseline=base_metrics,
         healed=healed_metrics,
@@ -391,4 +454,225 @@ def evaluate_gate(
         prefix_divergence_reason=prefix_divergence_reason,
         violations=violations,
         findings=cand_findings,
+    )
+
+
+@dataclass(frozen=True)
+class GateSuiteCase:
+    """Single named trace suite evaluated by [`evaluate_gate_suite`]."""
+
+    name: str
+    candidate: str
+    baseline: str | None = None
+    pricing: str = "anthropic"
+    input_per_million_usd: float | None = None
+    cached_input_per_million_usd: float | None = None
+    cache_write_per_million_usd: float | None = None
+    min_cache_tokens: int = 16
+    min_hit_ratio: float = 0.0
+    max_cost_increase_pct: float | None = None
+    max_lint_errors: int | None = 0
+    auto_heal: bool = False
+    compare_healed: bool = True
+
+
+@dataclass(frozen=True)
+class GateSuiteReport:
+    """Aggregated multi-suite report across a directory or `ctxir-gate.json` config."""
+
+    passed: bool
+    total_cases: int
+    passed_cases: int
+    failed_cases: int
+    total_candidate_cost_usd: float
+    total_saved_usd: float
+    cases: dict[str, GateReport]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "passed": self.passed,
+            "total_cases": self.total_cases,
+            "passed_cases": self.passed_cases,
+            "failed_cases": self.failed_cases,
+            "total_candidate_cost_usd": self.total_candidate_cost_usd,
+            "total_saved_usd": self.total_saved_usd,
+            "cases": {name: rep.to_dict() for name, rep in self.cases.items()},
+        }
+
+    def to_markdown(self) -> str:
+        icon = "✅" if self.passed else "❌"
+        badge = "PASS" if self.passed else "FAIL"
+        lines = [
+            f"## {icon} `ctxir-gate` Multi-Suite Report: **{badge}** ({self.passed_cases}/{self.total_cases} passed)",
+            "",
+            "| Suite | Status | Hit Ratio | Cost (USD) | Saved (USD) | Lint Errors | Violations |",
+            "| --- | --- | ---: | ---: | ---: | ---: | --- |",
+        ]
+        for name, rep in self.cases.items():
+            st = "PASS" if rep.passed else "FAIL"
+            v_str = "; ".join(rep.violations) if rep.violations else "—"
+            lines.append(
+                f"| `{name}` | **{st}** | {rep.candidate.hit_ratio * 100:.1f}% | "
+                f"${rep.candidate.actual_cost_usd:.6f} | ${rep.candidate.saved_usd:.6f} | "
+                f"{rep.candidate.lint_errors} | {v_str} |"
+            )
+        lines.append("")
+        lines.append(
+            f"**Totals**: Candidate Cost `${self.total_candidate_cost_usd:.6f}` | "
+            f"Cache Savings `${self.total_saved_usd:.6f}`"
+        )
+        lines.append("")
+        lines.append("<!-- ctxir-gate-suite-report -->")
+        return "\n".join(lines)
+
+    def to_junit_xml(self, *, suite_name: str = "ctxir-gate") -> str:
+        suite = ET.Element(
+            "testsuite",
+            attrib={
+                "name": suite_name,
+                "tests": str(self.total_cases),
+                "failures": str(self.failed_cases),
+                "errors": "0",
+            },
+        )
+        for name, rep in self.cases.items():
+            tc = ET.SubElement(suite, "testcase", attrib={"classname": suite_name, "name": name})
+            if not rep.passed:
+                fail = ET.SubElement(
+                    tc,
+                    "failure",
+                    attrib={"message": "; ".join(rep.violations) or "ctxir-gate failure"},
+                )
+                fail.text = rep.to_markdown()
+        return ET.tostring(suite, encoding="unicode", xml_declaration=True)
+
+
+def load_gate_suite_config(config_path: str | Path) -> list[GateSuiteCase]:
+    """Load named gate suites from a `ctxir-gate.json` config file (paths resolved relative to file)."""
+    path = Path(config_path).resolve()
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    defaults = raw.get("defaults") if isinstance(raw.get("defaults"), dict) else {}
+    entries = raw.get("suites")
+    if not isinstance(entries, list) or not entries:
+        raise ValueError(f"{config_path} must define a non-empty 'suites' array")
+
+    def _resolve(rel: str | None) -> str | None:
+        if not rel:
+            return None
+        p = Path(rel)
+        return str(p if p.is_absolute() else (path.parent / p))
+
+    cases: list[GateSuiteCase] = []
+    for item in entries:
+        if not isinstance(item, dict) or not item.get("name") or not item.get("candidate"):
+            raise ValueError("Each suite entry must specify 'name' and 'candidate'")
+        merged = {**defaults, **item}
+        cases.append(
+            GateSuiteCase(
+                name=str(merged["name"]),
+                candidate=str(_resolve(str(merged["candidate"]))),
+                baseline=_resolve(merged.get("baseline")),
+                pricing=str(merged.get("pricing", "anthropic")),
+                input_per_million_usd=merged.get("input_per_million_usd"),
+                cached_input_per_million_usd=merged.get("cached_input_per_million_usd"),
+                cache_write_per_million_usd=merged.get("cache_write_per_million_usd"),
+                min_cache_tokens=int(merged.get("min_cache_tokens", 16)),
+                min_hit_ratio=float(merged.get("min_hit_ratio", 0.0)),
+                max_cost_increase_pct=merged.get("max_cost_increase_pct"),
+                max_lint_errors=merged.get("max_lint_errors", 0),
+                auto_heal=bool(merged.get("auto_heal", False)),
+                compare_healed=bool(merged.get("compare_healed", True)),
+            )
+        )
+    return cases
+
+
+def discover_gate_suite_dir(
+    candidate_dir: str | Path,
+    *,
+    baseline_dir: str | Path | None = None,
+    pricing: str = "anthropic",
+    min_hit_ratio: float = 0.0,
+    max_cost_increase_pct: float | None = None,
+    max_lint_errors: int | None = 0,
+    auto_heal: bool = False,
+    compare_healed: bool = True,
+) -> list[GateSuiteCase]:
+    """Auto-discover all `.json` and `.jsonl` trace files inside `candidate_dir`."""
+    cdir = Path(candidate_dir)
+    bdir = Path(baseline_dir) if baseline_dir else None
+    files = sorted(
+        p for p in cdir.rglob("*") if p.is_file() and p.suffix.lower() in (".json", ".jsonl")
+    )
+    if not files:
+        raise ValueError(f"No .json or .jsonl trace files found under {candidate_dir}")
+    cases: list[GateSuiteCase] = []
+    for f in files:
+        rel = f.relative_to(cdir)
+        base_match = (bdir / rel) if (bdir and (bdir / rel).is_file()) else None
+        cases.append(
+            GateSuiteCase(
+                name=rel.as_posix(),
+                candidate=str(f),
+                baseline=str(base_match) if base_match else None,
+                pricing=pricing,
+                min_hit_ratio=min_hit_ratio,
+                max_cost_increase_pct=max_cost_increase_pct,
+                max_lint_errors=max_lint_errors,
+                auto_heal=auto_heal,
+                compare_healed=compare_healed,
+            )
+        )
+    return cases
+
+
+def evaluate_gate_suite(
+    cases: Sequence[GateSuiteCase],
+    *,
+    capacity_tokens: int = 500_000,
+) -> GateSuiteReport:
+    """Evaluate a sequence of [`GateSuiteCase`]s and aggregate pass/fail & USD totals."""
+    if not cases:
+        raise ValueError("cases must not be empty")
+    reports: dict[str, GateReport] = {}
+    total_cost = 0.0
+    total_saved = 0.0
+    passed_count = 0
+
+    for case in cases:
+        cand = load_gate_frames(case.candidate, auto_heal=case.auto_heal)
+        base = load_gate_frames(case.baseline, auto_heal=case.auto_heal) if case.baseline else None
+        healed = load_gate_frames(case.candidate, auto_heal=True) if case.compare_healed else None
+        rep = evaluate_gate(
+            cand,
+            baseline_frames=base,
+            healed_frames=healed,
+            pricing=case.pricing,
+            input_per_million_usd=case.input_per_million_usd,
+            cached_input_per_million_usd=case.cached_input_per_million_usd,
+            cache_write_per_million_usd=case.cache_write_per_million_usd,
+            min_cache_tokens=case.min_cache_tokens,
+            capacity_tokens=capacity_tokens,
+            thresholds=GateThresholds(
+                min_hit_ratio=case.min_hit_ratio,
+                max_cost_increase_pct=case.max_cost_increase_pct,
+                max_lint_errors=case.max_lint_errors,
+            ),
+        )
+        reports[case.name] = rep
+        total_cost += rep.candidate.actual_cost_usd
+        total_saved += rep.candidate.saved_usd
+        if rep.passed:
+            passed_count += 1
+
+    total = len(cases)
+    failed = total - passed_count
+    return GateSuiteReport(
+        passed=failed == 0,
+        total_cases=total,
+        passed_cases=passed_count,
+        failed_cases=failed,
+        total_candidate_cost_usd=total_cost,
+        total_saved_usd=total_saved,
+        cases=reports,
     )

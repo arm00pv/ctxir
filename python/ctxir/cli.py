@@ -22,9 +22,12 @@ from ctxir import (
     TraceRecorder,
     check_for_update,
     compare_workloads,
+    discover_gate_suite_dir,
     evaluate_gate,
+    evaluate_gate_suite,
     lint_sequence,
     load_gate_frames,
+    load_gate_suite_config,
     parse_otlp_headers,
     perform_update,
 )
@@ -296,14 +299,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         "gate",
         help="Run ctxir-gate KV-cache & USD regression checks for CI / Pull Requests",
     )
-    p_gate.add_argument("candidate", help="Candidate trace JSON/JSONL or ContextFrame JSON path")
-    p_gate.add_argument("--baseline", default=None, help="Optional baseline trace path for cost/prefix diff")
+    p_gate.add_argument(
+        "candidate",
+        nargs="?",
+        default=None,
+        help="Candidate trace JSON/JSONL, ContextFrame JSON, or directory of traces",
+    )
+    p_gate.add_argument("--suite-config", default=None, help="Path to a multi-suite ctxir-gate.json config")
+    p_gate.add_argument("--baseline", default=None, help="Optional baseline trace path or directory for cost/prefix diff")
     p_gate.add_argument(
         "--pricing",
         choices=["vllm", "openai", "anthropic"],
         default="anthropic",
         help="Pricing profile for USD simulation (default: anthropic)",
     )
+    p_gate.add_argument("--input-per-million", type=float, default=None, help="Custom uncached input USD per 1M tokens")
+    p_gate.add_argument("--cached-per-million", type=float, default=None, help="Custom cached input USD per 1M tokens")
     p_gate.add_argument("--capacity", type=int, default=500_000, help="Simulator KV cache capacity in tokens")
     p_gate.add_argument(
         "--min-hit-ratio",
@@ -337,6 +348,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--markdown-out",
         default=None,
         help="Optional path to write a Pull Request Markdown report (e.g. report.md)",
+    )
+    p_gate.add_argument(
+        "--junit-out",
+        default=None,
+        help="Optional path to write a JUnit XML report for CI test annotations (e.g. junit.xml)",
     )
     p_gate.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
@@ -623,6 +639,39 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "gate":
+        max_lint = None if args.max_lint_errors < 0 else args.max_lint_errors
+        if args.suite_config or (args.candidate and Path(args.candidate).is_dir()):
+            if args.suite_config:
+                cases = load_gate_suite_config(args.suite_config)
+            else:
+                cases = discover_gate_suite_dir(
+                    args.candidate,
+                    baseline_dir=args.baseline,
+                    pricing=args.pricing,
+                    min_hit_ratio=args.min_hit_ratio,
+                    max_cost_increase_pct=args.max_cost_increase_pct,
+                    max_lint_errors=max_lint,
+                    auto_heal=args.auto_heal,
+                    compare_healed=args.compare_healed,
+                )
+            suite_rep = evaluate_gate_suite(cases, capacity_tokens=args.capacity)
+            if args.markdown_out:
+                Path(args.markdown_out).write_text(suite_rep.to_markdown(), encoding="utf-8")
+            if args.junit_out:
+                Path(args.junit_out).write_text(suite_rep.to_junit_xml(), encoding="utf-8")
+            if args.as_json:
+                print(json.dumps(suite_rep.to_dict(), indent=2))
+            else:
+                status = "PASS" if suite_rep.passed else "FAIL"
+                print(
+                    f"ctxir-gate suite {status}: {suite_rep.passed_cases}/{suite_rep.total_cases} passed, "
+                    f"cost=${suite_rep.total_candidate_cost_usd:.6f}, saved=${suite_rep.total_saved_usd:.6f}"
+                )
+            return 0 if suite_rep.passed else 1
+
+        if not args.candidate:
+            raise SystemExit("ctxir gate requires a candidate path or --suite-config")
+
         cand_frames = load_gate_frames(args.candidate, auto_heal=args.auto_heal)
         base_frames = (
             load_gate_frames(args.baseline, auto_heal=args.auto_heal) if args.baseline else None
@@ -630,12 +679,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         healed_frames = (
             load_gate_frames(args.candidate, auto_heal=True) if args.compare_healed else None
         )
-        max_lint = None if args.max_lint_errors < 0 else args.max_lint_errors
         report = evaluate_gate(
             cand_frames,
             baseline_frames=base_frames,
             healed_frames=healed_frames,
             pricing=args.pricing,
+            input_per_million_usd=args.input_per_million,
+            cached_input_per_million_usd=args.cached_per_million,
             capacity_tokens=args.capacity,
             thresholds=GateThresholds(
                 min_hit_ratio=args.min_hit_ratio,
@@ -645,6 +695,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         if args.markdown_out:
             Path(args.markdown_out).write_text(report.to_markdown(), encoding="utf-8")
+        if args.junit_out:
+            Path(args.junit_out).write_text(
+                report.to_junit_xml(case_name=Path(args.candidate).name), encoding="utf-8"
+            )
         if args.as_json:
             print(json.dumps(report.to_dict(), indent=2))
         else:
