@@ -148,7 +148,7 @@
 
   <main id="top" class="wrap">
     <header class="hero">
-      <div class="badge">v1.15.0 &middot; Apache-2.0 &middot; Zero Runtime Dependencies</div>
+      <div class="badge">v1.15.1 &middot; Live on PyPI, npm &amp; crates.io &middot; Apache-2.0</div>
       <h1>Stop Paying Full Price for Repeated LLM Prefill Tokens.</h1>
       <p class="subtitle">
         <strong>ctxir</strong> is a Rust-powered Context IR, prefix-cache auto-healing reverse proxy, PR regression gate,
@@ -260,15 +260,16 @@
       <h2>Install &amp; Try in 10 Seconds</h2>
       <p class="sec-lead">Pick your preferred package manager, container registry, or IDE channel.</p>
       <div class="tabs" role="tablist">
-        <button class="tab active" data-tab="brew" type="button">Homebrew</button>
+        <button class="tab active" data-tab="pypi" type="button">Python (PyPI)</button>
+        <button class="tab" data-tab="npm" type="button">TypeScript (npm)</button>
+        <button class="tab" data-tab="cargo" type="button">Rust (crates.io)</button>
+        <button class="tab" data-tab="brew" type="button">Homebrew</button>
         <button class="tab" data-tab="scoop" type="button">Scoop (Windows)</button>
         <button class="tab" data-tab="docker" type="button">Docker / Helm</button>
-        <button class="tab" data-tab="showcase" type="button">2-Sec Showcase</button>
         <button class="tab" data-tab="vscode" type="button">VS Code / Cursor</button>
       </div>
-      <pre id="install-code">brew tap arm00pv/tap
-brew install ctxir
-ctxir-proxy --upstream http://127.0.0.1:11434 --pricing-profile anthropic</pre>
+      <pre id="install-code">pip install ctxir
+ctxir proxy --upstream http://127.0.0.1:11434 --pricing-profile anthropic</pre>
     </section>
 
     <footer>
@@ -306,11 +307,13 @@ ctxir-proxy --upstream http://127.0.0.1:11434 --pricing-profile anthropic</pre>
     recalc();
 
     const snippets = {
+      pypi: "pip install ctxir\nctxir proxy --upstream http://127.0.0.1:11434 --pricing-profile anthropic",
+      npm: "npm install @ctxir/sdk\n# Zero runtime dependencies — works in Node >=18, Bun, Deno, and browsers",
+      cargo: "cargo install ctxir-proxy ctxir-cli\n# Or add the Rust core crate:\ncargo add ctxir-core",
       brew: "brew tap arm00pv/tap\nbrew install ctxir\nctxir-proxy --upstream http://127.0.0.1:11434 --pricing-profile anthropic",
       scoop: "scoop bucket add arm00pv https://github.com/arm00pv/scoop-bucket\nscoop install ctxir\nctxir-proxy --upstream http://127.0.0.1:11434 --pricing-profile anthropic",
-      docker: "# GHCR zero-bloat Rust sidecar\ndocker run -p 8787:8787 -e CTXIR_UPSTREAM=https://api.openai.com ghcr.io/arm00pv/ctxir:1.15.0\n\n# Kubernetes Helm OCI chart\nhelm install ctxir-proxy oci://ghcr.io/arm00pv/charts/ctxir-proxy --version 1.15.0",
-      showcase: "git clone https://github.com/arm00pv/ctxir.git\ncd ctxir && python examples/phase41_full_stack_showcase.py",
-      vscode: "# Download ctxir-vscode-1.15.0.vsix from GitHub Releases\ngh release download v1.15.0 -R arm00pv/ctxir -p '*.vsix'\ncode --install-extension ctxir-vscode-1.15.0.vsix"
+      docker: "# GHCR zero-bloat Rust sidecar\ndocker run -p 8787:8787 -e CTXIR_UPSTREAM=https://api.openai.com ghcr.io/arm00pv/ctxir:1.15.1\n\n# Kubernetes Helm OCI chart\nhelm install ctxir-proxy oci://ghcr.io/arm00pv/charts/ctxir-proxy --version 1.15.1",
+      vscode: "# Download ctxir-vscode-1.15.1.vsix from GitHub Releases\ngh release download v1.15.1 -R arm00pv/ctxir -p '*.vsix'\ncode --install-extension ctxir-vscode-1.15.1.vsix"
     };
     document.querySelectorAll(".tab").forEach((btn) => {
       btn.addEventListener("click", () => {

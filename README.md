@@ -1,7 +1,9 @@
 # `ctxir` — Prefix-Cache-Safe Context IR & AI FinOps Platform
 
 [![CI](https://github.com/arm00pv/ctxir/actions/workflows/ci.yml/badge.svg)](https://github.com/arm00pv/ctxir/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/arm00pv/ctxir?label=release)](https://github.com/arm00pv/ctxir/releases)
+[![PyPI](https://img.shields.io/pypi/v/ctxir?label=PyPI&color=3775A9)](https://pypi.org/project/ctxir/)
+[![npm](https://img.shields.io/npm/v/%40ctxir%2Fsdk?label=npm%20%40ctxir%2Fsdk&color=CB3837)](https://www.npmjs.com/package/@ctxir/sdk)
+[![crates.io](https://img.shields.io/crates/v/ctxir-core?label=crates.io&color=DEA584)](https://crates.io/crates/ctxir-core)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Runtime Deps: Zero](https://img.shields.io/badge/runtime%20deps-0%20(Python%20%7C%20TS%20%7C%20VSCode)-brightgreen.svg)](SECURITY.md)
 [![GHCR Sidecar](https://img.shields.io/badge/ghcr.io-arm00pv%2Fctxir-orange.svg)](https://github.com/arm00pv/ctxir/pkgs/container/ctxir)
