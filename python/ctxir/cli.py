@@ -280,6 +280,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Print sanitized metadata-only request diagnostics to stderr (zero PII/secrets, env: CTXIR_DEBUG_REQUESTS)",
     )
+    p_proxy.add_argument(
+        "--no-auto-diff-heal",
+        action="store_true",
+        help="Disable stateful zero-regex diff-based dynamic system-prompt healing (env: CTXIR_NO_AUTO_DIFF_HEAL)",
+    )
+    p_proxy.add_argument(
+        "--compact-tool-chars",
+        type=int,
+        default=None,
+        help="Enable epoch-pinned prefix-safe compaction for stale tool outputs larger than N chars (env: CTXIR_COMPACT_TOOL_CHARS)",
+    )
+    p_proxy.add_argument(
+        "--inject-stream-usage",
+        action="store_true",
+        default=None,
+        help="Auto-inject stream_options.include_usage=true on streaming OpenAI chat calls (env: CTXIR_INJECT_STREAM_USAGE)",
+    )
 
     p_upd = sub.add_parser(
         "update",
@@ -638,6 +655,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             webhook_url=args.webhook_url,
             webhook_secret=args.webhook_secret,
             debug_requests=True if args.debug_requests else None,
+            auto_diff_heal=False if args.no_auto_diff_heal else None,
+            compact_tool_chars=args.compact_tool_chars,
+            inject_stream_usage=True if args.inject_stream_usage else None,
             trace_recorder=recorder,
         )
         server = CtxirProxyServer(cfg)

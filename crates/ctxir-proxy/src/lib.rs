@@ -37,7 +37,7 @@ const OPENAPI_JSON: &str = include_str!("openapi.json");
 const DASHBOARD_CSP: &str = "default-src 'self' 'unsafe-inline'; connect-src 'self' https://api.github.com; frame-ancestors 'none'";
 const CORS_ALLOW_METHODS: &str = "GET, POST, PUT, DELETE, OPTIONS";
 const CORS_ALLOW_HEADERS: &str = "Authorization, Content-Type, X-Ctxir-Api-Key, X-Ctxir-Tenant, X-Tenant-Id, x-api-key, anthropic-version, anthropic-beta";
-const CORS_EXPOSE_HEADERS: &str = "X-Ctxir-Auto-Healed, X-Ctxir-Extracted-Count, X-Ctxir-Stable-Prefix-Hash, X-Ctxir-Affinity-Key, X-Ctxir-Target-Replica, X-Ctxir-Sim-Cache-Hit, X-Ctxir-Est-Cost-Usd, X-Ctxir-Est-Savings-Usd, X-Ctxir-Upstream-Prompt-Tokens, X-Ctxir-Upstream-Cached-Tokens, X-RateLimit-Limit, X-RateLimit-Remaining, X-Ctxir-Tenant-Tokens-Used, X-Ctxir-Tenant-Tokens-Remaining, X-Ctxir-Tenant-Tokens-Limit, X-Ctxir-Tenant-Budget-Used-Usd, X-Ctxir-Tenant-Budget-Remaining-Usd, X-Ctxir-Tenant-Budget-Limit-Usd, Retry-After";
+const CORS_EXPOSE_HEADERS: &str = "X-Ctxir-Auto-Healed, X-Ctxir-Extracted-Count, X-Ctxir-Stable-Prefix-Hash, X-Ctxir-Affinity-Key, X-Ctxir-Target-Replica, X-Ctxir-Sim-Cache-Hit, X-Ctxir-Est-Cost-Usd, X-Ctxir-Est-Savings-Usd, X-Ctxir-Upstream-Prompt-Tokens, X-Ctxir-Upstream-Cached-Tokens, X-Ctxir-Compacted-Tools, X-Ctxir-Diff-Healed-Lines, X-RateLimit-Limit, X-RateLimit-Remaining, X-Ctxir-Tenant-Tokens-Used, X-Ctxir-Tenant-Tokens-Remaining, X-Ctxir-Tenant-Tokens-Limit, X-Ctxir-Tenant-Budget-Used-Usd, X-Ctxir-Tenant-Budget-Remaining-Usd, X-Ctxir-Tenant-Budget-Limit-Usd, Retry-After";
 
 #[derive(Debug, Clone)]
 pub struct ProxyConfig {
@@ -94,6 +94,12 @@ pub struct ProxyConfig {
     pub webhook_secret: Option<String>,
     /// Emit sanitized metadata-only request diagnostics to stderr (zero prompt PII or secrets).
     pub debug_requests: bool,
+    /// Automatically discover and relocate mutating non-regex dynamic lines inside system prompts via line-diffing.
+    pub auto_diff_heal: bool,
+    /// When > 0, enable epoch-pinned prefix-safe compaction for stale `role: "tool"` outputs exceeding this char threshold.
+    pub compact_tool_chars: usize,
+    /// Auto-inject `stream_options: {"include_usage": true}` on streaming OpenAI `/v1/chat/completions` requests.
+    pub inject_stream_usage: bool,
 }
 
 impl Default for ProxyConfig {
@@ -130,6 +136,9 @@ impl Default for ProxyConfig {
             webhook_url: None,
             webhook_secret: None,
             debug_requests: false,
+            auto_diff_heal: true,
+            compact_tool_chars: 0,
+            inject_stream_usage: false,
         }
     }
 }
@@ -540,6 +549,17 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
+/// Pure-Rust FIPS 180-4 SHA-256 lowercase hex digest (zero external crates).
+pub fn sha256_hex(data: &[u8]) -> String {
+    let digest = sha256(data);
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
 /// Pure-Rust RFC 2104 HMAC-SHA256 lowercase hex digest (zero external crates).
 pub fn hmac_sha256_hex(secret: &[u8], message: &[u8]) -> String {
     let mut key_block = [0u8; 64];
@@ -769,6 +789,21 @@ impl ProxyConfig {
                 cfg.debug_requests = true;
             }
         }
+        if let Ok(v) = std::env::var("CTXIR_NO_AUTO_DIFF_HEAL") {
+            if matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes") {
+                cfg.auto_diff_heal = false;
+            }
+        }
+        if let Ok(v) = std::env::var("CTXIR_COMPACT_TOOL_CHARS") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                cfg.compact_tool_chars = n;
+            }
+        }
+        if let Ok(v) = std::env::var("CTXIR_INJECT_STREAM_USAGE") {
+            if matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes") {
+                cfg.inject_stream_usage = true;
+            }
+        }
         cfg
     }
 }
@@ -799,6 +834,11 @@ pub struct ProxyMetrics {
     upstream_cache_reported_prompt_tokens: u64,
     pub real_upstream_cost_usd_today: f64,
     pub real_upstream_savings_usd_today: f64,
+    pub diff_healed_lines_total: u64,
+    pub compacted_tool_outputs_total: u64,
+    pub compacted_chars_saved_total: u64,
+    ttft_sum_ms: f64,
+    ttft_count: u64,
     sim_hit_sum: f64,
     sim_hit_count: u64,
     unique_prefixes: HashSet<String>,
@@ -918,6 +958,28 @@ impl ProxyMetrics {
         self.audit_events_written += 1;
     }
 
+    pub fn record_diff_heal(&mut self, lines: usize) {
+        self.diff_healed_lines_total += lines as u64;
+    }
+
+    pub fn record_compaction(&mut self, tools: usize, chars_saved: usize) {
+        self.compacted_tool_outputs_total += tools as u64;
+        self.compacted_chars_saved_total += chars_saved as u64;
+    }
+
+    pub fn record_ttft(&mut self, ttft_ms: f64) {
+        self.ttft_sum_ms += ttft_ms;
+        self.ttft_count += 1;
+    }
+
+    pub fn avg_ttft_ms(&self) -> f64 {
+        if self.ttft_count == 0 {
+            0.0
+        } else {
+            ((self.ttft_sum_ms / self.ttft_count as f64) * 100.0).round() / 100.0
+        }
+    }
+
     pub fn record_upstream_usage(
         &mut self,
         prompt_tokens: u64,
@@ -1028,6 +1090,10 @@ impl ProxyMetrics {
             "real_upstream_cache_hit_ratio": self.real_upstream_cache_hit_ratio(),
             "real_upstream_cost_usd_today": self.real_upstream_cost_usd_today,
             "real_upstream_savings_usd_today": self.real_upstream_savings_usd_today,
+            "diff_healed_lines_total": self.diff_healed_lines_total,
+            "compacted_tool_outputs_total": self.compacted_tool_outputs_total,
+            "compacted_chars_saved_total": self.compacted_chars_saved_total,
+            "avg_ttft_ms": self.avg_ttft_ms(),
             "unique_stable_prefixes": self.unique_prefixes.len(),
             "requests_by_protocol": self.protocol_counts,
             "requests_by_replica": self.replica_counts,
@@ -1119,6 +1185,18 @@ impl ProxyMetrics {
             "# HELP ctxir_proxy_real_upstream_savings_usd_today Reconciled USD KV-cache savings computed from real upstream-reported cached tokens.".to_owned(),
             "# TYPE ctxir_proxy_real_upstream_savings_usd_today gauge".to_owned(),
             format!("ctxir_proxy_real_upstream_savings_usd_today {:.6}", self.real_upstream_savings_usd_today),
+            "# HELP ctxir_proxy_diff_healed_lines_total Dynamic system-prompt lines auto-discovered via stateful prefix diffing.".to_owned(),
+            "# TYPE ctxir_proxy_diff_healed_lines_total counter".to_owned(),
+            format!("ctxir_proxy_diff_healed_lines_total {}", self.diff_healed_lines_total),
+            "# HELP ctxir_proxy_compacted_tool_outputs_total Oversized stale tool outputs compacted at prefix-safe checkpoints.".to_owned(),
+            "# TYPE ctxir_proxy_compacted_tool_outputs_total counter".to_owned(),
+            format!("ctxir_proxy_compacted_tool_outputs_total {}", self.compacted_tool_outputs_total),
+            "# HELP ctxir_proxy_compacted_chars_saved_total Characters eliminated by checkpoint-batched tool output compaction.".to_owned(),
+            "# TYPE ctxir_proxy_compacted_chars_saved_total counter".to_owned(),
+            format!("ctxir_proxy_compacted_chars_saved_total {}", self.compacted_chars_saved_total),
+            "# HELP ctxir_proxy_avg_ttft_ms Rolling average measured upstream Time-To-First-Token / first-byte latency in milliseconds.".to_owned(),
+            "# TYPE ctxir_proxy_avg_ttft_ms gauge".to_owned(),
+            format!("ctxir_proxy_avg_ttft_ms {:.2}", self.avg_ttft_ms()),
             "# HELP ctxir_proxy_unique_stable_prefixes Distinct stable prefix BLAKE3 hashes observed.".to_owned(),
             "# TYPE ctxir_proxy_unique_stable_prefixes gauge".to_owned(),
             format!("ctxir_proxy_unique_stable_prefixes {}", self.unique_prefixes.len()),
@@ -1202,6 +1280,9 @@ pub struct HealOutcome {
     pub extra_upstream_headers: Vec<(String, String)>,
     pub extracted_volatile_lines: Vec<String>,
     pub extracted_volatile_count: usize,
+    pub diff_healed_count: usize,
+    pub compacted_tools_count: usize,
+    pub compacted_chars_saved: usize,
     pub affinity_key: Option<String>,
     pub stable_prefix_hash: Option<String>,
     pub simulated_cache_hit_ratio: f64,
@@ -1293,9 +1374,208 @@ fn canonicalize_raw_tools_preserving_fields(raw_tools: &[Value]) -> Vec<Value> {
     out
 }
 
-fn heal_chat_messages_losslessly(raw_msgs: &[Value], extract_volatile: bool) -> Vec<Value> {
+struct PromptTemplate {
+    stable_lines: Vec<String>,
+    stable_set: HashSet<String>,
+    dynamic_indices: HashSet<usize>,
+}
+
+struct PrefixDiffHealer {
+    templates: Vec<PromptTemplate>,
+    max_templates: usize,
+}
+
+impl Default for PrefixDiffHealer {
+    fn default() -> Self {
+        Self {
+            templates: Vec::new(),
+            max_templates: 64,
+        }
+    }
+}
+
+impl PrefixDiffHealer {
+    fn heal_system_text(&mut self, text: &str) -> (String, Vec<String>) {
+        let norm_lines: Vec<String> = text.lines().map(|l| l.trim_end().to_owned()).collect();
+        if norm_lines.len() < 3 {
+            return (text.to_owned(), Vec::new());
+        }
+        let non_empty: Vec<&str> = norm_lines
+            .iter()
+            .map(String::as_str)
+            .filter(|l| !l.trim().is_empty())
+            .collect();
+        if non_empty.len() < 3 {
+            return (text.to_owned(), Vec::new());
+        }
+        let incoming_set: HashSet<String> = non_empty.iter().map(|s| (*s).to_owned()).collect();
+
+        let mut best_idx: Option<usize> = None;
+        let mut best_score = 0.0f64;
+        for (idx, tpl) in self.templates.iter().enumerate() {
+            if tpl.stable_set.is_empty() {
+                continue;
+            }
+            let inter = incoming_set.intersection(&tpl.stable_set).count();
+            let union = incoming_set.union(&tpl.stable_set).count();
+            if union == 0 {
+                continue;
+            }
+            let jaccard = inter as f64 / union as f64;
+            let pos_ratio = if tpl.stable_lines.len() == norm_lines.len() {
+                let matches = tpl
+                    .stable_lines
+                    .iter()
+                    .zip(norm_lines.iter())
+                    .filter(|(a, b)| a == b && !a.trim().is_empty())
+                    .count();
+                matches as f64 / non_empty.len().max(1) as f64
+            } else {
+                0.0
+            };
+            let score = jaccard.max(pos_ratio);
+            if score >= 0.70 && score > best_score {
+                best_score = score;
+                best_idx = Some(idx);
+            }
+        }
+
+        let Some(matched_idx) = best_idx else {
+            if self.templates.len() >= self.max_templates {
+                self.templates.remove(0);
+            }
+            self.templates.push(PromptTemplate {
+                stable_lines: norm_lines,
+                stable_set: incoming_set,
+                dynamic_indices: HashSet::new(),
+            });
+            return (text.to_owned(), Vec::new());
+        };
+
+        let mut tpl = self.templates.remove(matched_idx);
+        let result = if tpl.stable_lines.len() == norm_lines.len() {
+            for (i, (prev, cur)) in tpl.stable_lines.iter().zip(norm_lines.iter()).enumerate() {
+                if prev != cur {
+                    tpl.dynamic_indices.insert(i);
+                }
+            }
+            if tpl.dynamic_indices.is_empty() {
+                (text.to_owned(), Vec::new())
+            } else {
+                let mut stable_out = Vec::new();
+                let mut dynamic_out = Vec::new();
+                for (i, line) in norm_lines.iter().enumerate() {
+                    if tpl.dynamic_indices.contains(&i) {
+                        if !line.trim().is_empty() {
+                            dynamic_out.push(line.trim().to_owned());
+                        }
+                    } else {
+                        stable_out.push(line.as_str());
+                    }
+                }
+                tpl.stable_set = stable_out
+                    .iter()
+                    .filter(|l| !l.trim().is_empty())
+                    .map(|l| (*l).to_owned())
+                    .collect();
+                (stable_out.join("\n").trim().to_owned(), dynamic_out)
+            }
+        } else {
+            let invariant: HashSet<String> = tpl
+                .stable_set
+                .intersection(&incoming_set)
+                .cloned()
+                .collect();
+            if invariant.len() == incoming_set.len() && invariant.len() == tpl.stable_set.len() {
+                (text.to_owned(), Vec::new())
+            } else {
+                tpl.stable_set = invariant.clone();
+                let mut stable_out = Vec::new();
+                let mut dynamic_out = Vec::new();
+                for line in &norm_lines {
+                    if line.trim().is_empty() || invariant.contains(line) {
+                        stable_out.push(line.as_str());
+                    } else {
+                        dynamic_out.push(line.trim().to_owned());
+                    }
+                }
+                (stable_out.join("\n").trim().to_owned(), dynamic_out)
+            }
+        };
+        self.templates.push(tpl);
+        result
+    }
+}
+
+fn compact_tool_outputs_checkpoint(
+    messages: Vec<Value>,
+    max_tool_chars: usize,
+) -> (Vec<Value>, usize, usize) {
+    const KEEP_RECENT: usize = 4;
+    const EPOCH_STEP: usize = 4;
+    if max_tool_chars == 0 || messages.len() <= KEEP_RECENT {
+        return (messages, 0, 0);
+    }
+    let raw_eligible = messages.len() - KEEP_RECENT;
+    let frontier = (raw_eligible / EPOCH_STEP) * EPOCH_STEP;
+    if frontier == 0 {
+        return (messages, 0, 0);
+    }
+    let head_len = ((max_tool_chars as f64) * 0.65).round().max(64.0) as usize;
+    let tail_len = max_tool_chars.saturating_sub(head_len).max(32);
+
+    let mut out = Vec::with_capacity(messages.len());
+    let mut compacted_count = 0usize;
+    let mut chars_saved = 0usize;
+    for (idx, msg) in messages.into_iter().enumerate() {
+        let mut did_compact = false;
+        if idx < frontier {
+            if let Some(obj) = msg.as_object() {
+                let is_tool = obj
+                    .get("role")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|r| r.eq_ignore_ascii_case("tool"));
+                if is_tool {
+                    if let Some(orig) = obj.get("content").and_then(|v| v.as_str()) {
+                        let char_count = orig.chars().count();
+                        if char_count > max_tool_chars {
+                            let head: String = orig.chars().take(head_len).collect();
+                            let tail_vec: Vec<char> = orig.chars().rev().take(tail_len).collect();
+                            let tail: String = tail_vec.into_iter().rev().collect();
+                            let digest = &sha256_hex(orig.as_bytes())[..8];
+                            let compacted = format!(
+                                "{head}\n... [ctxir:compacted {char_count} chars -> {} chars; sha={digest}] ...\n{tail}",
+                                head_len + tail_len
+                            );
+                            if compacted.len() < orig.len() {
+                                let mut cloned = obj.clone();
+                                chars_saved += orig.len() - compacted.len();
+                                compacted_count += 1;
+                                cloned.insert("content".to_owned(), Value::String(compacted));
+                                out.push(Value::Object(cloned));
+                                did_compact = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !did_compact {
+            out.push(msg);
+        }
+    }
+    (out, compacted_count, chars_saved)
+}
+
+fn heal_chat_messages_losslessly(
+    raw_msgs: &[Value],
+    extract_volatile: bool,
+    mut diff_healer: Option<&mut PrefixDiffHealer>,
+    compact_tool_chars: usize,
+) -> (Vec<Value>, Vec<Value>, Vec<String>, usize, usize, usize) {
     let mut healed: Vec<Value> = Vec::with_capacity(raw_msgs.len() + 1);
     let mut extracted: Vec<String> = Vec::new();
+    let mut diff_extracted = 0usize;
     let mut seen_non_system = false;
 
     for msg in raw_msgs {
@@ -1312,7 +1592,17 @@ fn heal_chat_messages_losslessly(raw_msgs: &[Value], extract_volatile: bool) -> 
         if is_leading_system {
             if extract_volatile {
                 if let Some(content_str) = obj.get("content").and_then(|v| v.as_str()) {
-                    let (clean, vol) = split_volatile_lines(content_str);
+                    let (mut clean, mut vol) = split_volatile_lines(content_str);
+                    if let Some(ref mut dh) = diff_healer {
+                        if !clean.is_empty() {
+                            let (clean2, dyn_lines) = dh.heal_system_text(&clean);
+                            if !dyn_lines.is_empty() {
+                                diff_extracted += dyn_lines.len();
+                                vol.extend(dyn_lines);
+                                clean = clean2;
+                            }
+                        }
+                    }
                     if !vol.is_empty() {
                         extracted.extend(vol);
                         if !clean.is_empty() || obj.len() > 2 {
@@ -1332,13 +1622,24 @@ fn heal_chat_messages_losslessly(raw_msgs: &[Value], extract_volatile: bool) -> 
         }
     }
 
+    let (healed_no_ephemeral, comp_tools, comp_chars) =
+        compact_tool_outputs_checkpoint(healed, compact_tool_chars);
+
+    let mut healed_wire = healed_no_ephemeral.clone();
     if !extracted.is_empty() {
-        healed.push(json!({
+        healed_wire.push(json!({
             "role": "user",
             "content": format!("[ephemeral id=auto-extracted-ephemeral]\n{}", extracted.join("\n")),
         }));
     }
-    healed
+    (
+        healed_wire,
+        healed_no_ephemeral,
+        extracted,
+        diff_extracted,
+        comp_tools,
+        comp_chars,
+    )
 }
 
 fn extract_content_text(val: &Value) -> String {
@@ -1503,12 +1804,22 @@ fn build_frame_from_messages(
     Ok((frame, extracted))
 }
 
-/// Auto-heal a JSON request body for `/v1/chat/completions`, `/v1/responses`, or `/v1/messages`.
+/// Auto-heal a JSON request body for `/v1/chat/completions`, `/api/chat`, `/v1/responses`, or `/v1/messages`.
 pub fn heal_proxy_payload(
     path: &str,
     body: &Value,
     simulator: &mut PrefixCacheSimulator,
     config: &ProxyConfig,
+) -> Result<Option<HealOutcome>, String> {
+    heal_proxy_payload_with_state(path, body, simulator, config, None)
+}
+
+fn heal_proxy_payload_with_state(
+    path: &str,
+    body: &Value,
+    simulator: &mut PrefixCacheSimulator,
+    config: &ProxyConfig,
+    diff_healer: Option<&mut PrefixDiffHealer>,
 ) -> Result<Option<HealOutcome>, String> {
     let Some(protocol) = detect_route_protocol(path) else {
         return Ok(None);
@@ -1526,12 +1837,34 @@ pub fn heal_proxy_payload(
     let temperature = obj.get("temperature").and_then(|v| v.as_f64());
 
     let mut norm_msgs: Vec<Value> = Vec::new();
+    let mut precomputed_wire_msgs: Option<Vec<Value>> = None;
+    let mut precomputed_extracted: Option<Vec<String>> = None;
+    let mut diff_healed_count = 0usize;
+    let mut compacted_tools_count = 0usize;
+    let mut compacted_chars_saved = 0usize;
+
     let (provider, max_tokens) = match protocol {
         "openai" => {
             let Some(arr) = obj.get("messages").and_then(|v| v.as_array()) else {
                 return Ok(None);
             };
-            norm_msgs.extend(arr.iter().cloned());
+            let active_diff = if config.extract_volatile_ephemerals && config.auto_diff_heal {
+                diff_healer
+            } else {
+                None
+            };
+            let (wire_msgs, no_eph, ext, diff_cnt, comp_t, comp_c) = heal_chat_messages_losslessly(
+                arr,
+                config.extract_volatile_ephemerals,
+                active_diff,
+                config.compact_tool_chars,
+            );
+            norm_msgs = no_eph;
+            precomputed_wire_msgs = Some(wire_msgs);
+            precomputed_extracted = Some(ext);
+            diff_healed_count = diff_cnt;
+            compacted_tools_count = comp_t;
+            compacted_chars_saved = comp_c;
             let mt = obj.get("max_tokens").and_then(|v| v.as_u64()).map(|n| n as usize);
             (Provider::OpenAi, mt)
         }
@@ -1539,7 +1872,23 @@ pub fn heal_proxy_payload(
             let Some(arr) = obj.get("messages").and_then(|v| v.as_array()) else {
                 return Ok(None);
             };
-            norm_msgs.extend(arr.iter().cloned());
+            let active_diff = if config.extract_volatile_ephemerals && config.auto_diff_heal {
+                diff_healer
+            } else {
+                None
+            };
+            let (wire_msgs, no_eph, ext, diff_cnt, comp_t, comp_c) = heal_chat_messages_losslessly(
+                arr,
+                config.extract_volatile_ephemerals,
+                active_diff,
+                config.compact_tool_chars,
+            );
+            norm_msgs = no_eph;
+            precomputed_wire_msgs = Some(wire_msgs);
+            precomputed_extracted = Some(ext);
+            diff_healed_count = diff_cnt;
+            compacted_tools_count = comp_t;
+            compacted_chars_saved = comp_c;
             (Provider::Vllm, None)
         }
         "openai_responses" => {
@@ -1597,8 +1946,23 @@ pub fn heal_proxy_payload(
         _ => return Ok(None),
     };
 
-    let (frame, extracted) =
-        build_frame_from_messages(&norm_msgs, tools, config.extract_volatile_ephemerals)?;
+    let (mut frame, mut extracted) = build_frame_from_messages(
+        &norm_msgs,
+        tools,
+        if precomputed_extracted.is_some() {
+            false
+        } else {
+            config.extract_volatile_ephemerals
+        },
+    )?;
+    if let Some(pre_ext) = precomputed_extracted {
+        if !pre_ext.is_empty() {
+            frame = frame
+                .upsert_ephemeral("auto-extracted-ephemeral", pre_ext.join("\n"))
+                .map_err(|e| e.to_string())?;
+        }
+        extracted = pre_ext;
+    }
 
     if config.strict_lint {
         let lint = frame.lint();
@@ -1627,10 +1991,8 @@ pub fn heal_proxy_payload(
 
     match protocol {
         "openai" | "ollama" => {
-            if let Some(arr) = obj.get("messages").and_then(|v| v.as_array()) {
-                let healed_msgs =
-                    heal_chat_messages_losslessly(arr, config.extract_volatile_ephemerals);
-                out.insert("messages".to_owned(), Value::Array(healed_msgs));
+            if let Some(wire_msgs) = precomputed_wire_msgs {
+                out.insert("messages".to_owned(), Value::Array(wire_msgs));
             }
             if let Some(raw_t) = tools {
                 if !raw_t.is_empty() {
@@ -1639,6 +2001,16 @@ pub fn heal_proxy_payload(
                         Value::Array(canonicalize_raw_tools_preserving_fields(raw_t)),
                     );
                 }
+            }
+            if protocol == "openai"
+                && config.inject_stream_usage
+                && out.get("stream") == Some(&Value::Bool(true))
+                && !out.contains_key("stream_options")
+            {
+                out.insert(
+                    "stream_options".to_owned(),
+                    json!({"include_usage": true}),
+                );
             }
             if protocol == "openai"
                 && config.forward_prompt_cache_key
@@ -1718,6 +2090,9 @@ pub fn heal_proxy_payload(
         extra_upstream_headers,
         extracted_volatile_lines: extracted,
         extracted_volatile_count: extracted_count,
+        diff_healed_count,
+        compacted_tools_count,
+        compacted_chars_saved,
         affinity_key,
         stable_prefix_hash: frame.stable_prefix_hash(),
         simulated_cache_hit_ratio: sim_res.cache_hit_ratio,
@@ -2744,6 +3119,7 @@ struct SharedState {
     #[cfg(feature = "tls")]
     tls_config: Arc<ClientConfig>,
     simulator: Mutex<PrefixCacheSimulator>,
+    diff_healer: Mutex<PrefixDiffHealer>,
     metrics: Mutex<ProxyMetrics>,
 }
 
@@ -3891,7 +4267,15 @@ fn handle_single_request(
                 Ok(guard) => guard,
                 Err(_) => return,
             };
-            heal_proxy_payload(&path, &parsed, &mut sim, &state.config)
+            if state.config.auto_diff_heal {
+                let mut dh = match state.diff_healer.lock() {
+                    Ok(guard) => guard,
+                    Err(_) => return,
+                };
+                heal_proxy_payload_with_state(&path, &parsed, &mut sim, &state.config, Some(&mut dh))
+            } else {
+                heal_proxy_payload_with_state(&path, &parsed, &mut sim, &state.config, None)
+            }
         };
 
         match heal_res {
@@ -4172,6 +4556,27 @@ fn handle_single_request(
                     "X-Ctxir-Extracted-Count".to_owned(),
                     outcome.extracted_volatile_count.to_string(),
                 ));
+                if outcome.diff_healed_count > 0 {
+                    ctxir_resp_headers.push((
+                        "X-Ctxir-Diff-Healed-Lines".to_owned(),
+                        outcome.diff_healed_count.to_string(),
+                    ));
+                    if let Ok(mut m) = state.metrics.lock() {
+                        m.record_diff_heal(outcome.diff_healed_count);
+                    }
+                }
+                if outcome.compacted_tools_count > 0 {
+                    ctxir_resp_headers.push((
+                        "X-Ctxir-Compacted-Tools".to_owned(),
+                        outcome.compacted_tools_count.to_string(),
+                    ));
+                    if let Ok(mut m) = state.metrics.lock() {
+                        m.record_compaction(
+                            outcome.compacted_tools_count,
+                            outcome.compacted_chars_saved,
+                        );
+                    }
+                }
                 ctxir_resp_headers.push((
                     "X-Ctxir-Sim-Cache-Hit".to_owned(),
                     format!("{:.4}", outcome.simulated_cache_hit_ratio),
@@ -4326,6 +4731,7 @@ fn handle_single_request(
     }
     req_head.push_str("\r\n");
 
+    let up_send_t0 = Instant::now();
     if upstream.write_all(req_head.as_bytes()).is_err()
         || (!outgoing_body.is_empty() && upstream.write_all(&outgoing_body).is_err())
         || upstream.flush().is_err()
@@ -4361,6 +4767,10 @@ fn handle_single_request(
             err_json.as_bytes(),
         );
         return;
+    }
+    let ttft_ms = up_send_t0.elapsed().as_secs_f64() * 1000.0;
+    if let Ok(mut m) = state.metrics.lock() {
+        m.record_ttft(ttft_ms);
     }
 
     let mut up_headers: Vec<(String, String)> = Vec::new();
@@ -4739,6 +5149,7 @@ impl ProxyServer {
             #[cfg(feature = "tls")]
             tls_config,
             simulator: Mutex::new(simulator),
+            diff_healer: Mutex::new(PrefixDiffHealer::default()),
             metrics: Mutex::new(metrics),
         });
         let stop_flag = Arc::new(AtomicBool::new(false));

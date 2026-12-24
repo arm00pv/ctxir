@@ -103,6 +103,7 @@ from ctxir.orchestrator import (
     async_fan_out_subagents,
     fan_out_subagents,
 )
+from ctxir.prefix_healer import PrefixDiffHealer, compact_tool_outputs_checkpoint
 from ctxir.proxy import (
     CtxirProxyServer,
     ModelPricingOverride,
@@ -209,6 +210,7 @@ __all__ = [
     "ModelPricingOverride",
     "PolicyConfig",
     "PrefixCacheSimulator",
+    "PrefixDiffHealer",
     "PrefixEntry",
     "PrefixFlow",
     "PrefixMatch",
@@ -253,6 +255,7 @@ __all__ = [
     "check_budget",
     "check_for_update",
     "compact_frame",
+    "compact_tool_outputs_checkpoint",
     "compare_workloads",
     "compile_frame",
     "discover_gate_suite_dir",

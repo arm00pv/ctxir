@@ -23,7 +23,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as dataclass_replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -48,6 +48,7 @@ _CORS_EXPOSE_HEADERS = (
     "X-Ctxir-Affinity-Key, X-Ctxir-Target-Replica, X-Ctxir-Sim-Cache-Hit, "
     "X-Ctxir-Est-Cost-Usd, X-Ctxir-Est-Savings-Usd, "
     "X-Ctxir-Upstream-Prompt-Tokens, X-Ctxir-Upstream-Cached-Tokens, "
+    "X-Ctxir-Compacted-Tools, X-Ctxir-Diff-Healed-Lines, "
     "X-RateLimit-Limit, X-RateLimit-Remaining, X-Ctxir-Tenant-Tokens-Used, "
     "X-Ctxir-Tenant-Tokens-Remaining, X-Ctxir-Tenant-Tokens-Limit, "
     "X-Ctxir-Tenant-Budget-Used-Usd, X-Ctxir-Tenant-Budget-Remaining-Usd, "
@@ -623,6 +624,9 @@ class ProxyConfig:
     webhook_url: str | None = None
     webhook_secret: str | None = None
     debug_requests: bool = False
+    auto_diff_heal: bool = True
+    compact_tool_chars: int = 0
+    inject_stream_usage: bool = False
     trace_recorder: TraceRecorder | None = None
 
     def effective_upstreams(self) -> list[str]:
@@ -637,6 +641,17 @@ class ProxyConfig:
         env_health_int = os.environ.get("CTXIR_HEALTH_INTERVAL_S")
         env_strict = os.environ.get("CTXIR_STRICT_LINT", "").strip().lower() in ("1", "true", "yes")
         env_debug = os.environ.get("CTXIR_DEBUG_REQUESTS", "").strip().lower() in ("1", "true", "yes")
+        env_no_diff = os.environ.get("CTXIR_NO_AUTO_DIFF_HEAL", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        env_compact_tools = int(os.environ.get("CTXIR_COMPACT_TOOL_CHARS") or "0")
+        env_inject_usage = os.environ.get("CTXIR_INJECT_STREAM_USAGE", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
         env_no_extract = os.environ.get("CTXIR_NO_EXTRACT_VOLATILE", "").strip().lower() in (
             "1",
             "true",
@@ -690,6 +705,9 @@ class ProxyConfig:
             "webhook_url": (os.environ.get("CTXIR_WEBHOOK_URL") or "").strip() or None,
             "webhook_secret": (os.environ.get("CTXIR_WEBHOOK_SECRET") or "").strip() or None,
             "debug_requests": env_debug,
+            "auto_diff_heal": not env_no_diff,
+            "compact_tool_chars": env_compact_tools,
+            "inject_stream_usage": env_inject_usage,
             "trace_recorder": recorder,
         }
         for key, value in overrides.items():
@@ -728,6 +746,11 @@ class ProxyMetrics:
     _upstream_cache_reported_prompt_tokens: int = 0
     real_upstream_cost_usd_today: float = 0.0
     real_upstream_savings_usd_today: float = 0.0
+    diff_healed_lines_total: int = 0
+    compacted_tool_outputs_total: int = 0
+    compacted_chars_saved_total: int = 0
+    _ttft_sum_ms: float = 0.0
+    _ttft_count: int = 0
     _sim_hit_sum: float = 0.0
     _sim_hit_count: int = 0
     _unique_prefixes: set[str] = field(default_factory=set)
@@ -842,6 +865,24 @@ class ProxyMetrics:
         with self._lock:
             self.audit_events_written += 1
 
+    def record_diff_heal(self, line_count: int) -> None:
+        if line_count <= 0:
+            return
+        with self._lock:
+            self.diff_healed_lines_total += int(line_count)
+
+    def record_compaction(self, compacted_tools: int, chars_saved: int) -> None:
+        if compacted_tools <= 0:
+            return
+        with self._lock:
+            self.compacted_tool_outputs_total += int(compacted_tools)
+            self.compacted_chars_saved_total += int(chars_saved)
+
+    def record_ttft(self, ttft_ms: float) -> None:
+        with self._lock:
+            self._ttft_sum_ms += float(ttft_ms)
+            self._ttft_count += 1
+
     def record_upstream_usage(
         self,
         prompt_tokens: int,
@@ -943,6 +984,14 @@ class ProxyMetrics:
                 "real_upstream_cache_hit_ratio": real_hit,
                 "real_upstream_cost_usd_today": self.real_upstream_cost_usd_today,
                 "real_upstream_savings_usd_today": self.real_upstream_savings_usd_today,
+                "diff_healed_lines_total": self.diff_healed_lines_total,
+                "compacted_tool_outputs_total": self.compacted_tool_outputs_total,
+                "compacted_chars_saved_total": self.compacted_chars_saved_total,
+                "avg_ttft_ms": (
+                    round(self._ttft_sum_ms / self._ttft_count, 2)
+                    if self._ttft_count > 0
+                    else 0.0
+                ),
                 "unique_stable_prefixes": len(self._unique_prefixes),
                 "requests_by_protocol": dict(sorted(self._protocol_counts.items())),
                 "requests_by_replica": dict(sorted(self._replica_counts.items())),
@@ -1039,6 +1088,18 @@ class ProxyMetrics:
             "# HELP ctxir_proxy_real_upstream_savings_usd_today Reconciled USD KV-cache savings computed from real upstream-reported cached tokens.",
             "# TYPE ctxir_proxy_real_upstream_savings_usd_today gauge",
             f"ctxir_proxy_real_upstream_savings_usd_today {snap['real_upstream_savings_usd_today']:.6f}",
+            "# HELP ctxir_proxy_diff_healed_lines_total Dynamic system-prompt lines auto-discovered via stateful prefix diffing.",
+            "# TYPE ctxir_proxy_diff_healed_lines_total counter",
+            f"ctxir_proxy_diff_healed_lines_total {snap['diff_healed_lines_total']}",
+            "# HELP ctxir_proxy_compacted_tool_outputs_total Oversized stale tool outputs compacted at prefix-safe checkpoints.",
+            "# TYPE ctxir_proxy_compacted_tool_outputs_total counter",
+            f"ctxir_proxy_compacted_tool_outputs_total {snap['compacted_tool_outputs_total']}",
+            "# HELP ctxir_proxy_compacted_chars_saved_total Characters eliminated by checkpoint-batched tool output compaction.",
+            "# TYPE ctxir_proxy_compacted_chars_saved_total counter",
+            f"ctxir_proxy_compacted_chars_saved_total {snap['compacted_chars_saved_total']}",
+            "# HELP ctxir_proxy_avg_ttft_ms Rolling average measured upstream Time-To-First-Token / first-byte latency in milliseconds.",
+            "# TYPE ctxir_proxy_avg_ttft_ms gauge",
+            f"ctxir_proxy_avg_ttft_ms {snap['avg_ttft_ms']:.2f}",
             "# HELP ctxir_proxy_unique_stable_prefixes Distinct stable prefix BLAKE3 hashes observed.",
             "# TYPE ctxir_proxy_unique_stable_prefixes gauge",
             f"ctxir_proxy_unique_stable_prefixes {snap['unique_stable_prefixes']}",
@@ -1155,11 +1216,19 @@ def _canonicalize_raw_tools_preserving_fields(raw_tools: list[Any]) -> list[Any]
     return [by_name[k] for k in sorted(by_name.keys())] + unnamed
 
 
-def _heal_chat_messages_losslessly(raw_msgs: list[Any], extract_volatile: bool) -> list[Any]:
+def _heal_chat_messages_losslessly(
+    raw_msgs: list[Any],
+    extract_volatile: bool,
+    *,
+    diff_healer: Any = None,
+    compact_tool_chars: int = 0,
+) -> tuple[list[Any], int, int, int]:
     from ctxir.adapters import _split_volatile_lines
+    from ctxir.prefix_healer import compact_tool_outputs_checkpoint
 
     healed: list[Any] = []
     extracted: list[str] = []
+    diff_extracted_count = 0
     seen_non_system = False
 
     for msg in raw_msgs:
@@ -1170,6 +1239,12 @@ def _heal_chat_messages_losslessly(raw_msgs: list[Any], extract_volatile: bool) 
         if role in ("system", "developer") and not seen_non_system:
             if extract_volatile and isinstance(msg.get("content"), str):
                 clean, vol = _split_volatile_lines(msg["content"])
+                if diff_healer is not None and clean:
+                    clean2, dyn = diff_healer.heal_system_text(clean)
+                    if dyn:
+                        vol = list(vol) + list(dyn)
+                        diff_extracted_count += len(dyn)
+                        clean = clean2
                 if vol:
                     extracted.extend(vol)
                     if clean or len(msg) > 2:
@@ -1183,14 +1258,22 @@ def _heal_chat_messages_losslessly(raw_msgs: list[Any], extract_volatile: bool) 
             # Preserve non-system turns 100% verbatim (tool_calls, reasoning_content, thinking, images, content arrays).
             healed.append(msg)
 
+    compacted_tools = 0
+    chars_saved = 0
+    if compact_tool_chars > 0:
+        healed, compacted_tools, chars_saved = compact_tool_outputs_checkpoint(
+            healed, max_tool_chars=compact_tool_chars
+        )
+
+    healed_no_ephemeral = list(healed)
     if extracted:
         healed.append(
             {
                 "role": "user",
-                "content": f"[ephemeral id=auto-extracted-ephemeral]\n" + "\n".join(extracted),
+                "content": "[ephemeral id=auto-extracted-ephemeral]\n" + "\n".join(extracted),
             }
         )
-    return healed
+    return healed, healed_no_ephemeral, extracted, diff_extracted_count, compacted_tools, chars_saved
 
 
 def _extract_upstream_usage_from_obj(obj: Any) -> tuple[int, int, bool] | None:
@@ -1281,6 +1364,9 @@ def heal_proxy_payload(
     body: dict[str, Any],
     middleware: ContextMiddleware,
     config: ProxyConfig,
+    *,
+    diff_healer: Any = None,
+    metrics: ProxyMetrics | None = None,
 ) -> tuple[dict[str, Any], dict[str, str], MiddlewareAudit | None]:
     """Auto-heal a JSON request body for supported OpenAI / Anthropic routes.
 
@@ -1300,7 +1386,21 @@ def heal_proxy_payload(
         raw_msgs = body.get("messages")
         if not isinstance(raw_msgs, list):
             return body, {}, None
-        norm_msgs = [_coerce_message_dict(m) for m in raw_msgs]
+        active_diff = diff_healer if (config.extract_volatile_ephemerals and config.auto_diff_heal) else None
+        (
+            healed_msgs,
+            healed_no_ephemeral,
+            extracted_all,
+            diff_lines,
+            comp_tools,
+            comp_chars,
+        ) = _heal_chat_messages_losslessly(
+            raw_msgs,
+            config.extract_volatile_ephemerals,
+            diff_healer=active_diff,
+            compact_tool_chars=config.compact_tool_chars,
+        )
+        norm_msgs = [_coerce_message_dict(m) for m in (healed_no_ephemeral if (diff_lines or comp_tools) else raw_msgs)]
         max_tokens = body.get("max_tokens")
         audit = middleware.prepare(
             norm_msgs,
@@ -1310,13 +1410,20 @@ def heal_proxy_payload(
             max_tokens=max_tokens if isinstance(max_tokens, int) else None,
             temperature=temperature if isinstance(temperature, (int, float)) else None,
         )
+        if extracted_all and len(extracted_all) > len(audit.extracted_volatile_lines):
+            audit = dataclass_replace(audit, extracted_volatile_lines=tuple(extracted_all))
         compiled_payload = audit.compiled.payload
         out = dict(body)
-        out["messages"] = _heal_chat_messages_losslessly(
-            raw_msgs, config.extract_volatile_ephemerals
-        )
+        out["messages"] = healed_msgs
         if isinstance(tools, list) and tools:
             out["tools"] = _canonicalize_raw_tools_preserving_fields(tools)
+        if (
+            protocol == "openai"
+            and config.inject_stream_usage
+            and out.get("stream") is True
+            and "stream_options" not in out
+        ):
+            out["stream_options"] = {"include_usage": True}
         if (
             protocol == "openai"
             and config.forward_prompt_cache_key
@@ -1324,7 +1431,16 @@ def heal_proxy_payload(
             and "prompt_cache_key" not in out
         ):
             out["prompt_cache_key"] = compiled_payload["prompt_cache_key"]
-        return out, dict(audit.compiled.headers), audit
+        extra_out_hdrs = dict(audit.compiled.headers)
+        if diff_lines > 0:
+            extra_out_hdrs["X-Ctxir-Diff-Healed-Lines"] = str(diff_lines)
+            if metrics is not None:
+                metrics.record_diff_heal(diff_lines)
+        if comp_tools > 0:
+            extra_out_hdrs["X-Ctxir-Compacted-Tools"] = str(comp_tools)
+            if metrics is not None:
+                metrics.record_compaction(comp_tools, comp_chars)
+        return out, extra_out_hdrs, audit
 
     if protocol == "openai_responses":
         if "input" not in body and "instructions" not in body:
@@ -1652,6 +1768,10 @@ def _build_handler_class(
     pricing_profile: str = "vllm",
     audit_logger: _AuditLogger | None = None,
 ) -> type[BaseHTTPRequestHandler]:
+    from ctxir.prefix_healer import PrefixDiffHealer
+
+    diff_healer = PrefixDiffHealer() if config.auto_diff_heal else None
+
     def _resolve_policy(tenant: str) -> ResolvedTenantPolicy:
         if policy_state is not None:
             return policy_state.resolve(
@@ -2144,8 +2264,16 @@ def _build_handler_class(
                     try:
                         with mw_lock:
                             healed_body, extra_hdrs, audit = heal_proxy_payload(
-                                self.path, parsed, middleware, config
+                                self.path,
+                                parsed,
+                                middleware,
+                                config,
+                                diff_healer=diff_healer,
+                                metrics=metrics,
                             )
+                        for rh in ("X-Ctxir-Diff-Healed-Lines", "X-Ctxir-Compacted-Tools"):
+                            if rh in extra_hdrs:
+                                ctxir_resp_headers[rh] = extra_hdrs.pop(rh)
                     except ValueError as exc:
                         metrics.record_error()
                         self._send_json(422, {"error": str(exc)})
@@ -2360,6 +2488,9 @@ def _build_handler_class(
                         outgoing_body = json.dumps(healed_body).encode("utf-8")
                         forward_headers["Content-Type"] = "application/json"
                         for hk, hv in extra_hdrs.items():
+                            if hk in ("X-Ctxir-Diff-Healed-Lines", "X-Ctxir-Compacted-Tools"):
+                                ctxir_resp_headers[hk] = hv
+                                continue
                             # Preserve client-supplied header if already present
                             if not any(existing.lower() == hk.lower() for existing in forward_headers):
                                 forward_headers[hk] = hv
@@ -2415,9 +2546,14 @@ def _build_handler_class(
                     method=method,
                 )
                 try:
+                    up_send_t0 = time.perf_counter()
                     with urllib.request.urlopen(
                         req, timeout=config.timeout_s, context=ssl_context
                     ) as upstream:
+                        first_byte_recorded = False
+                        if not is_stream:
+                            metrics.record_ttft((time.perf_counter() - up_send_t0) * 1000.0)
+                            first_byte_recorded = True
                         if attempt > 0:
                             metrics.record_failover()
                             _emit_webhook(
@@ -2485,6 +2621,9 @@ def _build_handler_class(
                                 chunk = upstream.readline()
                                 if not chunk:
                                     break
+                                if not first_byte_recorded:
+                                    metrics.record_ttft((time.perf_counter() - up_send_t0) * 1000.0)
+                                    first_byte_recorded = True
                                 found_u = _extract_upstream_usage_from_line(chunk)
                                 if found_u is not None:
                                     real_usage = found_u

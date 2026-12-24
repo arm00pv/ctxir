@@ -574,10 +574,14 @@ _PULSE_UI_HTML = """<!doctype html>
       const [sRes, aRes] = await Promise.all([fetch('/api/summary', {headers:h}), fetch('/api/alerts?limit=25', {headers:h})]);
       if (!sRes.ok) return;
       const s = await sRes.json();
-      document.getElementById('hit').textContent = (s.fleet_hit_ratio * 100).toFixed(1) + '%';
+      const hasReal = s.real_upstream_hit_ratio !== null && s.real_upstream_hit_ratio !== undefined;
+      const hitVal = hasReal ? Number(s.real_upstream_hit_ratio) : Number(s.fleet_hit_ratio || 0);
+      document.getElementById('hit').textContent = (hitVal * 100).toFixed(1) + '% (' + (hasReal ? 'real' : 'sim') + ')';
       document.getElementById('ev').textContent = s.total_events;
-      document.getElementById('cost').textContent = '$' + Number(s.total_est_cost_usd).toFixed(4);
-      document.getElementById('save').textContent = '$' + Number(s.total_est_savings_usd).toFixed(4);
+      const costVal = Number(s.real_upstream_cost_usd || s.total_est_cost_usd || 0);
+      const saveVal = Number(s.real_upstream_savings_usd || s.total_est_savings_usd || 0);
+      document.getElementById('cost').textContent = '$' + costVal.toFixed(4);
+      document.getElementById('save').textContent = '$' + saveVal.toFixed(4);
       document.getElementById('tenants').innerHTML = (s.tenants || []).map((t) =>
         `<tr><td>${esc(t.tenant)}</td><td>${t.requests}</td><td>$${Number(t.est_cost_usd).toFixed(4)}</td><td>$${Number(t.est_savings_usd).toFixed(4)}</td></tr>`
       ).join('') || '<tr><td colspan="4">No events yet.</td></tr>';
@@ -805,6 +809,26 @@ class CtxirPulseServer:
                         self._send_json(400, {"error": "invalid_json"})
                         return
                     ingested = pulse.store.ingest_otlp_payload(payload if isinstance(payload, dict) else {})
+                    if cfg.alert_min_hit_ratio is not None and ingested > 0:
+                        s_now = pulse.store.summary()
+                        eff_hr = (
+                            s_now["real_upstream_hit_ratio"]
+                            if s_now.get("real_upstream_hit_ratio") is not None
+                            else s_now.get("fleet_hit_ratio", 1.0)
+                        )
+                        if float(eff_hr) + 1e-9 < cfg.alert_min_hit_ratio:
+                            pulse._dispatch_outbound_alert(
+                                severity="warning",
+                                event_type="cache_hit_degraded",
+                                text=(
+                                    f"[ctxir-pulse] Fleet KV-cache hit ratio at {float(eff_hr) * 100:.1f}% "
+                                    f"(threshold: {cfg.alert_min_hit_ratio * 100:.1f}%)"
+                                ),
+                                details={
+                                    "hit_ratio": float(eff_hr),
+                                    "real_upstream": s_now.get("real_upstream_hit_ratio") is not None,
+                                },
+                            )
                     self._send_json(202, {"accepted": True, "spans_ingested": ingested})
                     return
 
