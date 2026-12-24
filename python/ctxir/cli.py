@@ -34,6 +34,7 @@ from ctxir import (
     load_gate_suite_config,
     parse_otlp_headers,
     perform_update,
+    run_doctor,
     run_mcp_stdio_proxy,
 )
 
@@ -273,6 +274,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Optional JSONL path to record structured proxy telemetry events (env: CTXIR_TRACE_JSONL)",
     )
+    p_proxy.add_argument(
+        "--debug-requests",
+        action="store_true",
+        default=None,
+        help="Print sanitized metadata-only request diagnostics to stderr (zero PII/secrets, env: CTXIR_DEBUG_REQUESTS)",
+    )
 
     p_upd = sub.add_parser(
         "update",
@@ -405,6 +412,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_mcp_proxy.add_argument("--host", default="127.0.0.1", help="HTTP proxy bind host (default: 127.0.0.1)")
     p_mcp_proxy.add_argument("--port", type=int, default=8792, help="HTTP proxy bind port (default: 8792)")
     p_mcp_proxy.add_argument("server_cmd", nargs=argparse.REMAINDER, help="Stdio MCP server command (after --)")
+
+    p_doc = sub.add_parser(
+        "doctor",
+        help="Run preflight diagnostics for Ollama/vLLM/OpenAI upstreams, ctxir-proxy, and coding harnesses",
+    )
+    p_doc.add_argument("--upstream", default="http://127.0.0.1:11434", help="Upstream LLM URL (default: http://127.0.0.1:11434)")
+    p_doc.add_argument("--proxy", default=None, help="Optional running ctxir-proxy URL (e.g. http://127.0.0.1:8787)")
+    p_doc.add_argument("--api-key", default=None, help="Optional X-Ctxir-Api-Key for proxy /ui/inspect check")
+    p_doc.add_argument("--model", default=None, help="Optional model name to verify against upstream catalog")
+    p_doc.add_argument("--timeout", type=float, default=5.0, help="HTTP probe timeout in seconds (default: 5.0)")
+    p_doc.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON diagnostic report")
 
     args = parser.parse_args(argv)
 
@@ -619,6 +637,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             audit_log_path=args.audit_log,
             webhook_url=args.webhook_url,
             webhook_secret=args.webhook_secret,
+            debug_requests=True if args.debug_requests else None,
             trace_recorder=recorder,
         )
         server = CtxirProxyServer(cfg)
@@ -845,6 +864,29 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"modified={len(drift.modified_tools)}"
             )
         return 1 if (args.fail_on_drift and drift.drifted) else 0
+
+    if args.command == "doctor":
+        rep = run_doctor(
+            upstream=args.upstream,
+            proxy=args.proxy,
+            api_key=args.api_key,
+            model=args.model,
+            timeout_s=args.timeout,
+        )
+        if args.as_json:
+            print(json.dumps(rep.to_dict(), indent=2))
+        else:
+            overall = "HEALTHY" if rep.healthy else "ISSUES FOUND"
+            print(f"ctxir doctor — {overall} (upstream={rep.upstream})")
+            for chk in rep.checks:
+                tag = chk.status.upper()
+                print(f"  [{tag:4s}] {chk.name}: {chk.detail}")
+                if chk.remediation:
+                    print(f"         -> {chk.remediation}")
+            print("  Harness env:")
+            for k, v in rep.harness_env.items():
+                print(f"    {k}={v}")
+        return 0 if rep.healthy else 1
 
     return 1
 

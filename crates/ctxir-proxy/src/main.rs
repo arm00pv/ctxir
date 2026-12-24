@@ -21,6 +21,7 @@ USAGE:
               [--audit-log <jsonl-path>]
               [--webhook-url <http(s)://...>] [--webhook-secret <secret>]
               [--anthropic-ttl 5m|1h] [--strict-lint] [--no-extract-volatile]
+              [--debug-requests]
 
 ENVIRONMENT VARIABLES:
   CTXIR_HOST, CTXIR_PORT, CTXIR_UPSTREAM, CTXIR_UPSTREAMS,
@@ -31,10 +32,12 @@ ENVIRONMENT VARIABLES:
   CTXIR_PRICING_PROFILE, CTXIR_CORS_ORIGIN,
   CTXIR_POLICY_FILE, CTXIR_POLICY_WATCH_INTERVAL_S, CTXIR_STATE_FILE,
   CTXIR_AUDIT_LOG, CTXIR_WEBHOOK_URL, CTXIR_WEBHOOK_SECRET,
-  CTXIR_ANTHROPIC_TTL, CTXIR_STRICT_LINT, CTXIR_NO_EXTRACT_VOLATILE
+  CTXIR_ANTHROPIC_TTL, CTXIR_STRICT_LINT, CTXIR_NO_EXTRACT_VOLATILE,
+  CTXIR_DEBUG_REQUESTS
 
 ENDPOINTS:
   POST /v1/chat/completions   OpenAI / DeepSeek / Ollama / vLLM auto-healing proxy
+  POST /api/chat              Native Ollama chat & NDJSON streaming auto-healing proxy
   POST /v1/responses          OpenAI Responses API auto-healing proxy
   POST /v1/messages           Anthropic Messages API auto-healing proxy
   GET  /admin/policy          Authenticated active tenant policy introspection
@@ -318,6 +321,7 @@ fn main() -> ExitCode {
             }
             "--strict-lint" => cfg.strict_lint = true,
             "--no-extract-volatile" => cfg.extract_volatile_ephemerals = false,
+            "--debug-requests" => cfg.debug_requests = true,
             other => {
                 eprintln!("error: unknown argument `{other}`\n\n{}", usage());
                 return ExitCode::FAILURE;

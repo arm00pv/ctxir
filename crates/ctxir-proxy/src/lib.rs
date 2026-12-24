@@ -92,6 +92,8 @@ pub struct ProxyConfig {
     pub webhook_url: Option<String>,
     /// Optional HMAC-SHA256 signing secret for `X-Ctxir-Signature-256: sha256=<hex>` webhook headers (never logged or exposed).
     pub webhook_secret: Option<String>,
+    /// Emit sanitized metadata-only request diagnostics to stderr (zero prompt PII or secrets).
+    pub debug_requests: bool,
 }
 
 impl Default for ProxyConfig {
@@ -127,6 +129,7 @@ impl Default for ProxyConfig {
             audit_log_path: None,
             webhook_url: None,
             webhook_secret: None,
+            debug_requests: false,
         }
     }
 }
@@ -759,6 +762,11 @@ impl ProxyConfig {
             let trimmed = v.trim();
             if !trimmed.is_empty() {
                 cfg.webhook_secret = Some(trimmed.to_owned());
+            }
+        }
+        if let Ok(v) = std::env::var("CTXIR_DEBUG_REQUESTS") {
+            if matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes") {
+                cfg.debug_requests = true;
             }
         }
         cfg
@@ -2880,16 +2888,22 @@ fn probe_upstream_once(
     status_code < 500
 }
 
-fn write_simple_response(
+fn write_simple_response_with_conn(
     stream: &mut TcpStream,
     status: u16,
     reason: &str,
     content_type: &str,
     extra_headers: &[(String, String)],
     body: &[u8],
+    keep_alive: bool,
 ) -> io::Result<()> {
+    let conn_hdr = if keep_alive {
+        "Connection: keep-alive\r\nKeep-Alive: timeout=5, max=128\r\n"
+    } else {
+        "Connection: close\r\n"
+    };
     let mut head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{conn_hdr}",
         body.len()
     );
     for (k, v) in extra_headers {
@@ -2901,22 +2915,48 @@ fn write_simple_response(
     stream.flush()
 }
 
+fn write_simple_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    extra_headers: &[(String, String)],
+    body: &[u8],
+) -> io::Result<()> {
+    write_simple_response_with_conn(stream, status, reason, content_type, extra_headers, body, false)
+}
+
 struct ParsedHttpRequest {
     method: String,
     path: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+    keep_alive: bool,
 }
 
-fn read_http_request(
-    stream: &TcpStream,
+fn read_http_request_buffered(
+    reader: &mut BufReader<TcpStream>,
+    write_stream: &mut TcpStream,
     max_body_bytes: usize,
+    is_idle_keepalive: bool,
 ) -> Result<Option<ParsedHttpRequest>, (u16, String)> {
-    let mut reader = BufReader::new(stream);
     let mut req_line = String::new();
     match reader.read_line(&mut req_line) {
         Ok(0) => return Ok(None),
         Ok(_) => {}
+        Err(e)
+            if is_idle_keepalive
+                && matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::UnexpectedEof
+                ) =>
+        {
+            return Ok(None);
+        }
         Err(e) => return Err((400, format!("failed reading request line: {e}"))),
     }
 
@@ -2926,12 +2966,14 @@ fn read_http_request(
     }
     let method = parts[0].to_owned();
     let path = parts[1].to_owned();
+    let http_version = parts.get(2).copied().unwrap_or("HTTP/1.1");
 
     let mut headers = Vec::new();
     let mut header_bytes = req_line.len();
     let mut content_length: usize = 0;
     let mut is_chunked = false;
     let mut expect_continue = false;
+    let mut conn_header: Option<String> = None;
 
     loop {
         let mut line = String::new();
@@ -2964,6 +3006,8 @@ fn read_http_request(
                 && val.to_ascii_lowercase().contains("100-continue")
             {
                 expect_continue = true;
+            } else if key.eq_ignore_ascii_case("connection") {
+                conn_header = Some(val.to_ascii_lowercase());
             }
             headers.push((key, val));
         }
@@ -2974,9 +3018,8 @@ fn read_http_request(
     }
 
     if expect_continue {
-        let mut s = stream;
-        let _ = s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
-        let _ = s.flush();
+        let _ = write_stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        let _ = write_stream.flush();
     }
 
     let mut body = Vec::new();
@@ -2990,6 +3033,13 @@ fn read_http_request(
             let chunk_size = usize::from_str_radix(hex_part, 16)
                 .map_err(|_| (400, "invalid chunk size".to_owned()))?;
             if chunk_size == 0 {
+                loop {
+                    let mut trailer = String::new();
+                    if reader.read_line(&mut trailer).unwrap_or(0) == 0 || trailer.trim().is_empty()
+                    {
+                        break;
+                    }
+                }
                 break;
             }
             if body.len() + chunk_size > max_body_bytes {
@@ -3010,12 +3060,34 @@ fn read_http_request(
             .map_err(|e| (400, format!("truncated request body: {e}")))?;
     }
 
+    let keep_alive = match conn_header.as_deref() {
+        Some(v) if v.contains("close") => false,
+        Some(v) if v.contains("keep-alive") => true,
+        _ => http_version.eq_ignore_ascii_case("HTTP/1.1"),
+    };
+
     Ok(Some(ParsedHttpRequest {
         method,
         path,
         headers,
         body,
+        keep_alive,
     }))
+}
+
+#[cfg(test)]
+fn read_http_request(
+    stream: &TcpStream,
+    max_body_bytes: usize,
+) -> Result<Option<ParsedHttpRequest>, (u16, String)> {
+    let reader_stream = stream
+        .try_clone()
+        .map_err(|e| (500, format!("stream clone failed: {e}")))?;
+    let mut write_stream = stream
+        .try_clone()
+        .map_err(|e| (500, format!("stream clone failed: {e}")))?;
+    let mut reader = BufReader::new(reader_stream);
+    read_http_request_buffered(&mut reader, &mut write_stream, max_body_bytes, false)
 }
 
 fn cors_headers_for(origin: Option<&str>, is_preflight: bool) -> Vec<(String, String)> {
@@ -3047,49 +3119,92 @@ fn cors_headers_for(origin: Option<&str>, is_preflight: bool) -> Vec<(String, St
     hdrs
 }
 
-fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
-    let req_start_ns = unix_time_nanos();
+fn handle_connection(client: TcpStream, state: Arc<SharedState>) {
+    const MAX_KEEPALIVE_REQUESTS: usize = 128;
     let timeout = Duration::from_secs(state.config.timeout_secs);
-    let _ = client.set_read_timeout(Some(timeout));
+    let idle_ka_timeout = Duration::from_secs(5);
     let _ = client.set_write_timeout(Some(timeout));
+    let Ok(mut write_stream) = client.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(client);
 
-    let ParsedHttpRequest {
-        method,
-        path,
-        headers,
-        body: raw_body,
-    } = match read_http_request(&client, state.config.max_body_bytes) {
+    for req_idx in 0..MAX_KEEPALIVE_REQUESTS {
+        let is_idle = req_idx > 0;
+        let _ = reader
+            .get_ref()
+            .set_read_timeout(Some(if is_idle { idle_ka_timeout } else { timeout }));
+        let parsed = match read_http_request_buffered(
+            &mut reader,
+            &mut write_stream,
+            state.config.max_body_bytes,
+            is_idle,
+        ) {
             Ok(Some(req)) => req,
-            Ok(None) => return,
+            Ok(None) => break,
             Err((code, msg)) => {
                 if let Ok(mut m) = state.metrics.lock() {
                     m.record_error();
                 }
                 let err_json = json!({"error": msg}).to_string();
                 let _ = write_simple_response(
-                    &mut client,
+                    &mut write_stream,
                     code,
                     "Bad Request",
                     "application/json",
                     &[],
                     err_json.as_bytes(),
                 );
-                return;
+                break;
             }
         };
+        let _ = reader.get_ref().set_read_timeout(Some(timeout));
+        let allow_ka = parsed.keep_alive && (req_idx + 1 < MAX_KEEPALIVE_REQUESTS);
+        let Ok(req_stream) = write_stream.try_clone() else {
+            break;
+        };
+        let mut stay_open = false;
+        handle_single_request(req_stream, &state, parsed, allow_ka, &mut stay_open);
+        if !stay_open {
+            break;
+        }
+    }
+}
+
+fn handle_single_request(
+    mut client: TcpStream,
+    state: &Arc<SharedState>,
+    req: ParsedHttpRequest,
+    keep_alive: bool,
+    stay_open: &mut bool,
+) {
+    let req_start_ns = unix_time_nanos();
+    let timeout = Duration::from_secs(state.config.timeout_secs);
+    let ParsedHttpRequest {
+        method,
+        path,
+        headers,
+        body: raw_body,
+        ..
+    } = req;
 
     let clean_path = path.split('?').next().unwrap_or(&path);
     let cors_origin = state.config.cors_allow_origin.as_deref();
     if method == "OPTIONS" && cors_origin.is_some() {
         let preflight = cors_headers_for(cors_origin, true);
-        let _ = write_simple_response(
+        if write_simple_response_with_conn(
             &mut client,
             204,
             "No Content",
             "text/plain",
             &preflight,
             b"",
-        );
+            keep_alive,
+        )
+        .is_ok()
+        {
+            *stay_open = keep_alive;
+        }
         return;
     }
 
@@ -3375,14 +3490,19 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
         })
         .to_string();
         let resp_hdrs = cors_headers_for(cors_origin, false);
-        let _ = write_simple_response(
+        if write_simple_response_with_conn(
             &mut client,
             200,
             "OK",
             "application/json",
             &resp_hdrs,
             body.as_bytes(),
-        );
+            keep_alive,
+        )
+        .is_ok()
+        {
+            *stay_open = keep_alive;
+        }
         return;
     }
 
@@ -3393,14 +3513,19 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
             .map(|m| m.snapshot_json().to_string())
             .unwrap_or_else(|_| "{}".to_owned());
         let resp_hdrs = cors_headers_for(cors_origin, false);
-        let _ = write_simple_response(
+        if write_simple_response_with_conn(
             &mut client,
             200,
             "OK",
             "application/json",
             &resp_hdrs,
             body.as_bytes(),
-        );
+            keep_alive,
+        )
+        .is_ok()
+        {
+            *stay_open = keep_alive;
+        }
         return;
     }
 
@@ -3410,14 +3535,19 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
             .lock()
             .map(|m| m.to_prometheus())
             .unwrap_or_default();
-        let _ = write_simple_response(
+        if write_simple_response_with_conn(
             &mut client,
             200,
             "OK",
             "text/plain; version=0.0.4; charset=utf-8",
             &[],
             body.as_bytes(),
-        );
+            keep_alive,
+        )
+        .is_ok()
+        {
+            *stay_open = keep_alive;
+        }
         return;
     }
 
@@ -4123,21 +4253,47 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
         for (k, v) in &ctxir_resp_headers {
             resp_head.push_str(&format!("{k}: {v}\r\n"));
         }
+        let conn_line = if keep_alive {
+            "Connection: keep-alive\r\nKeep-Alive: timeout=5, max=128\r\n"
+        } else {
+            "Connection: close\r\n"
+        };
         resp_head.push_str(&format!(
-            "Content-Length: {}\r\nConnection: close\r\n\r\n",
+            "Content-Length: {}\r\n{conn_line}\r\n",
             resp_body.len()
         ));
-        let _ = client.write_all(resp_head.as_bytes());
-        let _ = client.write_all(&resp_body);
-        let _ = client.flush();
+        if client.write_all(resp_head.as_bytes()).is_ok()
+            && client.write_all(&resp_body).is_ok()
+            && client.flush().is_ok()
+        {
+            *stay_open = keep_alive;
+        }
+    }
+
+    let http_status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(200);
+
+    if state.config.debug_requests {
+        let elapsed_ms = unix_time_nanos().saturating_sub(req_start_ns) / 1_000_000;
+        let (proto_lbl, model_lbl, healed_lbl, vol_cnt) = match healed_meta.as_ref() {
+            Some(hm) => (
+                hm.protocol,
+                hm.model.as_str(),
+                if hm.extracted_count > 0 { "true" } else { "false" },
+                hm.extracted_count,
+            ),
+            None => ("passthrough", "-", "false", 0),
+        };
+        eprintln!(
+            "[ctxir-debug] {method} {clean_path} proto={proto_lbl} status={http_status} model={model_lbl} healed={healed_lbl} volatile={vol_cnt} stream={} ms={elapsed_ms}",
+            if resp_is_sse { "true" } else { "false" }
+        );
     }
 
     if let Some(hm) = healed_meta {
-        let http_status = status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(200);
         state.write_audit(
             "allowed",
             json!({
@@ -4549,6 +4705,7 @@ mod tests {
         let mut stream = TcpStream::connect(addr).unwrap();
         stream.write_all(raw.as_bytes()).unwrap();
         stream.flush().unwrap();
+        let _ = stream.shutdown(std::net::Shutdown::Write);
         let mut resp = String::new();
         stream.read_to_string(&mut resp).unwrap();
         resp

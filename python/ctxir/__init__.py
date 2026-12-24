@@ -50,6 +50,7 @@ from ctxir._core import (
     slice_for_subagent,
 )
 from ctxir.adapters import ContextMiddleware, MiddlewareAudit, messages_to_frame
+from ctxir.doctor import DoctorCheck, DoctorReport, run_doctor
 from ctxir.flow import (
     FlowAgent,
     FlowParallelGroup,
@@ -170,6 +171,8 @@ __all__ = [
     "CtxirProxyServer",
     "CtxirPulseServer",
     "Divergence",
+    "DoctorCheck",
+    "DoctorReport",
     "EscalationPolicy",
     "EscalationRouter",
     "ExecutionBudget",
@@ -245,6 +248,7 @@ __all__ = [
     "async_fan_out_subagents",
     "build_wire_request",
     "canonicalize_mcp_tools",
+    "run_doctor",
     "run_mcp_stdio_proxy",
     "check_budget",
     "check_for_update",

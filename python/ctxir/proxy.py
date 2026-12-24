@@ -17,6 +17,7 @@ import os
 import queue
 import socket
 import ssl
+import sys
 import threading
 import time
 import urllib.error
@@ -620,6 +621,7 @@ class ProxyConfig:
     audit_log_path: str | None = None
     webhook_url: str | None = None
     webhook_secret: str | None = None
+    debug_requests: bool = False
     trace_recorder: TraceRecorder | None = None
 
     def effective_upstreams(self) -> list[str]:
@@ -633,6 +635,7 @@ class ProxyConfig:
         env_port = os.environ.get("CTXIR_PORT")
         env_health_int = os.environ.get("CTXIR_HEALTH_INTERVAL_S")
         env_strict = os.environ.get("CTXIR_STRICT_LINT", "").strip().lower() in ("1", "true", "yes")
+        env_debug = os.environ.get("CTXIR_DEBUG_REQUESTS", "").strip().lower() in ("1", "true", "yes")
         env_no_extract = os.environ.get("CTXIR_NO_EXTRACT_VOLATILE", "").strip().lower() in (
             "1",
             "true",
@@ -685,6 +688,7 @@ class ProxyConfig:
             "audit_log_path": (os.environ.get("CTXIR_AUDIT_LOG") or "").strip() or None,
             "webhook_url": (os.environ.get("CTXIR_WEBHOOK_URL") or "").strip() or None,
             "webhook_secret": (os.environ.get("CTXIR_WEBHOOK_SECRET") or "").strip() or None,
+            "debug_requests": env_debug,
             "trace_recorder": recorder,
         }
         for key, value in overrides.items():
@@ -2363,6 +2367,18 @@ def _build_handler_class(
                             self.send_header("Connection", "close")
                             self.end_headers()
                             self.wfile.write(resp_bytes)
+                        if config.debug_requests:
+                            elapsed_ms = max(0, int((time.time_ns() - req_start_ns) // 1_000_000))
+                            proto_lbl = _detect_route_protocol(self.path) or "passthrough"
+                            model_lbl = audit.compiled.model if audit is not None else "-"
+                            healed_lbl = "true" if (audit is not None and audit.extracted_volatile_lines) else "false"
+                            vol_cnt = len(audit.extracted_volatile_lines) if audit is not None else 0
+                            sys.stderr.write(
+                                f"[ctxir-debug] {method} {clean_path} proto={proto_lbl} status={status} "
+                                f"model={model_lbl} healed={healed_lbl} volatile={vol_cnt} "
+                                f"stream={'true' if streaming_resp else 'false'} ms={elapsed_ms}\n"
+                            )
+                            sys.stderr.flush()
                         if audit_logger is not None and audit is not None:
                             audit_logger.write(
                                 "allowed",
