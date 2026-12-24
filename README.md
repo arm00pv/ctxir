@@ -1,6 +1,23 @@
-# `ctxir` — Prefix-Cache-Safe Context IR (Rust Core + Python Bindings)
+# `ctxir` — Prefix-Cache-Safe Context IR & AI FinOps Platform
 
-`ctxir` is a lightweight, framework-agnostic **Context Intermediate Representation (IR)** built in Rust with Python bindings (via PyO3), designed to make multi-agent AI pipelines **prefix-cache-safe, deterministic, and cost-efficient** across shared inference clusters (`vLLM`, `SGLang`, `llm-d`, Anthropic, OpenAI, Gemini).
+[![CI](https://github.com/arm00pv/ctxir/actions/workflows/ci.yml/badge.svg)](https://github.com/arm00pv/ctxir/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/arm00pv/ctxir?label=release)](https://github.com/arm00pv/ctxir/releases)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Runtime Deps: Zero](https://img.shields.io/badge/runtime%20deps-0%20(Python%20%7C%20TS%20%7C%20VSCode)-brightgreen.svg)](SECURITY.md)
+[![GHCR Sidecar](https://img.shields.io/badge/ghcr.io-arm00pv%2Fctxir-orange.svg)](https://github.com/arm00pv/ctxir/pkgs/container/ctxir)
+
+`ctxir` is a zero-dependency **Context Intermediate Representation (IR)**, **prefix-cache auto-healing gateway**, and **AI FinOps platform** powered by Rust (`ctxir-core`) with Python, TypeScript (`@ctxir/sdk`), VS Code/Cursor (`ctxir-vscode`), and Kubernetes Helm bindings — making multi-agent AI pipelines **deterministic, cache-hit-stable, and up to 90% cheaper** across OpenAI, Anthropic, Gemini, DeepSeek, AWS Bedrock, OpenRouter, `vLLM`, `SGLang`, and Ollama.
+
+### Measured Live Results (Reproducible in [`examples/`](examples/))
+
+| Environment / Model | Metric | Before `ctxir` | With `ctxir` |
+| --- | --- | ---: | ---: |
+| **Cloud 763B** (`deepseek-v4.1-flash:1214-cloud`) | Real Cloud KV-Cache Hit Rate | `0.0%` | **`96.6%`** |
+| **Cloud 763B Tool Loop** (Round 2) | Time-To-First-Token (TTFT) | Baseline | **`-62.6%`** |
+| **Zero-Rewrite Drop-In Middleware** (`ContextMiddleware`) | Real Cloud KV-Cache Reuse | `0.0%` | **`94.3%`** |
+| **Local Native Ollama** (`lfm3-omni`) | Steady-State TTFT | Baseline | **`-59.2%`** |
+
+> Try the full 4-layer stack offline in 2 seconds (no API key required): `python examples/phase41_full_stack_showcase.py`
 
 ## Why `ctxir`?
 

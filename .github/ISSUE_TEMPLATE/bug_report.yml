@@ -1,0 +1,33 @@
+name: Bug Report
+description: Report a bug in ctxir, ctxir-proxy, ctxir-gate, ctxir-flow, ctxir-pulse, ctxir-mesh, @ctxir/sdk, or ctxir-vscode
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - ctxir-core / Python SDK
+        - ctxir-proxy (Rust / Python)
+        - "@ctxir/sdk (TypeScript)"
+        - ctxir-vscode (VS Code / Cursor Extension)
+        - ctxir-gate (CI / GitHub Action)
+        - ctxir-flow (Multi-Agent Runtime)
+        - ctxir-pulse / ctxir-mesh
+        - Packaging / Helm / Docker
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version & OS
+      placeholder: "e.g. v1.15.0 on Ubuntu 24.04 / Windows 11 / macOS 15"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps & Expected Behavior
+      placeholder: "Minimal snippet or CLI command to reproduce..."
+    validations:
+      required: true

@@ -2,8 +2,8 @@ apiVersion: v2
 name: ctxir-proxy
 description: Prefix-cache-safe HTTP/HTTPS reverse-proxy sidecar & HRW KV-cache affinity router for LLM fleets
 type: application
-version: 1.14.0
-appVersion: "1.14.0"
+version: 1.15.0
+appVersion: "1.15.0"
 home: https://github.com/arm00pv/ctxir
 sources:
   - https://github.com/arm00pv/ctxir

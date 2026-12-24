@@ -2,6 +2,18 @@
 
 All notable changes to `ctxir` are documented in this file.
 
+## [1.15.0] - 2026-12-24
+
+Launch-Ready Full-Stack Platform Release: `ctxir-pulse` Prometheus exposition, rolling time-window FinOps queries, and outbound Slack/PagerDuty alert routing; `ctxir-mesh` distributed region-aware KV-affinity router & KEDA/HPA GPU autoscaling advisor; 1-command full-stack showcase; and enterprise community trust documentation (`SECURITY.md`, `CONTRIBUTING.md`, GitHub issue templates).
+
+### Added
+- **Phase 40 — `ctxir-pulse` Production Upgrades & `ctxir-mesh` Layer 3 Fleet Router**:
+  - Added `GET /metrics/prometheus`, rolling `GET /api/summary?since_hours=`, and non-blocking outbound alert webhooks (`--alert-webhook-url`, `--alert-min-hit-ratio`) to `ctxir-pulse`.
+  - Added Layer 3 `ctxir-mesh` (`MeshClusterRouter`, `MeshNode`, `MeshRouteDecision`, `MeshScalingAdvice`) for region-preferring, load-shedding BLAKE3 HRW KV-affinity routing, hot-prefix TTL tracking, KEDA/HPA scaling advice (`evaluate_scaling()`), and Prometheus metrics.
+- **Phase 41 — Public Launch & Community Readiness**:
+  - Added 1-command offline full-stack showcase (`examples/phase41_full_stack_showcase.py`) verifying `ctxir-gate`, `ctxir-flow`, `ctxir-proxy` ⇄ `ctxir-pulse`, and `ctxir-mesh` end-to-end in ~2 seconds.
+  - Added `SECURITY.md`, `CONTRIBUTING.md`, `.github/ISSUE_TEMPLATE/` forms, and README badges + live benchmark summary table.
+
 ## [1.14.0] - 2026-12-24
 
 Full Multi-Product Platform Release: parallel DAG & async `ctxir-flow` in Python & TypeScript (`@ctxir/sdk`), `ctxir-desk` desktop workbench scaffold (Tauri v2 + Flatpak), `ctxir-pulse` Layer 3 SQLite FinOps collector & centralized policy control plane, live Homebrew Tap & Scoop Bucket distribution, and automated tap publishing on `v*` tags.

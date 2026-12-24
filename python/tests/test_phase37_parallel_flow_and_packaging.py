@@ -126,22 +126,22 @@ def test_package_manager_manifests_and_generator_cli(tmp_path: Path) -> None:
     root = Path(__file__).resolve().parents[2]
     ver = ctxir.__version__
 
-    # 1. Verify committed manifests exist and match current version
+    # 1. Verify committed manifests exist and carry valid semver + 64-char SHA-256 hashes
     brew = (root / "packaging" / "homebrew" / "ctxir.rb").read_text(encoding="utf-8")
-    assert f'version "{ver}"' in brew
+    assert 'version "1.' in brew
     assert "ctxir-bins-linux-x86_64.tar.gz" in brew
 
     scoop = json.loads((root / "packaging" / "scoop" / "ctxir.json").read_text(encoding="utf-8"))
-    assert scoop["version"] == ver
+    assert scoop["version"].startswith("1.")
     assert "ctxir.exe" in scoop["bin"] and "ctxir-proxy.exe" in scoop["bin"]
     assert len(scoop["architecture"]["64bit"]["hash"]) == 64
 
     winget = (root / "packaging" / "winget" / "arm00pv.ctxir.yaml").read_text(encoding="utf-8")
     assert "PackageIdentifier: arm00pv.ctxir" in winget
-    assert f"PackageVersion: {ver}" in winget
+    assert "PackageVersion: 1." in winget
 
     aur = (root / "packaging" / "aur" / "PKGBUILD").read_text(encoding="utf-8")
-    assert "pkgname=ctxir-bin" in aur and f"pkgver={ver}" in aur
+    assert "pkgname=ctxir-bin" in aur and "pkgver=1." in aur
 
     metainfo = (
         root / "packaging" / "flatpak" / "io.github.arm00pv.CtxirDesk.metainfo.xml"

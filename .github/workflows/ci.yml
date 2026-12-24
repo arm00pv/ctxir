@@ -60,6 +60,7 @@ jobs:
           python examples/phase14_bpe_abi3_demo.py
           python examples/phase15_proxy_sidecar_demo.py
           python examples/phase16_prometheus_observability_demo.py
+          python examples/phase41_full_stack_showcase.py
           ctxir --help
 
   security_audit:

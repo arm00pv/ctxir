@@ -251,4 +251,4 @@ __all__ = [
     "wrap_openai_client",
 ]
 
-__version__ = "1.14.0"
+__version__ = "1.15.0"
