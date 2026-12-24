@@ -2,6 +2,16 @@
 
 All notable changes to `ctxir` are documented in this file.
 
+## [1.11.0] - 2026-12-23
+
+Hard FinOps spend guardrails: configurable provider pricing profiles (`--pricing-profile vllm|openai|anthropic` / `CTXIR_PRICING_PROFILE`) and atomic per-tenant rolling UTC-day USD spend caps (`daily_budget_usd` in `--policy-file` and `--tenant-daily-budget-usd` / `CTXIR_TENANT_DAILY_BUDGET_USD`) across Rust `ctxir-proxy`, Python `ctxir proxy`, Helm chart, OpenAPI 3.1, and `@ctxir/sdk`.
+
+### Added
+- **Phase 32 — Pricing Profiles & Hard Per-Tenant Daily USD Spend Caps**:
+  - Added `--pricing-profile vllm|openai|anthropic` (`CTXIR_PRICING_PROFILE`, `resolve_pricing_profile`) across Rust `ctxir-proxy`, Python `ctxir proxy`, and Helm (`proxy.pricingProfile`) to calibrate prefix-cache cost & savings against self-hosted vLLM, OpenAI, or Anthropic pricing curves.
+  - Added atomic pre-upstream per-tenant rolling UTC-day USD budget enforcement (`daily_budget_usd` in `--policy-file` tiers + global `--tenant-daily-budget-usd` / `CTXIR_TENANT_DAILY_BUDGET_USD`), returning `X-Ctxir-Tenant-Budget-Used-Usd` / `-Remaining-Usd` / `-Limit-Usd` headers on allowed calls and HTTP `429 Too Many Requests` + `"budget_exceeded"` signed webhooks + `ctxir_proxy_budget_exceeded_requests_total` on cap breach without mutating token/cost counters on rejected calls.
+  - Exposed `daily_budget_usd_limit`, `budget_remaining_usd_today`, and `budget_utilization_ratio` in `GET /admin/tenants`, documented all fields/headers in OpenAPI 3.1.0, and added `meta.tenantBudget` + `CtxirHttpError.isBudgetExceeded` to `@ctxir/sdk`.
+
 ## [1.10.0] - 2026-12-23
 
 FinOps showback & chargeback attribution: real-time per-tenant USD cost and KV-cache prefix savings tracking (`X-Ctxir-Est-Cost-Usd`, `X-Ctxir-Est-Savings-Usd`, `GET /admin/tenants`, `GET /metrics`, Prometheus gauges, v2 persistent `--state-file` snapshots, `/ui` Governance Panel, OpenAPI 3.1, and `@ctxir/sdk`).

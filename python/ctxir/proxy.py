@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
-from ctxir._core import rank_replicas_hrw
+from ctxir._core import PricingModel, rank_replicas_hrw
 from ctxir.adapters import ContextMiddleware, MiddlewareAudit
 from ctxir.integrations import (
     _coerce_message_dict,
@@ -47,7 +47,9 @@ _CORS_EXPOSE_HEADERS = (
     "X-Ctxir-Affinity-Key, X-Ctxir-Target-Replica, X-Ctxir-Sim-Cache-Hit, "
     "X-Ctxir-Est-Cost-Usd, X-Ctxir-Est-Savings-Usd, "
     "X-RateLimit-Limit, X-RateLimit-Remaining, X-Ctxir-Tenant-Tokens-Used, "
-    "X-Ctxir-Tenant-Tokens-Remaining, X-Ctxir-Tenant-Tokens-Limit, Retry-After"
+    "X-Ctxir-Tenant-Tokens-Remaining, X-Ctxir-Tenant-Tokens-Limit, "
+    "X-Ctxir-Tenant-Budget-Used-Usd, X-Ctxir-Tenant-Budget-Remaining-Usd, "
+    "X-Ctxir-Tenant-Budget-Limit-Usd, Retry-After"
 )
 
 # RFC 9110 hop-by-hop headers that must not be forwarded verbatim by a proxy.
@@ -91,6 +93,20 @@ def hmac_sha256_hex(secret: bytes | str, message: bytes) -> str:
     return hmac.new(key_bytes, message, hashlib.sha256).hexdigest()
 
 
+def resolve_pricing_profile(profile: str) -> tuple[str, PricingModel]:
+    """Resolve a pricing profile (`vllm`, `openai`, or `anthropic`) to a [`PricingModel`]."""
+    norm = (profile or "").strip().lower()
+    if norm in ("", "vllm", "vllm_cluster"):
+        return "vllm", PricingModel.vllm_cluster()
+    if norm in ("openai", "openai_like"):
+        return "openai", PricingModel.openai_like()
+    if norm in ("anthropic", "anthropic_like"):
+        return "anthropic", PricingModel.anthropic_like()
+    raise ValueError(
+        f"invalid pricing_profile {profile!r}: expected 'vllm', 'openai', or 'anthropic'"
+    )
+
+
 @dataclass
 class TenantPolicy:
     """Per-tenant governance tier (omitted fields inherit from `default`, then global CLI/env)."""
@@ -98,6 +114,7 @@ class TenantPolicy:
     rpm: int | None = None
     burst: int | None = None
     daily_tokens: int | None = None
+    daily_budget_usd: float | None = None
     allowed_models: list[str] | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -105,6 +122,7 @@ class TenantPolicy:
             "rpm": self.rpm,
             "burst": self.burst,
             "daily_tokens": self.daily_tokens,
+            "daily_budget_usd": self.daily_budget_usd,
             "allowed_models": list(self.allowed_models) if self.allowed_models is not None else None,
         }
 
@@ -116,6 +134,7 @@ class ResolvedTenantPolicy:
     rpm: int = 0
     burst: int = 0
     daily_tokens: int = 0
+    daily_budget_usd: float = 0.0
     allowed_models: list[str] = field(default_factory=list)
 
     def is_model_allowed(self, model: str) -> bool:
@@ -159,6 +178,18 @@ class PolicyConfig:
             if isinstance(val, bool) or not isinstance(val, int) or val < 0:
                 raise ValueError(f"policy `{ctx}.daily_tokens` must be a non-negative integer")
             tier.daily_tokens = int(val)
+        if "daily_budget_usd" in raw:
+            val = raw["daily_budget_usd"]
+            if (
+                isinstance(val, bool)
+                or not isinstance(val, (int, float))
+                or not math.isfinite(float(val))
+                or float(val) < 0.0
+            ):
+                raise ValueError(
+                    f"policy `{ctx}.daily_budget_usd` must be a finite non-negative number"
+                )
+            tier.daily_budget_usd = float(val)
         if "allowed_models" in raw:
             val = raw["allowed_models"]
             if not isinstance(val, list):
@@ -204,6 +235,7 @@ class PolicyConfig:
         fallback_rpm: int = 0,
         fallback_burst: int = 0,
         fallback_daily_tokens: int = 0,
+        fallback_daily_budget_usd: float = 0.0,
     ) -> ResolvedTenantPolicy:
         tier = self.tenants.get(tenant)
         rpm = (
@@ -225,6 +257,15 @@ class PolicyConfig:
                 else fallback_daily_tokens
             )
         )
+        daily_budget_usd = (
+            tier.daily_budget_usd
+            if (tier is not None and tier.daily_budget_usd is not None)
+            else (
+                self.default.daily_budget_usd
+                if self.default.daily_budget_usd is not None
+                else fallback_daily_budget_usd
+            )
+        )
         if tier is not None and tier.allowed_models is not None:
             allowed_models = list(tier.allowed_models)
         elif self.default.allowed_models is not None:
@@ -235,6 +276,7 @@ class PolicyConfig:
             rpm=int(rpm),
             burst=int(burst),
             daily_tokens=int(daily_tokens),
+            daily_budget_usd=float(daily_budget_usd),
             allowed_models=allowed_models,
         )
 
@@ -402,37 +444,55 @@ class _TenantDailyTokenQuota:
             return secs_left, True
         return secs_left, False
 
-    def try_consume(
-        self, tenant: str, tokens: int, *, daily_limit: int | None = None
-    ) -> tuple[bool, int, int, int, bool]:
-        """Return `(allowed, used, remaining, retry_after_secs, day_rolled)`."""
-        eff_limit = int(self.daily_limit if daily_limit is None else daily_limit)
+    def try_consume_usage(
+        self,
+        tenant: str,
+        tokens: int,
+        *,
+        daily_token_limit: int,
+        cost_delta: float,
+        savings_delta: float,
+        daily_budget_usd: float,
+    ) -> tuple[str, dict[str, Any]]:
+        """Atomically enforce optional token quota + USD budget cap and record cost/savings."""
         with self._lock:
             secs_left, rolled = self._rollover_locked()
-            current = self._usage.get(tenant, 0)
-            nxt = current + max(0, int(tokens))
-            if nxt > eff_limit:
-                return False, current, 0, secs_left, rolled
-            if len(self._usage) < 4096 or tenant in self._usage:
-                self._usage[tenant] = nxt
-            self._persist_locked()
-            return True, nxt, max(0, eff_limit - nxt), 0, rolled
-
-    def record_cost(
-        self, tenant: str, cost_delta: float, savings_delta: float
-    ) -> tuple[float, float, bool]:
-        """Record estimated USD cost & KV-cache savings for a tenant on the current UTC day."""
-        with self._lock:
-            _, rolled = self._rollover_locked()
+            cur_tokens = self._usage.get(tenant, 0)
+            nxt_tokens = cur_tokens + max(0, int(tokens))
+            if daily_token_limit > 0 and nxt_tokens > daily_token_limit:
+                return "token_quota", {
+                    "used": cur_tokens,
+                    "retry_after": secs_left,
+                    "rolled": rolled,
+                }
             cur_cost = self._cost_usd.get(tenant, 0.0)
-            cur_sav = self._savings_usd.get(tenant, 0.0)
             nxt_cost = round(cur_cost + max(0.0, float(cost_delta)), 6)
+            if daily_budget_usd > 0.0 and nxt_cost > daily_budget_usd + 1e-9:
+                return "budget_cap", {
+                    "spent_usd": cur_cost,
+                    "retry_after": secs_left,
+                    "rolled": rolled,
+                }
+            cur_sav = self._savings_usd.get(tenant, 0.0)
             nxt_sav = round(cur_sav + max(0.0, float(savings_delta)), 6)
+            if daily_token_limit > 0 and (len(self._usage) < 4096 or tenant in self._usage):
+                self._usage[tenant] = nxt_tokens
             if len(self._cost_usd) < 4096 or tenant in self._cost_usd:
                 self._cost_usd[tenant] = nxt_cost
                 self._savings_usd[tenant] = nxt_sav
             self._persist_locked()
-            return nxt_cost, nxt_sav, rolled
+            return "ok", {
+                "tokens_used": nxt_tokens if daily_token_limit > 0 else cur_tokens,
+                "tokens_remaining": max(0, daily_token_limit - nxt_tokens),
+                "cost_used_usd": nxt_cost,
+                "savings_used_usd": nxt_sav,
+                "budget_remaining_usd": (
+                    round(max(0.0, daily_budget_usd - nxt_cost), 6)
+                    if daily_budget_usd > 0.0
+                    else 0.0
+                ),
+                "rolled": rolled,
+            }
 
 
 @dataclass
@@ -460,6 +520,8 @@ class ProxyConfig:
     rate_limit_burst: int = 0
     proxy_api_key: str | None = None
     tenant_daily_tokens: int = 0
+    tenant_daily_budget_usd: float = 0.0
+    pricing_profile: str = "vllm"
     cors_allow_origin: str | None = None
     policy_file: str | None = None
     policy_watch_interval_s: float = 0.0
@@ -514,6 +576,11 @@ class ProxyConfig:
             "rate_limit_burst": int(os.environ.get("CTXIR_RATE_LIMIT_BURST") or "0"),
             "proxy_api_key": (os.environ.get("CTXIR_PROXY_API_KEY") or "").strip() or None,
             "tenant_daily_tokens": int(os.environ.get("CTXIR_TENANT_DAILY_TOKENS") or "0"),
+            "tenant_daily_budget_usd": float(
+                os.environ.get("CTXIR_TENANT_DAILY_BUDGET_USD") or "0"
+            ),
+            "pricing_profile": (os.environ.get("CTXIR_PRICING_PROFILE") or "vllm").strip()
+            or "vllm",
             "cors_allow_origin": (
                 (os.environ.get("CTXIR_CORS_ORIGIN") or "").replace("\r", "").replace("\n", "").strip()
                 or None
@@ -548,6 +615,7 @@ class ProxyMetrics:
     rate_limited_requests: int = 0
     unauthorized_requests: int = 0
     quota_exceeded_requests: int = 0
+    budget_exceeded_requests: int = 0
     policy_denied_requests: int = 0
     policy_reloads: int = 0
     policy_reload_errors: int = 0
@@ -638,6 +706,11 @@ class ProxyMetrics:
             self.requests_total += 1
             self.quota_exceeded_requests += 1
 
+    def record_budget_exceeded(self) -> None:
+        with self._lock:
+            self.requests_total += 1
+            self.budget_exceeded_requests += 1
+
     def record_policy_denied(self) -> None:
         with self._lock:
             self.requests_total += 1
@@ -715,6 +788,7 @@ class ProxyMetrics:
                 "rate_limited_requests": self.rate_limited_requests,
                 "unauthorized_requests": self.unauthorized_requests,
                 "quota_exceeded_requests": self.quota_exceeded_requests,
+                "budget_exceeded_requests": self.budget_exceeded_requests,
                 "policy_denied_requests": self.policy_denied_requests,
                 "policy_reloads": self.policy_reloads,
                 "policy_reload_errors": self.policy_reload_errors,
@@ -771,6 +845,9 @@ class ProxyMetrics:
             "# HELP ctxir_proxy_quota_exceeded_requests_total Requests rejected with HTTP 429 by per-tenant daily input token quota.",
             "# TYPE ctxir_proxy_quota_exceeded_requests_total counter",
             f"ctxir_proxy_quota_exceeded_requests_total {snap['quota_exceeded_requests']}",
+            "# HELP ctxir_proxy_budget_exceeded_requests_total Requests rejected with HTTP 429 by per-tenant daily USD spend cap.",
+            "# TYPE ctxir_proxy_budget_exceeded_requests_total counter",
+            f"ctxir_proxy_budget_exceeded_requests_total {snap['budget_exceeded_requests']}",
             "# HELP ctxir_proxy_policy_denied_requests_total Requests rejected with HTTP 403 by per-tenant model allowlist policy.",
             "# TYPE ctxir_proxy_policy_denied_requests_total counter",
             f"ctxir_proxy_policy_denied_requests_total {snap['policy_denied_requests']}",
@@ -1106,6 +1183,7 @@ class _PolicyState:
         fallback_rpm: int,
         fallback_burst: int,
         fallback_daily_tokens: int,
+        fallback_daily_budget_usd: float = 0.0,
     ) -> ResolvedTenantPolicy:
         with self._lock:
             p = self._policy
@@ -1115,11 +1193,13 @@ class _PolicyState:
                 fallback_rpm=fallback_rpm,
                 fallback_burst=fallback_burst,
                 fallback_daily_tokens=fallback_daily_tokens,
+                fallback_daily_budget_usd=fallback_daily_budget_usd,
             )
         return ResolvedTenantPolicy(
             rpm=fallback_rpm,
             burst=fallback_burst,
             daily_tokens=fallback_daily_tokens,
+            daily_budget_usd=fallback_daily_budget_usd,
             allowed_models=[],
         )
 
@@ -1145,6 +1225,7 @@ def _build_handler_class(
     reload_policy_cb: Any = None,
     rate_limiter: _TenantRateLimiter | None = None,
     daily_quota: _TenantDailyTokenQuota | None = None,
+    pricing_profile: str = "vllm",
 ) -> type[BaseHTTPRequestHandler]:
     def _resolve_policy(tenant: str) -> ResolvedTenantPolicy:
         if policy_state is not None:
@@ -1153,11 +1234,13 @@ def _build_handler_class(
                 fallback_rpm=config.rate_limit_rpm,
                 fallback_burst=config.rate_limit_burst,
                 fallback_daily_tokens=config.tenant_daily_tokens,
+                fallback_daily_budget_usd=config.tenant_daily_budget_usd,
             )
         return ResolvedTenantPolicy(
             rpm=config.rate_limit_rpm,
             burst=config.rate_limit_burst,
             daily_tokens=config.tenant_daily_tokens,
+            daily_budget_usd=config.tenant_daily_budget_usd,
             allowed_models=[],
         )
 
@@ -1343,12 +1426,14 @@ def _build_handler_class(
                             "policy_watch_enabled": bool(
                                 config.policy_file and config.policy_watch_interval_s > 0.0
                             ),
+                            "pricing_profile": pricing_profile,
                             "policy_reloads": snap["policy_reloads"],
                             "policy_reload_errors": snap["policy_reload_errors"],
                             "global_defaults": {
                                 "rpm": config.rate_limit_rpm,
                                 "burst": config.rate_limit_burst,
                                 "daily_tokens": config.tenant_daily_tokens,
+                                "daily_budget_usd": config.tenant_daily_budget_usd,
                             },
                             "default": pol.default.to_dict() if pol is not None else None,
                             "tenants": (
@@ -1385,6 +1470,12 @@ def _build_handler_class(
                     else:
                         rem = None
                         util = None
+                    if resolved.daily_budget_usd > 0.0:
+                        b_rem: float | None = round(max(0.0, resolved.daily_budget_usd - cost), 6)
+                        b_util: float | None = round(cost / resolved.daily_budget_usd, 4)
+                    else:
+                        b_rem = None
+                        b_util = None
                     rows.append(
                         {
                             "tenant": tid,
@@ -1394,6 +1485,9 @@ def _build_handler_class(
                             "quota_utilization_ratio": util,
                             "estimated_cost_usd_today": cost,
                             "estimated_savings_usd_today": saved,
+                            "daily_budget_usd_limit": resolved.daily_budget_usd,
+                            "budget_remaining_usd_today": b_rem,
+                            "budget_utilization_ratio": b_util,
                             "rpm_limit": resolved.rpm,
                             "burst_limit": resolved.burst,
                             "allowed_models": resolved.allowed_models,
@@ -1478,8 +1572,10 @@ def _build_handler_class(
                         ),
                         "state_file_enabled": bool(config.state_file),
                         "webhook_enabled": webhook_queue is not None,
+                        "pricing_profile": pricing_profile,
                         "rate_limit_rpm": config.rate_limit_rpm,
                         "tenant_daily_tokens": config.tenant_daily_tokens,
+                        "tenant_daily_budget_usd": config.tenant_daily_budget_usd,
                         "upstream": config.upstream_base_url,
                         "upstreams": config.effective_upstreams(),
                         "replica_health": metrics.replica_health_snapshot(),
@@ -1622,15 +1718,20 @@ def _build_handler_class(
                             )
                             return
 
-                        if daily_quota is not None and resolved_policy.daily_tokens > 0:
+                        if daily_quota is not None:
                             req_tokens = int(audit.frame.estimated_tokens())
-                            q_ok, q_used, q_rem, q_retry, q_rolled = daily_quota.try_consume(
+                            outcome_kind, info = daily_quota.try_consume_usage(
                                 tenant_key,
                                 req_tokens,
-                                daily_limit=resolved_policy.daily_tokens,
+                                daily_token_limit=resolved_policy.daily_tokens,
+                                cost_delta=audit.estimated_cost_usd,
+                                savings_delta=audit.estimated_savings_usd,
+                                daily_budget_usd=resolved_policy.daily_budget_usd,
                             )
-                            if not q_ok:
+                            if outcome_kind == "token_quota":
                                 metrics.record_quota_exceeded()
+                                q_used = int(info["used"])
+                                q_retry = int(info["retry_after"])
                                 _emit_webhook(
                                     "quota_exceeded",
                                     {
@@ -1669,23 +1770,84 @@ def _build_handler_class(
                                 self.end_headers()
                                 self.wfile.write(raw)
                                 return
-                            if q_rolled:
+                            if outcome_kind == "budget_cap":
+                                metrics.record_budget_exceeded()
+                                spent_usd = float(info["spent_usd"])
+                                b_retry = int(info["retry_after"])
+                                req_cost = round(float(audit.estimated_cost_usd), 6)
+                                _emit_webhook(
+                                    "budget_exceeded",
+                                    {
+                                        "tenant": tenant_key,
+                                        "path": clean_path,
+                                        "model": audit.compiled.model,
+                                        "cost_used_usd": spent_usd,
+                                        "cost_requested_usd": req_cost,
+                                        "budget_limit_usd": resolved_policy.daily_budget_usd,
+                                        "retry_after_seconds": b_retry,
+                                    },
+                                )
+                                raw = json.dumps(
+                                    {
+                                        "error": "tenant daily USD budget exceeded",
+                                        "tenant": tenant_key,
+                                        "cost_used_usd": spent_usd,
+                                        "cost_requested_usd": req_cost,
+                                        "budget_limit_usd": resolved_policy.daily_budget_usd,
+                                        "retry_after_seconds": b_retry,
+                                    }
+                                ).encode("utf-8")
+                                self.send_response(429)
+                                self.send_header("Content-Type", "application/json")
+                                for hk, hv in self._cors_headers().items():
+                                    self.send_header(hk, hv)
+                                self.send_header("Retry-After", str(b_retry))
+                                self.send_header(
+                                    "X-Ctxir-Tenant-Budget-Used-Usd", f"{spent_usd:.6f}"
+                                )
+                                self.send_header(
+                                    "X-Ctxir-Tenant-Budget-Remaining-Usd",
+                                    f"{max(0.0, resolved_policy.daily_budget_usd - spent_usd):.6f}",
+                                )
+                                self.send_header(
+                                    "X-Ctxir-Tenant-Budget-Limit-Usd",
+                                    f"{resolved_policy.daily_budget_usd:.6f}",
+                                )
+                                self.send_header("Content-Length", str(len(raw)))
+                                self.send_header("Connection", "close")
+                                self.end_headers()
+                                self.wfile.write(raw)
+                                return
+                            if info["rolled"]:
                                 metrics.reset_tenant_tokens_today()
-                            metrics.set_tenant_tokens_today(tenant_key, q_used)
-                            ctxir_resp_headers["X-Ctxir-Tenant-Tokens-Used"] = str(q_used)
-                            ctxir_resp_headers["X-Ctxir-Tenant-Tokens-Remaining"] = str(q_rem)
-                            ctxir_resp_headers["X-Ctxir-Tenant-Tokens-Limit"] = str(
-                                resolved_policy.daily_tokens
-                            )
-                        if daily_quota is not None:
-                            t_cost, t_saved, c_rolled = daily_quota.record_cost(
+                            if resolved_policy.daily_tokens > 0:
+                                metrics.set_tenant_tokens_today(
+                                    tenant_key, int(info["tokens_used"])
+                                )
+                                ctxir_resp_headers["X-Ctxir-Tenant-Tokens-Used"] = str(
+                                    info["tokens_used"]
+                                )
+                                ctxir_resp_headers["X-Ctxir-Tenant-Tokens-Remaining"] = str(
+                                    info["tokens_remaining"]
+                                )
+                                ctxir_resp_headers["X-Ctxir-Tenant-Tokens-Limit"] = str(
+                                    resolved_policy.daily_tokens
+                                )
+                            metrics.set_tenant_cost_today(
                                 tenant_key,
-                                audit.estimated_cost_usd,
-                                audit.estimated_savings_usd,
+                                float(info["cost_used_usd"]),
+                                float(info["savings_used_usd"]),
                             )
-                            if c_rolled:
-                                metrics.reset_tenant_tokens_today()
-                            metrics.set_tenant_cost_today(tenant_key, t_cost, t_saved)
+                            if resolved_policy.daily_budget_usd > 0.0:
+                                ctxir_resp_headers["X-Ctxir-Tenant-Budget-Used-Usd"] = (
+                                    f"{float(info['cost_used_usd']):.6f}"
+                                )
+                                ctxir_resp_headers["X-Ctxir-Tenant-Budget-Remaining-Usd"] = (
+                                    f"{float(info['budget_remaining_usd']):.6f}"
+                                )
+                                ctxir_resp_headers["X-Ctxir-Tenant-Budget-Limit-Usd"] = (
+                                    f"{resolved_policy.daily_budget_usd:.6f}"
+                                )
                         ctxir_resp_headers["X-Ctxir-Est-Cost-Usd"] = (
                             f"{audit.estimated_cost_usd:.6f}"
                         )
@@ -1906,12 +2068,14 @@ class CtxirProxyServer:
         middleware: ContextMiddleware | None = None,
     ) -> None:
         self.config = config or ProxyConfig()
+        self._pricing_profile, pricing_model = resolve_pricing_profile(self.config.pricing_profile)
         self.middleware = middleware or ContextMiddleware(
             "openai",
             "default",
             anthropic_cache_ttl=self.config.anthropic_cache_ttl,
             extract_volatile_ephemerals=self.config.extract_volatile_ephemerals,
             strict_lint=self.config.strict_lint,
+            pricing=pricing_model,
             kv_capacity_tokens=self.config.kv_capacity_tokens,
             trace_recorder=self.config.trace_recorder,
         )
@@ -1966,6 +2130,7 @@ class CtxirProxyServer:
             reload_policy_cb=self.reload_policy,
             rate_limiter=self._rate_limiter,
             daily_quota=self._daily_quota,
+            pricing_profile=self._pricing_profile,
         )
         self._httpd = ThreadingHTTPServer((self.config.host, self.config.port), handler_cls)
         self._thread: threading.Thread | None = None
@@ -2204,4 +2369,5 @@ __all__ = [
     "heal_proxy_payload",
     "hmac_sha256_hex",
     "parse_otlp_headers",
+    "resolve_pricing_profile",
 ]

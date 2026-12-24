@@ -29,8 +29,10 @@ export interface HealthResponse {
   policy_watch_enabled?: boolean;
   state_file_enabled?: boolean;
   webhook_enabled?: boolean;
+  pricing_profile?: "vllm" | "openai" | "anthropic" | string;
   rate_limit_rpm?: number;
   tenant_daily_tokens?: number;
+  tenant_daily_budget_usd?: number;
   upstream: string;
   upstreams: string[];
   replica_health: Record<string, boolean>;
@@ -56,6 +58,7 @@ export interface MetricsSnapshot {
   rate_limited_requests?: number;
   unauthorized_requests?: number;
   quota_exceeded_requests?: number;
+  budget_exceeded_requests?: number;
   policy_denied_requests?: number;
   policy_reloads?: number;
   policy_reload_errors?: number;
@@ -103,6 +106,12 @@ export interface TenantQuotaMeta {
   limit: number;
 }
 
+export interface TenantBudgetMeta {
+  usedUsd: number;
+  remainingUsd: number;
+  limitUsd: number;
+}
+
 export interface CtxirResponseMeta {
   autoHealed: boolean;
   extractedCount: number;
@@ -114,6 +123,7 @@ export interface CtxirResponseMeta {
   estimatedSavingsUsd: number | null;
   rateLimit: RateLimitMeta | null;
   tenantQuota: TenantQuotaMeta | null;
+  tenantBudget: TenantBudgetMeta | null;
 }
 
 export interface RequestCallOptions {
@@ -145,18 +155,21 @@ export interface TenantPolicyTier {
   rpm: number | null;
   burst: number | null;
   daily_tokens: number | null;
+  daily_budget_usd?: number | null;
   allowed_models: string[] | null;
 }
 
 export interface AdminPolicyResponse {
   policy_loaded: boolean;
   policy_watch_enabled: boolean;
+  pricing_profile?: string;
   policy_reloads: number;
   policy_reload_errors: number;
   global_defaults: {
     rpm: number;
     burst: number;
     daily_tokens: number;
+    daily_budget_usd?: number;
   };
   default: TenantPolicyTier | null;
   tenants: Record<string, TenantPolicyTier>;
@@ -170,6 +183,9 @@ export interface TenantGovernanceStatus {
   quota_utilization_ratio: number | null;
   estimated_cost_usd_today?: number;
   estimated_savings_usd_today?: number;
+  daily_budget_usd_limit?: number;
+  budget_remaining_usd_today?: number | null;
+  budget_utilization_ratio?: number | null;
   rpm_limit: number;
   burst_limit: number;
   allowed_models: string[];
@@ -186,6 +202,7 @@ export interface AdminTenantsResponse {
 
 export type WebhookEventName =
   | "quota_exceeded"
+  | "budget_exceeded"
   | "rate_limited"
   | "policy_denied"
   | "replica_failover"

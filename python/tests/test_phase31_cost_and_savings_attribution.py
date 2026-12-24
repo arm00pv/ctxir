@@ -16,7 +16,7 @@ from ctxir import CtxirProxyServer, ProxyConfig
 
 
 def test_python_proxy_attributes_per_tenant_usd_cost_and_cache_savings(tmp_path: Path) -> None:
-    assert ctxir.__version__ == "1.10.0"
+    assert ctxir.parse_version_tuple(ctxir.__version__) >= (1, 10, 0)
 
     class _StubUpstream(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"

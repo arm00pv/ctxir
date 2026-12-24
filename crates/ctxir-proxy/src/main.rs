@@ -15,6 +15,7 @@ USAGE:
               [--otlp-service-name <name>] [--otlp-headers <k=v,k2=v2>]
               [--rate-limit-rpm <n>] [--rate-limit-burst <n>]
               [--proxy-api-key <key>] [--tenant-daily-tokens <n>]
+              [--tenant-daily-budget-usd <usd>] [--pricing-profile vllm|openai|anthropic]
               [--cors-origin <origin>] [--policy-file <json-path>]
               [--policy-watch-interval <secs>] [--state-file <json-path>]
               [--webhook-url <http(s)://...>] [--webhook-secret <secret>]
@@ -25,7 +26,8 @@ ENVIRONMENT VARIABLES:
   CTXIR_HEALTH_INTERVAL_S, CTXIR_HEALTH_PATH, CTXIR_CA_CERT,
   CTXIR_OTLP_ENDPOINT, CTXIR_OTLP_SERVICE_NAME, CTXIR_OTLP_HEADERS,
   CTXIR_RATE_LIMIT_RPM, CTXIR_RATE_LIMIT_BURST,
-  CTXIR_PROXY_API_KEY, CTXIR_TENANT_DAILY_TOKENS, CTXIR_CORS_ORIGIN,
+  CTXIR_PROXY_API_KEY, CTXIR_TENANT_DAILY_TOKENS, CTXIR_TENANT_DAILY_BUDGET_USD,
+  CTXIR_PRICING_PROFILE, CTXIR_CORS_ORIGIN,
   CTXIR_POLICY_FILE, CTXIR_POLICY_WATCH_INTERVAL_S, CTXIR_STATE_FILE,
   CTXIR_WEBHOOK_URL, CTXIR_WEBHOOK_SECRET,
   CTXIR_ANTHROPIC_TTL, CTXIR_STRICT_LINT, CTXIR_NO_EXTRACT_VOLATILE
@@ -208,6 +210,29 @@ fn main() -> ExitCode {
                         eprintln!("error: --tenant-daily-tokens requires a non-negative integer");
                         return ExitCode::FAILURE;
                     }
+                }
+            }
+            "--tenant-daily-budget-usd" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<f64>().ok()) {
+                    Some(f) if f.is_finite() && f >= 0.0 => cfg.tenant_daily_budget_usd = f,
+                    _ => {
+                        eprintln!(
+                            "error: --tenant-daily-budget-usd requires a non-negative number"
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            "--pricing-profile" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    if !v.is_empty() {
+                        cfg.pricing_profile = v.clone();
+                    }
+                } else {
+                    eprintln!("error: --pricing-profile requires vllm, openai, or anthropic");
+                    return ExitCode::FAILURE;
                 }
             }
             "--cors-origin" => {

@@ -191,6 +191,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Optional per-tenant rolling UTC-day input token quota (env: CTXIR_TENANT_DAILY_TOKENS, 0=off)",
     )
     p_proxy.add_argument(
+        "--tenant-daily-budget-usd",
+        type=float,
+        default=None,
+        help="Optional per-tenant rolling UTC-day USD spend cap (env: CTXIR_TENANT_DAILY_BUDGET_USD, 0=off)",
+    )
+    p_proxy.add_argument(
+        "--pricing-profile",
+        choices=["vllm", "openai", "anthropic"],
+        default=None,
+        help="Pricing profile for USD cost & cache-savings attribution (env: CTXIR_PRICING_PROFILE, default: vllm)",
+    )
+    p_proxy.add_argument(
         "--cors-origin",
         default=None,
         help="Optional CORS Access-Control-Allow-Origin for browser/IDE extensions (env: CTXIR_CORS_ORIGIN)",
@@ -474,6 +486,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             rate_limit_burst=args.rate_limit_burst,
             proxy_api_key=args.proxy_api_key,
             tenant_daily_tokens=args.tenant_daily_tokens,
+            tenant_daily_budget_usd=args.tenant_daily_budget_usd,
+            pricing_profile=args.pricing_profile,
             cors_allow_origin=args.cors_origin,
             policy_file=args.policy_file,
             policy_watch_interval_s=args.policy_watch_interval,

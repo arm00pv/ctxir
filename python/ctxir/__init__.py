@@ -76,6 +76,7 @@ from ctxir.proxy import (
     heal_proxy_payload,
     hmac_sha256_hex,
     parse_otlp_headers,
+    resolve_pricing_profile,
 )
 from ctxir.runtime import (
     AdaptiveSession,
@@ -200,6 +201,7 @@ __all__ = [
     "parse_version_tuple",
     "perform_update",
     "rank_replicas_hrw",
+    "resolve_pricing_profile",
     "select_wheel_asset",
     "sign_aws_sigv4",
     "slice_for_subagent",
@@ -207,4 +209,4 @@ __all__ = [
     "wrap_openai_client",
 ]
 
-__version__ = "1.10.0"
+__version__ = "1.11.0"

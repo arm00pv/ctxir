@@ -36,7 +36,7 @@ const OPENAPI_JSON: &str = include_str!("openapi.json");
 const DASHBOARD_CSP: &str = "default-src 'self' 'unsafe-inline'; connect-src 'self' https://api.github.com; frame-ancestors 'none'";
 const CORS_ALLOW_METHODS: &str = "GET, POST, PUT, DELETE, OPTIONS";
 const CORS_ALLOW_HEADERS: &str = "Authorization, Content-Type, X-Ctxir-Api-Key, X-Ctxir-Tenant, X-Tenant-Id, x-api-key, anthropic-version, anthropic-beta";
-const CORS_EXPOSE_HEADERS: &str = "X-Ctxir-Auto-Healed, X-Ctxir-Extracted-Count, X-Ctxir-Stable-Prefix-Hash, X-Ctxir-Affinity-Key, X-Ctxir-Target-Replica, X-Ctxir-Sim-Cache-Hit, X-Ctxir-Est-Cost-Usd, X-Ctxir-Est-Savings-Usd, X-RateLimit-Limit, X-RateLimit-Remaining, X-Ctxir-Tenant-Tokens-Used, X-Ctxir-Tenant-Tokens-Remaining, X-Ctxir-Tenant-Tokens-Limit, Retry-After";
+const CORS_EXPOSE_HEADERS: &str = "X-Ctxir-Auto-Healed, X-Ctxir-Extracted-Count, X-Ctxir-Stable-Prefix-Hash, X-Ctxir-Affinity-Key, X-Ctxir-Target-Replica, X-Ctxir-Sim-Cache-Hit, X-Ctxir-Est-Cost-Usd, X-Ctxir-Est-Savings-Usd, X-RateLimit-Limit, X-RateLimit-Remaining, X-Ctxir-Tenant-Tokens-Used, X-Ctxir-Tenant-Tokens-Remaining, X-Ctxir-Tenant-Tokens-Limit, X-Ctxir-Tenant-Budget-Used-Usd, X-Ctxir-Tenant-Budget-Remaining-Usd, X-Ctxir-Tenant-Budget-Limit-Usd, Retry-After";
 
 #[derive(Debug, Clone)]
 pub struct ProxyConfig {
@@ -73,6 +73,10 @@ pub struct ProxyConfig {
     pub proxy_api_key: Option<String>,
     /// Optional per-tenant rolling UTC-day input token quota (`0` disables quota enforcement).
     pub tenant_daily_tokens: u64,
+    /// Optional per-tenant rolling UTC-day USD spend cap (`0.0` disables USD budget enforcement).
+    pub tenant_daily_budget_usd: f64,
+    /// Pricing profile used for simulated cost & KV-cache savings attribution (`"vllm"` | `"openai"` | `"anthropic"`).
+    pub pricing_profile: String,
     /// Optional CORS `Access-Control-Allow-Origin` header for browser/IDE extensions (`None` disables CORS).
     pub cors_allow_origin: Option<String>,
     /// Optional path to a JSON file defining per-tenant policy tiers (`rpm`, `burst`, `daily_tokens`, `allowed_models`).
@@ -111,6 +115,8 @@ impl Default for ProxyConfig {
             rate_limit_burst: 0,
             proxy_api_key: None,
             tenant_daily_tokens: 0,
+            tenant_daily_budget_usd: 0.0,
+            pricing_profile: "vllm".to_owned(),
             cors_allow_origin: None,
             policy_file: None,
             policy_watch_interval_ms: 0,
@@ -121,12 +127,25 @@ impl Default for ProxyConfig {
     }
 }
 
+/// Resolve a pricing profile name (`"vllm"`, `"openai"`, or `"anthropic"`) to a [`PricingModel`].
+pub fn resolve_pricing_profile(profile: &str) -> Result<(&'static str, PricingModel), String> {
+    match profile.trim().to_ascii_lowercase().as_str() {
+        "" | "vllm" | "vllm_cluster" => Ok(("vllm", PricingModel::vllm_cluster())),
+        "openai" | "openai_like" => Ok(("openai", PricingModel::openai_like())),
+        "anthropic" | "anthropic_like" => Ok(("anthropic", PricingModel::anthropic_like())),
+        other => Err(format!(
+            "invalid pricing_profile `{other}`: expected `vllm`, `openai`, or `anthropic`"
+        )),
+    }
+}
+
 /// Per-tenant governance policy tier (fields omitted inherit from `default`, then global CLI/env defaults).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct TenantPolicy {
     pub rpm: Option<u32>,
     pub burst: Option<u32>,
     pub daily_tokens: Option<u64>,
+    pub daily_budget_usd: Option<f64>,
     pub allowed_models: Option<Vec<String>>,
 }
 
@@ -136,17 +155,19 @@ impl TenantPolicy {
             "rpm": self.rpm,
             "burst": self.burst,
             "daily_tokens": self.daily_tokens,
+            "daily_budget_usd": self.daily_budget_usd,
             "allowed_models": self.allowed_models,
         })
     }
 }
 
 /// Effective resolved policy for a specific tenant on a request.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ResolvedTenantPolicy {
     pub rpm: u32,
     pub burst: u32,
     pub daily_tokens: u64,
+    pub daily_budget_usd: f64,
     pub allowed_models: Vec<String>,
 }
 
@@ -169,7 +190,7 @@ impl ResolvedTenantPolicy {
 }
 
 /// JSON-backed multi-tenant policy configuration (`default` + per-tenant overrides).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct PolicyConfig {
     pub default: TenantPolicy,
     pub tenants: BTreeMap<String, TenantPolicy>,
@@ -200,6 +221,19 @@ impl PolicyConfig {
                 ));
             };
             tier.daily_tokens = Some(n);
+        }
+        if let Some(v) = obj.get("daily_budget_usd") {
+            let Some(f) = v.as_f64() else {
+                return Err(format!(
+                    "policy `{ctx}.daily_budget_usd` must be a non-negative number"
+                ));
+            };
+            if !f.is_finite() || f < 0.0 {
+                return Err(format!(
+                    "policy `{ctx}.daily_budget_usd` must be a finite non-negative number"
+                ));
+            }
+            tier.daily_budget_usd = Some(f);
         }
         if let Some(v) = obj.get("allowed_models") {
             let Some(arr) = v.as_array() else {
@@ -259,6 +293,7 @@ impl PolicyConfig {
         fallback_rpm: u32,
         fallback_burst: u32,
         fallback_daily_tokens: u64,
+        fallback_daily_budget_usd: f64,
     ) -> ResolvedTenantPolicy {
         let tier = self.tenants.get(tenant);
         let rpm = tier
@@ -273,6 +308,10 @@ impl PolicyConfig {
             .and_then(|t| t.daily_tokens)
             .or(self.default.daily_tokens)
             .unwrap_or(fallback_daily_tokens);
+        let daily_budget_usd = tier
+            .and_then(|t| t.daily_budget_usd)
+            .or(self.default.daily_budget_usd)
+            .unwrap_or(fallback_daily_budget_usd);
         let allowed_models = tier
             .and_then(|t| t.allowed_models.clone())
             .or_else(|| self.default.allowed_models.clone())
@@ -281,6 +320,7 @@ impl PolicyConfig {
             rpm,
             burst,
             daily_tokens,
+            daily_budget_usd,
             allowed_models,
         }
     }
@@ -539,6 +579,19 @@ impl ProxyConfig {
                 cfg.tenant_daily_tokens = cap;
             }
         }
+        if let Ok(v) = std::env::var("CTXIR_TENANT_DAILY_BUDGET_USD") {
+            if let Ok(cap) = v.trim().parse::<f64>() {
+                if cap.is_finite() && cap >= 0.0 {
+                    cfg.tenant_daily_budget_usd = cap;
+                }
+            }
+        }
+        if let Ok(v) = std::env::var("CTXIR_PRICING_PROFILE") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                cfg.pricing_profile = trimmed.to_owned();
+            }
+        }
         if let Ok(v) = std::env::var("CTXIR_CORS_ORIGIN") {
             let trimmed: String = v.trim().chars().filter(|c| *c != '\r' && *c != '\n').collect();
             if !trimmed.is_empty() {
@@ -591,6 +644,7 @@ pub struct ProxyMetrics {
     pub rate_limited_requests: u64,
     pub unauthorized_requests: u64,
     pub quota_exceeded_requests: u64,
+    pub budget_exceeded_requests: u64,
     pub policy_denied_requests: u64,
     pub policy_reloads: u64,
     pub policy_reload_errors: u64,
@@ -686,6 +740,11 @@ impl ProxyMetrics {
         self.quota_exceeded_requests += 1;
     }
 
+    pub fn record_budget_exceeded(&mut self) {
+        self.requests_total += 1;
+        self.budget_exceeded_requests += 1;
+    }
+
     pub fn record_policy_denied(&mut self) {
         self.requests_total += 1;
         self.policy_denied_requests += 1;
@@ -772,6 +831,7 @@ impl ProxyMetrics {
             "rate_limited_requests": self.rate_limited_requests,
             "unauthorized_requests": self.unauthorized_requests,
             "quota_exceeded_requests": self.quota_exceeded_requests,
+            "budget_exceeded_requests": self.budget_exceeded_requests,
             "policy_denied_requests": self.policy_denied_requests,
             "policy_reloads": self.policy_reloads,
             "policy_reload_errors": self.policy_reload_errors,
@@ -823,6 +883,9 @@ impl ProxyMetrics {
             "# HELP ctxir_proxy_quota_exceeded_requests_total Requests rejected with HTTP 429 by per-tenant daily input token quota.".to_owned(),
             "# TYPE ctxir_proxy_quota_exceeded_requests_total counter".to_owned(),
             format!("ctxir_proxy_quota_exceeded_requests_total {}", self.quota_exceeded_requests),
+            "# HELP ctxir_proxy_budget_exceeded_requests_total Requests rejected with HTTP 429 by per-tenant daily USD spend cap.".to_owned(),
+            "# TYPE ctxir_proxy_budget_exceeded_requests_total counter".to_owned(),
+            format!("ctxir_proxy_budget_exceeded_requests_total {}", self.budget_exceeded_requests),
             "# HELP ctxir_proxy_policy_denied_requests_total Requests rejected with HTTP 403 by per-tenant model allowlist policy.".to_owned(),
             "# TYPE ctxir_proxy_policy_denied_requests_total counter".to_owned(),
             format!("ctxir_proxy_policy_denied_requests_total {}", self.policy_denied_requests),
@@ -1908,6 +1971,26 @@ struct QuotaStateSnapshot {
     savings_usd: BTreeMap<String, f64>,
 }
 
+struct QuotaConsumption {
+    tokens_used: u64,
+    tokens_remaining: u64,
+    cost_used_usd: f64,
+    savings_used_usd: f64,
+    budget_remaining_usd: f64,
+    rolled: bool,
+}
+
+enum QuotaRejection {
+    TokenQuota {
+        used: u64,
+        retry_after: u64,
+    },
+    BudgetCap {
+        spent_usd: f64,
+        retry_after: u64,
+    },
+}
+
 struct TenantDailyTokenQuota {
     day_epoch: u64,
     usage: BTreeMap<String, u64>,
@@ -2037,39 +2120,60 @@ impl TenantDailyTokenQuota {
         }
     }
 
-    /// Returns `Ok((used, remaining, day_rolled))` or `Err((used, retry_after_secs))`.
-    fn try_consume_with_limit(
+    /// Atomically enforce optional daily token quota AND optional daily USD spend cap,
+    /// then record cost & KV-cache savings and persist once.
+    fn try_consume_usage(
         &mut self,
         tenant: &str,
         tokens: u64,
-        daily_limit: u64,
-    ) -> Result<(u64, u64, bool), (u64, u64)> {
+        daily_token_limit: u64,
+        cost_delta: f64,
+        savings_delta: f64,
+        daily_budget_usd: f64,
+    ) -> Result<QuotaConsumption, QuotaRejection> {
         let (secs_left, rolled) = self.rollover_if_needed();
-        let current = self.usage.get(tenant).copied().unwrap_or(0);
-        let next = current.saturating_add(tokens);
-        if next > daily_limit {
-            return Err((current, secs_left));
+        let cur_tokens = self.usage.get(tenant).copied().unwrap_or(0);
+        let next_tokens = cur_tokens.saturating_add(tokens);
+        if daily_token_limit > 0 && next_tokens > daily_token_limit {
+            return Err(QuotaRejection::TokenQuota {
+                used: cur_tokens,
+                retry_after: secs_left,
+            });
         }
-        if self.usage.len() < 4096 || self.usage.contains_key(tenant) {
-            self.usage.insert(tenant.to_owned(), next);
-        }
-        self.persist();
-        Ok((next, daily_limit.saturating_sub(next), rolled))
-    }
-
-    /// Record estimated USD cost and KV-cache savings for a tenant on the current UTC day.
-    fn record_cost(&mut self, tenant: &str, cost_delta: f64, savings_delta: f64) -> (f64, f64, bool) {
-        let (_, rolled) = self.rollover_if_needed();
         let cur_cost = self.cost_usd.get(tenant).copied().unwrap_or(0.0);
-        let cur_sav = self.savings_usd.get(tenant).copied().unwrap_or(0.0);
         let next_cost = round_usd(cur_cost + cost_delta.max(0.0));
+        if daily_budget_usd > 0.0 && next_cost > daily_budget_usd + 1e-9 {
+            return Err(QuotaRejection::BudgetCap {
+                spent_usd: cur_cost,
+                retry_after: secs_left,
+            });
+        }
+        let cur_sav = self.savings_usd.get(tenant).copied().unwrap_or(0.0);
         let next_sav = round_usd(cur_sav + savings_delta.max(0.0));
+        if daily_token_limit > 0 && (self.usage.len() < 4096 || self.usage.contains_key(tenant)) {
+            self.usage.insert(tenant.to_owned(), next_tokens);
+        }
         if self.cost_usd.len() < 4096 || self.cost_usd.contains_key(tenant) {
             self.cost_usd.insert(tenant.to_owned(), next_cost);
             self.savings_usd.insert(tenant.to_owned(), next_sav);
         }
         self.persist();
-        (next_cost, next_sav, rolled)
+        Ok(QuotaConsumption {
+            tokens_used: if daily_token_limit > 0 {
+                next_tokens
+            } else {
+                cur_tokens
+            },
+            tokens_remaining: daily_token_limit.saturating_sub(next_tokens),
+            cost_used_usd: next_cost,
+            savings_used_usd: next_sav,
+            budget_remaining_usd: if daily_budget_usd > 0.0 {
+                round_usd((daily_budget_usd - next_cost).max(0.0))
+            } else {
+                0.0
+            },
+            rolled,
+        })
     }
 }
 
@@ -2127,6 +2231,7 @@ fn deliver_webhook_once(
 
 struct SharedState {
     config: ProxyConfig,
+    pricing_profile: &'static str,
     upstreams: Vec<ParsedUpstream>,
     custom_ca_loaded: bool,
     otlp_enabled: bool,
@@ -2159,6 +2264,7 @@ impl SharedState {
                     self.config.rate_limit_rpm,
                     self.config.rate_limit_burst,
                     self.config.tenant_daily_tokens,
+                    self.config.tenant_daily_budget_usd,
                 );
             }
         }
@@ -2166,6 +2272,7 @@ impl SharedState {
             rpm: self.config.rate_limit_rpm,
             burst: self.config.rate_limit_burst,
             daily_tokens: self.config.tenant_daily_tokens,
+            daily_budget_usd: self.config.tenant_daily_budget_usd,
             allowed_models: Vec::new(),
         }
     }
@@ -2192,12 +2299,14 @@ impl SharedState {
         json!({
             "policy_loaded": policy_loaded,
             "policy_watch_enabled": self.config.policy_file.is_some() && self.config.policy_watch_interval_ms > 0,
+            "pricing_profile": self.pricing_profile,
             "policy_reloads": policy_reloads,
             "policy_reload_errors": policy_reload_errors,
             "global_defaults": {
                 "rpm": self.config.rate_limit_rpm,
                 "burst": self.config.rate_limit_burst,
                 "daily_tokens": self.config.tenant_daily_tokens,
+                "daily_budget_usd": self.config.tenant_daily_budget_usd,
             },
             "default": default_json,
             "tenants": tenants_json,
@@ -2242,6 +2351,14 @@ impl SharedState {
             } else {
                 (Value::Null, Value::Null)
             };
+            let (budget_rem, budget_util) = if resolved.daily_budget_usd > 0.0 {
+                let rem = round_usd((resolved.daily_budget_usd - cost).max(0.0));
+                let ratio =
+                    ((cost / resolved.daily_budget_usd) * 10_000.0).round() / 10_000.0;
+                (Value::from(rem), Value::from(ratio))
+            } else {
+                (Value::Null, Value::Null)
+            };
             rows.push(json!({
                 "tenant": tid,
                 "tokens_used_today": used,
@@ -2250,6 +2367,9 @@ impl SharedState {
                 "quota_utilization_ratio": utilization,
                 "estimated_cost_usd_today": cost,
                 "estimated_savings_usd_today": saved,
+                "daily_budget_usd_limit": resolved.daily_budget_usd,
+                "budget_remaining_usd_today": budget_rem,
+                "budget_utilization_ratio": budget_util,
                 "rpm_limit": resolved.rpm,
                 "burst_limit": resolved.burst,
                 "allowed_models": resolved.allowed_models,
@@ -2834,8 +2954,10 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
             "policy_watch_enabled": state.config.policy_file.is_some() && state.config.policy_watch_interval_ms > 0,
             "state_file_enabled": state.config.state_file.is_some(),
             "webhook_enabled": state.webhook_enabled,
+            "pricing_profile": state.pricing_profile,
             "rate_limit_rpm": state.config.rate_limit_rpm,
             "tenant_daily_tokens": state.config.tenant_daily_tokens,
+            "tenant_daily_budget_usd": state.config.tenant_daily_budget_usd,
             "upstream": state.config.upstream_base_url,
             "upstreams": replicas,
             "replica_health": health_map,
@@ -3047,97 +3169,160 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
                     return;
                 }
 
-                // Optional per-tenant rolling UTC-day input token quota enforcement (pre-upstream!).
-                if resolved_policy.daily_tokens > 0 {
-                    let q_res = state.daily_quota.lock().map(|mut q| {
-                        q.try_consume_with_limit(
-                            &tenant_key,
-                            outcome.input_tokens as u64,
-                            resolved_policy.daily_tokens,
-                        )
-                    });
-                    match q_res {
-                        Ok(Ok((used, remaining, rolled))) => {
-                            if let Ok(mut m) = state.metrics.lock() {
-                                if rolled {
-                                    m.reset_tenant_tokens_today();
-                                }
-                                m.set_tenant_tokens_today(&tenant_key, used);
+                // Atomic pre-upstream per-tenant rolling UTC-day token quota, USD budget cap, and cost/savings attribution.
+                let usage_res = state.daily_quota.lock().map(|mut q| {
+                    q.try_consume_usage(
+                        &tenant_key,
+                        outcome.input_tokens as u64,
+                        resolved_policy.daily_tokens,
+                        outcome.estimated_cost_usd,
+                        outcome.estimated_savings_usd,
+                        resolved_policy.daily_budget_usd,
+                    )
+                });
+                match usage_res {
+                    Ok(Ok(cons)) => {
+                        if let Ok(mut m) = state.metrics.lock() {
+                            if cons.rolled {
+                                m.reset_tenant_tokens_today();
                             }
+                            if resolved_policy.daily_tokens > 0 {
+                                m.set_tenant_tokens_today(&tenant_key, cons.tokens_used);
+                            }
+                            m.set_tenant_cost_today(
+                                &tenant_key,
+                                cons.cost_used_usd,
+                                cons.savings_used_usd,
+                            );
+                        }
+                        if resolved_policy.daily_tokens > 0 {
                             ctxir_resp_headers.push((
                                 "X-Ctxir-Tenant-Tokens-Used".to_owned(),
-                                used.to_string(),
+                                cons.tokens_used.to_string(),
                             ));
                             ctxir_resp_headers.push((
                                 "X-Ctxir-Tenant-Tokens-Remaining".to_owned(),
-                                remaining.to_string(),
+                                cons.tokens_remaining.to_string(),
                             ));
                             ctxir_resp_headers.push((
                                 "X-Ctxir-Tenant-Tokens-Limit".to_owned(),
                                 resolved_policy.daily_tokens.to_string(),
                             ));
                         }
-                        Ok(Err((used, retry_after))) => {
-                            if let Ok(mut m) = state.metrics.lock() {
-                                m.record_quota_exceeded();
-                            }
-                            state.emit_webhook(
-                                "quota_exceeded",
-                                json!({
-                                    "tenant": tenant_key,
-                                    "path": clean_path,
-                                    "model": outcome.model,
-                                    "tokens_used": used,
-                                    "tokens_requested": outcome.input_tokens,
-                                    "tokens_limit": resolved_policy.daily_tokens,
-                                    "retry_after_seconds": retry_after,
-                                }),
-                            );
-                            let mut q_hdrs = cors_headers_for(cors_origin, false);
-                            q_hdrs.push(("Retry-After".to_owned(), retry_after.to_string()));
-                            q_hdrs.push(("X-Ctxir-Tenant-Tokens-Used".to_owned(), used.to_string()));
-                            q_hdrs.push((
-                                "X-Ctxir-Tenant-Tokens-Remaining".to_owned(),
-                                "0".to_owned(),
+                        if resolved_policy.daily_budget_usd > 0.0 {
+                            ctxir_resp_headers.push((
+                                "X-Ctxir-Tenant-Budget-Used-Usd".to_owned(),
+                                format!("{:.6}", cons.cost_used_usd),
                             ));
-                            q_hdrs.push((
-                                "X-Ctxir-Tenant-Tokens-Limit".to_owned(),
-                                resolved_policy.daily_tokens.to_string(),
+                            ctxir_resp_headers.push((
+                                "X-Ctxir-Tenant-Budget-Remaining-Usd".to_owned(),
+                                format!("{:.6}", cons.budget_remaining_usd),
                             ));
-                            let err_json = json!({
-                                "error": "tenant daily token quota exceeded",
+                            ctxir_resp_headers.push((
+                                "X-Ctxir-Tenant-Budget-Limit-Usd".to_owned(),
+                                format!("{:.6}", resolved_policy.daily_budget_usd),
+                            ));
+                        }
+                    }
+                    Ok(Err(QuotaRejection::TokenQuota { used, retry_after })) => {
+                        if let Ok(mut m) = state.metrics.lock() {
+                            m.record_quota_exceeded();
+                        }
+                        state.emit_webhook(
+                            "quota_exceeded",
+                            json!({
                                 "tenant": tenant_key,
+                                "path": clean_path,
+                                "model": outcome.model,
                                 "tokens_used": used,
                                 "tokens_requested": outcome.input_tokens,
                                 "tokens_limit": resolved_policy.daily_tokens,
                                 "retry_after_seconds": retry_after,
-                            })
-                            .to_string();
-                            let _ = write_simple_response(
-                                &mut client,
-                                429,
-                                "Too Many Requests",
-                                "application/json",
-                                &q_hdrs,
-                                err_json.as_bytes(),
-                            );
-                            return;
-                        }
-                        Err(_) => {}
+                            }),
+                        );
+                        let mut q_hdrs = cors_headers_for(cors_origin, false);
+                        q_hdrs.push(("Retry-After".to_owned(), retry_after.to_string()));
+                        q_hdrs.push(("X-Ctxir-Tenant-Tokens-Used".to_owned(), used.to_string()));
+                        q_hdrs.push((
+                            "X-Ctxir-Tenant-Tokens-Remaining".to_owned(),
+                            "0".to_owned(),
+                        ));
+                        q_hdrs.push((
+                            "X-Ctxir-Tenant-Tokens-Limit".to_owned(),
+                            resolved_policy.daily_tokens.to_string(),
+                        ));
+                        let err_json = json!({
+                            "error": "tenant daily token quota exceeded",
+                            "tenant": tenant_key,
+                            "tokens_used": used,
+                            "tokens_requested": outcome.input_tokens,
+                            "tokens_limit": resolved_policy.daily_tokens,
+                            "retry_after_seconds": retry_after,
+                        })
+                        .to_string();
+                        let _ = write_simple_response(
+                            &mut client,
+                            429,
+                            "Too Many Requests",
+                            "application/json",
+                            &q_hdrs,
+                            err_json.as_bytes(),
+                        );
+                        return;
                     }
-                }
-                if let Ok(mut q) = state.daily_quota.lock() {
-                    let (t_cost, t_saved, rolled) = q.record_cost(
-                        &tenant_key,
-                        outcome.estimated_cost_usd,
-                        outcome.estimated_savings_usd,
-                    );
-                    if let Ok(mut m) = state.metrics.lock() {
-                        if rolled {
-                            m.reset_tenant_tokens_today();
+                    Ok(Err(QuotaRejection::BudgetCap {
+                        spent_usd,
+                        retry_after,
+                    })) => {
+                        if let Ok(mut m) = state.metrics.lock() {
+                            m.record_budget_exceeded();
                         }
-                        m.set_tenant_cost_today(&tenant_key, t_cost, t_saved);
+                        state.emit_webhook(
+                            "budget_exceeded",
+                            json!({
+                                "tenant": tenant_key,
+                                "path": clean_path,
+                                "model": outcome.model,
+                                "cost_used_usd": spent_usd,
+                                "cost_requested_usd": round_usd(outcome.estimated_cost_usd),
+                                "budget_limit_usd": resolved_policy.daily_budget_usd,
+                                "retry_after_seconds": retry_after,
+                            }),
+                        );
+                        let mut b_hdrs = cors_headers_for(cors_origin, false);
+                        b_hdrs.push(("Retry-After".to_owned(), retry_after.to_string()));
+                        b_hdrs.push((
+                            "X-Ctxir-Tenant-Budget-Used-Usd".to_owned(),
+                            format!("{spent_usd:.6}"),
+                        ));
+                        b_hdrs.push((
+                            "X-Ctxir-Tenant-Budget-Remaining-Usd".to_owned(),
+                            format!("{:.6}", (resolved_policy.daily_budget_usd - spent_usd).max(0.0)),
+                        ));
+                        b_hdrs.push((
+                            "X-Ctxir-Tenant-Budget-Limit-Usd".to_owned(),
+                            format!("{:.6}", resolved_policy.daily_budget_usd),
+                        ));
+                        let err_json = json!({
+                            "error": "tenant daily USD budget exceeded",
+                            "tenant": tenant_key,
+                            "cost_used_usd": spent_usd,
+                            "cost_requested_usd": round_usd(outcome.estimated_cost_usd),
+                            "budget_limit_usd": resolved_policy.daily_budget_usd,
+                            "retry_after_seconds": retry_after,
+                        })
+                        .to_string();
+                        let _ = write_simple_response(
+                            &mut client,
+                            429,
+                            "Too Many Requests",
+                            "application/json",
+                            &b_hdrs,
+                            err_json.as_bytes(),
+                        );
+                        return;
                     }
+                    Err(_) => {}
                 }
                 ctxir_resp_headers.push((
                     "X-Ctxir-Est-Cost-Usd".to_owned(),
@@ -3598,8 +3783,8 @@ impl ProxyServer {
         let restored = quota_tracker.full_snapshot();
         let daily_quota = Mutex::new(quota_tracker);
 
-        let simulator =
-            PrefixCacheSimulator::new(config.kv_capacity_tokens, PricingModel::vllm_cluster());
+        let (pricing_profile, pricing_model) = resolve_pricing_profile(&config.pricing_profile)?;
+        let simulator = PrefixCacheSimulator::new(config.kv_capacity_tokens, pricing_model);
         let mut metrics = ProxyMetrics::default();
         let canonical_urls: Vec<String> = upstreams.iter().map(|u| u.raw_url.clone()).collect();
         metrics.init_replicas(&canonical_urls);
@@ -3615,6 +3800,7 @@ impl ProxyServer {
         let policy_watch_path = config.policy_file.clone();
         let state = Arc::new(SharedState {
             config,
+            pricing_profile,
             upstreams,
             custom_ca_loaded,
             otlp_enabled,
@@ -5317,5 +5503,112 @@ mod tests {
         );
         server2.shutdown();
         let _ = std::fs::remove_file(&state_path);
+    }
+
+    #[test]
+    fn rust_proxy_enforces_pricing_profile_and_per_tenant_daily_usd_budget_cap() {
+        let (up_addr, _seen) = start_stub_upstream();
+        type CapturedBudgetHooks = Arc<Mutex<Vec<String>>>;
+        let wh_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let wh_addr = wh_listener.local_addr().unwrap();
+        let captured: CapturedBudgetHooks = Arc::new(Mutex::new(Vec::new()));
+        let cap_clone = Arc::clone(&captured);
+        thread::spawn(move || {
+            for stream in wh_listener.incoming().flatten() {
+                if let Ok(Some(req)) = read_http_request(&stream, 1024 * 1024) {
+                    if let Some((_, ev)) = req
+                        .headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("x-ctxir-event"))
+                    {
+                        if let Ok(mut g) = cap_clone.lock() {
+                            g.push(ev.clone());
+                        }
+                    }
+                    let mut s = stream;
+                    let _ = write_simple_response(&mut s, 200, "OK", "application/json", &[], b"{}");
+                }
+            }
+        });
+
+        let uniq = unix_time_nanos();
+        let policy_path = std::env::temp_dir().join(format!("ctxir_budget_policy_{uniq}.json"));
+        // Anthropic profile charges $3.75/1M write tokens; a ~300-token prompt costs ~$0.001125.
+        // Set starter cap to $0.0015 so 1st request passes and 2nd request triggers HTTP 429 budget_exceeded!
+        std::fs::write(
+            &policy_path,
+            json!({
+                "default": { "daily_budget_usd": 0.0015 },
+                "tenants": {
+                    "whale": { "daily_budget_usd": 100.0 }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let cfg = ProxyConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            upstream_base_url: format!("http://{up_addr}"),
+            pricing_profile: "anthropic".to_owned(),
+            policy_file: Some(policy_path.to_string_lossy().into_owned()),
+            webhook_url: Some(format!("http://{wh_addr}/hooks")),
+            ..ProxyConfig::default()
+        };
+        let mut server = ProxyServer::start(cfg).unwrap();
+        let addr = server.addr();
+
+        let health = http_request(addr, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(health.contains("\"pricing_profile\":\"anthropic\""));
+
+        let big_text = "Enterprise financial analysis document paragraph with unique data. ".repeat(18);
+        let req_for = |tenant: &str, suffix: &str| {
+            let body = json!({
+                "model": "claude-sonnet-4-5",
+                "messages": [{"role": "user", "content": format!("{big_text} {suffix}")}]
+            })
+            .to_string();
+            format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nX-Ctxir-Tenant: {tenant}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+        };
+
+        // 1st starter call succeeds with X-Ctxir-Tenant-Budget-* headers
+        let r1 = http_request(addr, &req_for("starter", "call-1"));
+        assert!(r1.contains("200 OK"), "got: {r1}");
+        assert!(r1.contains("X-Ctxir-Tenant-Budget-Limit-Usd: 0.001500"));
+
+        // 2nd starter call exceeds $0.0015 daily USD cap -> HTTP 429 budget_exceeded!
+        let r2 = http_request(addr, &req_for("starter", "call-2"));
+        assert!(r2.contains("429 Too Many Requests"), "got: {r2}");
+        assert!(r2.contains("tenant daily USD budget exceeded"));
+        assert!(r2.contains("X-Ctxir-Tenant-Budget-Limit-Usd: 0.001500"));
+
+        // Whale tenant ($100 cap) succeeds
+        let rw = http_request(addr, &req_for("whale", "call-w"));
+        assert!(rw.contains("200 OK"), "got: {rw}");
+
+        // Wait for budget_exceeded webhook
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if captured
+                .lock()
+                .map(|v| v.iter().any(|e| e == "budget_exceeded"))
+                .unwrap_or(false)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(captured.lock().unwrap().iter().any(|e| e == "budget_exceeded"));
+
+        let prom = http_request(addr, "GET /metrics/prometheus HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(prom.contains("ctxir_proxy_budget_exceeded_requests_total 1"));
+
+        server.shutdown();
+        let _ = std::fs::remove_file(&policy_path);
     }
 }

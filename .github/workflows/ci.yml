@@ -89,6 +89,8 @@ jobs:
             --set proxy.rateLimitBurst=20 \
             --set proxy.proxyApiKeySecret.existingSecret=proxy-auth \
             --set proxy.tenantDailyTokens=1000000 \
+            --set proxy.tenantDailyBudgetUsd=25.5 \
+            --set proxy.pricingProfile=anthropic \
             --set proxy.corsOrigin=https://app.example.com \
             --set proxy.policyConfigMap.existingConfigMap=tenant-policies \
             --set proxy.policyWatchIntervalSeconds=5 \

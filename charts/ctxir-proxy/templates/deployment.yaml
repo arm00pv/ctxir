@@ -99,6 +99,14 @@ spec:
             - name: CTXIR_TENANT_DAILY_TOKENS
               value: {{ .Values.proxy.tenantDailyTokens | quote }}
             {{- end }}
+            {{- if gt (float64 .Values.proxy.tenantDailyBudgetUsd) 0.0 }}
+            - name: CTXIR_TENANT_DAILY_BUDGET_USD
+              value: {{ .Values.proxy.tenantDailyBudgetUsd | quote }}
+            {{- end }}
+            {{- if .Values.proxy.pricingProfile }}
+            - name: CTXIR_PRICING_PROFILE
+              value: {{ .Values.proxy.pricingProfile | quote }}
+            {{- end }}
             {{- if .Values.proxy.corsOrigin }}
             - name: CTXIR_CORS_ORIGIN
               value: {{ .Values.proxy.corsOrigin | quote }}

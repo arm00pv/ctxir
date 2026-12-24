@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "ctxir Prefix-Cache Reverse Proxy API",
-    "version": "1.10.0",
+    "version": "1.11.0",
     "summary": "Prefix-cache-safe LLM reverse proxy, multi-replica HRW affinity router, and multi-tenant gateway",
     "description": "Language-agnostic HTTP/HTTPS reverse proxy that automatically heals cache-busting volatile metadata out of system prompts, canonicalizes tool/MCP schemas, routes multi-turn sessions via BLAKE3 Rendezvous (HRW) hashing, enforces per-tenant policy tiers (RPM, token quotas, model allowlists), and emits HMAC-SHA256 signed governance webhooks.",
     "license": {
@@ -91,6 +91,18 @@
       "X-Ctxir-Tenant-Tokens-Limit": {
         "description": "Configured daily input token cap for each tenant.",
         "schema": { "type": "integer" }
+      },
+      "X-Ctxir-Tenant-Budget-Used-Usd": {
+        "description": "Estimated USD spend accumulated by the tenant in the current UTC day.",
+        "schema": { "type": "string" }
+      },
+      "X-Ctxir-Tenant-Budget-Remaining-Usd": {
+        "description": "Remaining daily USD budget for the tenant.",
+        "schema": { "type": "string" }
+      },
+      "X-Ctxir-Tenant-Budget-Limit-Usd": {
+        "description": "Configured daily USD spend cap for the tenant.",
+        "schema": { "type": "string" }
       }
     },
     "schemas": {
@@ -110,8 +122,10 @@
           "policy_watch_enabled": { "type": "boolean" },
           "state_file_enabled": { "type": "boolean" },
           "webhook_enabled": { "type": "boolean" },
+          "pricing_profile": { "type": "string", "enum": ["vllm", "openai", "anthropic"] },
           "rate_limit_rpm": { "type": "integer" },
           "tenant_daily_tokens": { "type": "integer" },
+          "tenant_daily_budget_usd": { "type": "number" },
           "upstream": { "type": "string" },
           "upstreams": { "type": "array", "items": { "type": "string" } },
           "replica_health": {
@@ -144,6 +158,7 @@
           "rate_limited_requests": { "type": "integer" },
           "unauthorized_requests": { "type": "integer" },
           "quota_exceeded_requests": { "type": "integer" },
+          "budget_exceeded_requests": { "type": "integer" },
           "policy_denied_requests": { "type": "integer" },
           "policy_reloads": { "type": "integer" },
           "policy_reload_errors": { "type": "integer" },
@@ -200,7 +215,10 @@
           "retry_after_seconds": { "type": "integer" },
           "tokens_used": { "type": "integer" },
           "tokens_requested": { "type": "integer" },
-          "tokens_limit": { "type": "integer" }
+          "tokens_limit": { "type": "integer" },
+          "cost_used_usd": { "type": "number" },
+          "cost_requested_usd": { "type": "number" },
+          "budget_limit_usd": { "type": "number" }
         }
       },
       "TenantPolicyTier": {
@@ -209,6 +227,7 @@
           "rpm": { "type": ["integer", "null"] },
           "burst": { "type": ["integer", "null"] },
           "daily_tokens": { "type": ["integer", "null"] },
+          "daily_budget_usd": { "type": ["number", "null"] },
           "allowed_models": {
             "type": ["array", "null"],
             "items": { "type": "string" }
@@ -221,6 +240,7 @@
         "properties": {
           "policy_loaded": { "type": "boolean" },
           "policy_watch_enabled": { "type": "boolean" },
+          "pricing_profile": { "type": "string", "enum": ["vllm", "openai", "anthropic"] },
           "policy_reloads": { "type": "integer" },
           "policy_reload_errors": { "type": "integer" },
           "global_defaults": {
@@ -249,6 +269,9 @@
           "quota_utilization_ratio": { "type": ["number", "null"] },
           "estimated_cost_usd_today": { "type": "number" },
           "estimated_savings_usd_today": { "type": "number" },
+          "daily_budget_usd_limit": { "type": "number" },
+          "budget_remaining_usd_today": { "type": ["number", "null"] },
+          "budget_utilization_ratio": { "type": ["number", "null"] },
           "rpm_limit": { "type": "integer" },
           "burst_limit": { "type": "integer" },
           "allowed_models": { "type": "array", "items": { "type": "string" } }
@@ -282,7 +305,7 @@
         "properties": {
           "event": {
             "type": "string",
-            "enum": ["quota_exceeded", "rate_limited", "policy_denied", "replica_failover", "policy_reloaded"]
+            "enum": ["quota_exceeded", "budget_exceeded", "rate_limited", "policy_denied", "replica_failover", "policy_reloaded"]
           },
           "timestamp_unix_ms": { "type": "integer" },
           "service": { "type": "string" },

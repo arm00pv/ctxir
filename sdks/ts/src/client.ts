@@ -36,7 +36,7 @@ export class CtxirHttpError extends Error {
   }
 
   get isRateLimited(): boolean {
-    return this.status === 429 && !this.isQuotaExceeded;
+    return this.status === 429 && !this.isQuotaExceeded && !this.isBudgetExceeded;
   }
 
   get isQuotaExceeded(): boolean {
@@ -45,6 +45,14 @@ export class CtxirHttpError extends Error {
     }
     const err = (this.body as Record<string, unknown>).error;
     return typeof err === "string" && err.toLowerCase().includes("quota");
+  }
+
+  get isBudgetExceeded(): boolean {
+    if (this.status !== 429 || typeof this.body !== "object" || this.body === null) {
+      return false;
+    }
+    const err = (this.body as Record<string, unknown>).error;
+    return typeof err === "string" && err.toLowerCase().includes("budget");
   }
 }
 
@@ -105,6 +113,9 @@ export function extractCtxirMeta(headers: Headers): CtxirResponseMeta {
   const qUsed = parseOptionalInt(headers.get("x-ctxir-tenant-tokens-used"));
   const qRem = parseOptionalInt(headers.get("x-ctxir-tenant-tokens-remaining"));
   const qLimit = parseOptionalInt(headers.get("x-ctxir-tenant-tokens-limit"));
+  const bUsed = parseOptionalFloat(headers.get("x-ctxir-tenant-budget-used-usd"));
+  const bRem = parseOptionalFloat(headers.get("x-ctxir-tenant-budget-remaining-usd"));
+  const bLimit = parseOptionalFloat(headers.get("x-ctxir-tenant-budget-limit-usd"));
 
   return {
     autoHealed: headers.get("x-ctxir-auto-healed") === "true",
@@ -120,6 +131,10 @@ export function extractCtxirMeta(headers: Headers): CtxirResponseMeta {
     tenantQuota:
       qUsed !== null && qRem !== null && qLimit !== null
         ? { used: qUsed, remaining: qRem, limit: qLimit }
+        : null,
+    tenantBudget:
+      bUsed !== null && bRem !== null && bLimit !== null
+        ? { usedUsd: bUsed, remainingUsd: bRem, limitUsd: bLimit }
         : null,
   };
 }

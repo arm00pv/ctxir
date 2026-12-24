@@ -20,6 +20,7 @@ export type {
   RecentEvent,
   RequestCallOptions,
   SdkFetchOptions,
+  TenantBudgetMeta,
   TenantGovernanceStatus,
   TenantPolicyTier,
   TenantQuotaMeta,

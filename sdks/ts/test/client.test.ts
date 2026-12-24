@@ -22,7 +22,7 @@ test("CtxirClient calls health, openapi, inspect, chatCompletions, SSE stream, a
       res.end(
         JSON.stringify({
           status: "ok",
-          version: "1.10.0",
+          version: "1.11.0",
           engine: "rust-native",
           tls_enabled: true,
           cors_enabled: true,
@@ -30,6 +30,7 @@ test("CtxirClient calls health, openapi, inspect, chatCompletions, SSE stream, a
           policy_watch_enabled: true,
           state_file_enabled: true,
           webhook_enabled: true,
+          pricing_profile: "anthropic",
           upstream: "http://127.0.0.1:11434",
           upstreams: ["http://127.0.0.1:11434"],
           replica_health: { "http://127.0.0.1:11434": true },
@@ -134,8 +135,17 @@ test("CtxirClient calls health, openapi, inspect, chatCompletions, SSE stream, a
       const parsed = JSON.parse(rawBody) as {
         stream?: boolean;
         triggerQuota?: boolean;
+        triggerBudget?: boolean;
         triggerPolicyDeny?: boolean;
       };
+      if (parsed.triggerBudget) {
+        res.writeHead(429, {
+          "Content-Type": "application/json",
+          "Retry-After": "90",
+        });
+        res.end(JSON.stringify({ error: "tenant daily USD budget exceeded" }));
+        return;
+      }
       if (parsed.triggerPolicyDeny) {
         res.writeHead(403, { "Content-Type": "application/json" });
         res.end(
@@ -170,6 +180,9 @@ test("CtxirClient calls health, openapi, inspect, chatCompletions, SSE stream, a
         "X-Ctxir-Tenant-Tokens-Used": "40",
         "X-Ctxir-Tenant-Tokens-Remaining": "960",
         "X-Ctxir-Tenant-Tokens-Limit": "1000",
+        "X-Ctxir-Tenant-Budget-Used-Usd": "0.000120",
+        "X-Ctxir-Tenant-Budget-Remaining-Usd": "4.999880",
+        "X-Ctxir-Tenant-Budget-Limit-Usd": "5.000000",
       };
       if (parsed.stream) {
         res.writeHead(200, { ...commonHeaders, "Content-Type": "text/event-stream" });
@@ -202,7 +215,8 @@ test("CtxirClient calls health, openapi, inspect, chatCompletions, SSE stream, a
     });
 
     const health = await client.health();
-    assert.equal(health.version, "1.10.0");
+    assert.equal(health.version, "1.11.0");
+    assert.equal(health.pricing_profile, "anthropic");
     assert.equal(health.cors_enabled, true);
     assert.equal(health.policy_loaded, true);
     assert.equal(health.policy_watch_enabled, true);
@@ -246,6 +260,7 @@ test("CtxirClient calls health, openapi, inspect, chatCompletions, SSE stream, a
     assert.equal(res.meta.estimatedSavingsUsd, 0.000095);
     assert.deepEqual(res.meta.rateLimit, { limit: 60, remaining: 59 });
     assert.deepEqual(res.meta.tenantQuota, { used: 40, remaining: 960, limit: 1000 });
+    assert.deepEqual(res.meta.tenantBudget, { usedUsd: 0.00012, remainingUsd: 4.99988, limitUsd: 5 });
 
     // SSE stream yields incremental chunks
     const events: string[] = [];
@@ -284,6 +299,20 @@ test("CtxirClient calls health, openapi, inspect, chatCompletions, SSE stream, a
         assert.ok(err instanceof CtxirHttpError);
         assert.equal(err.status, 403);
         assert.equal(err.isPolicyDenied, true);
+        return true;
+      },
+    );
+
+    // Typed CtxirHttpError flags daily USD budget exceeded (HTTP 429)
+    await assert.rejects(
+      () => client.chatCompletions({ triggerBudget: true }),
+      (err: unknown) => {
+        assert.ok(err instanceof CtxirHttpError);
+        assert.equal(err.status, 429);
+        assert.equal(err.isBudgetExceeded, true);
+        assert.equal(err.isQuotaExceeded, false);
+        assert.equal(err.isRateLimited, false);
+        assert.equal(err.retryAfterSeconds, 90);
         return true;
       },
     );
