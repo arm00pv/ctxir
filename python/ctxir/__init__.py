@@ -72,10 +72,13 @@ from ctxir.gate import (
 )
 from ctxir.mcp_hub import (
     McpDriftReport,
+    McpHttpProxyConfig,
+    McpHttpProxyServer,
     McpJsonRpcInterceptor,
     McpSchemaRegistry,
     McpSchemaSnapshot,
     canonicalize_mcp_tools,
+    run_mcp_stdio_proxy,
 )
 from ctxir.mesh import (
     MeshClusterRouter,
@@ -187,6 +190,8 @@ __all__ = [
     "LintFinding",
     "LintReport",
     "McpDriftReport",
+    "McpHttpProxyConfig",
+    "McpHttpProxyServer",
     "McpImportOptions",
     "McpJsonRpcInterceptor",
     "McpSchemaRegistry",
@@ -240,6 +245,7 @@ __all__ = [
     "async_fan_out_subagents",
     "build_wire_request",
     "canonicalize_mcp_tools",
+    "run_mcp_stdio_proxy",
     "check_budget",
     "check_for_update",
     "compact_frame",

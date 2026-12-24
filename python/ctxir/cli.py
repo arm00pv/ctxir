@@ -15,6 +15,8 @@ from ctxir import (
     CtxirProxyServer,
     CtxirPulseServer,
     GateThresholds,
+    McpHttpProxyConfig,
+    McpHttpProxyServer,
     McpSchemaRegistry,
     PrefixCacheSimulator,
     PricingModel,
@@ -32,6 +34,7 @@ from ctxir import (
     load_gate_suite_config,
     parse_otlp_headers,
     perform_update,
+    run_mcp_stdio_proxy,
 )
 
 
@@ -373,14 +376,35 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     p_mcp = sub.add_parser(
         "mcp",
-        help="Pin or drift-check deterministic MCP tool schemas (ctxir-mcp.lock.json)",
+        help="Pin, drift-check, or live-proxy deterministic MCP tool schemas (ctxir-mcp.lock.json)",
     )
-    p_mcp.add_argument("action", choices=["pin", "check"], help="Action: pin a schema lockfile or check for drift")
-    p_mcp.add_argument("tools_file", help="Path to MCP tools/list JSON or tool array file")
-    p_mcp.add_argument("--lock", required=True, help="Path to ctxir-mcp.lock.json lockfile")
-    p_mcp.add_argument("--name", default="default", help="MCP server name in lockfile (default: default)")
-    p_mcp.add_argument("--fail-on-drift", action="store_true", help="Exit 1 when drift is detected on check")
-    p_mcp.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+    mcp_sub = p_mcp.add_subparsers(dest="mcp_action", required=True)
+
+    p_mcp_pin = mcp_sub.add_parser("pin", help="Canonicalize and pin MCP tools into a lockfile")
+    p_mcp_pin.add_argument("tools_file", help="Path to MCP tools/list JSON or tool array file")
+    p_mcp_pin.add_argument("--lock", required=True, help="Path to ctxir-mcp.lock.json lockfile")
+    p_mcp_pin.add_argument("--name", default="default", help="MCP server name in lockfile (default: default)")
+    p_mcp_pin.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+
+    p_mcp_chk = mcp_sub.add_parser("check", help="Check an MCP tools JSON file for cache-busting drift against lockfile")
+    p_mcp_chk.add_argument("tools_file", help="Path to MCP tools/list JSON or tool array file")
+    p_mcp_chk.add_argument("--lock", required=True, help="Path to ctxir-mcp.lock.json lockfile")
+    p_mcp_chk.add_argument("--name", default="default", help="MCP server name in lockfile (default: default)")
+    p_mcp_chk.add_argument("--fail-on-drift", action="store_true", help="Exit 1 when drift is detected")
+    p_mcp_chk.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+
+    p_mcp_proxy = mcp_sub.add_parser(
+        "proxy",
+        help="Run a live canonicalizing MCP stdio or HTTP JSON-RPC proxy bridge",
+    )
+    p_mcp_proxy.add_argument("--lock", default=None, help="Optional path to ctxir-mcp.lock.json lockfile")
+    p_mcp_proxy.add_argument("--name", default="default", help="MCP server name in lockfile (default: default)")
+    p_mcp_proxy.add_argument("--strict-lock", action="store_true", help="Block drifted tools/list responses with JSON-RPC error -32001")
+    p_mcp_proxy.add_argument("--auto-pin", action="store_true", help="Automatically write lockfile on first tools/list if server is unpinned")
+    p_mcp_proxy.add_argument("--upstream", default=None, help="HTTP MCP upstream URL (runs HTTP proxy instead of stdio)")
+    p_mcp_proxy.add_argument("--host", default="127.0.0.1", help="HTTP proxy bind host (default: 127.0.0.1)")
+    p_mcp_proxy.add_argument("--port", type=int, default=8792, help="HTTP proxy bind port (default: 8792)")
+    p_mcp_proxy.add_argument("server_cmd", nargs=argparse.REMAINDER, help="Stdio MCP server command (after --)")
 
     args = parser.parse_args(argv)
 
@@ -752,10 +776,52 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "mcp":
+        if args.mcp_action == "proxy":
+            reg = (
+                McpSchemaRegistry.load_lockfile(args.lock)
+                if (args.lock and Path(args.lock).is_file())
+                else McpSchemaRegistry()
+            )
+            if args.upstream:
+                cfg = McpHttpProxyConfig(
+                    upstream_url=args.upstream,
+                    host=args.host,
+                    port=args.port,
+                    server_name=args.name,
+                    strict_lock=args.strict_lock,
+                    lockfile_path=args.lock,
+                )
+                srv = McpHttpProxyServer(cfg, registry=reg)
+                print(
+                    f"ctxir-mcp HTTP proxy listening on {srv.base_url} -> {cfg.upstream_url} "
+                    f"(server={cfg.server_name}, strict_lock={cfg.strict_lock})",
+                    flush=True,
+                )
+                try:
+                    srv.serve_forever()
+                except KeyboardInterrupt:
+                    pass
+                finally:
+                    srv.shutdown()
+                return 0
+
+            cmd = list(args.server_cmd or [])
+            if cmd and cmd[0] == "--":
+                cmd = cmd[1:]
+            if not cmd:
+                raise SystemExit("ctxir mcp proxy requires either --upstream <url> or -- <mcp-server-cmd>")
+            return run_mcp_stdio_proxy(
+                cmd,
+                registry=reg,
+                server_name=args.name,
+                strict_lock=args.strict_lock,
+                auto_pin_path=args.lock if args.auto_pin else None,
+            )
+
         raw_tools = json.loads(Path(args.tools_file).read_text(encoding="utf-8"))
         snap = canonicalize_mcp_tools(raw_tools, server_name=args.name)
         lock_path = Path(args.lock)
-        if args.action == "pin":
+        if args.mcp_action == "pin":
             reg = McpSchemaRegistry.load_lockfile(lock_path) if lock_path.exists() else McpSchemaRegistry()
             reg.pin(snap)
             reg.save_lockfile(lock_path)

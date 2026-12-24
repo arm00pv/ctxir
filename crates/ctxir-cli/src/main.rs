@@ -1,10 +1,13 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::path::Path;
 use std::process::ExitCode;
 
 use ctxir_core::{
     compare_workloads, lint_sequence, BpeTokenizer, CompileOptions, ContextFrame,
-    PrefixCacheSimulator, PricingModel, Provider, TokenizerProfile,
+    PrefixCacheSimulator, PricingModel, Provider, TokenizerProfile, ToolDef,
 };
+use serde_json::{json, Map, Value};
 
 fn usage() -> &'static str {
     "ctxir — Prefix-Cache-Safe Context IR CLI
@@ -15,6 +18,7 @@ USAGE:
   ctxir sim <trace.json> [--baseline <naive.json>] [--pricing vllm|anthropic|openai] [--capacity <tokens>] [--json]
   ctxir compile <frame.json> --provider openai|openai_responses|anthropic|gemini|bedrock_converse|vllm --model <name> [--max-tokens <n>] [--headers]
   ctxir tokens <frame.json> [--profile bytes_div4|openai_cl100k|anthropic_claude|gemini_sentencepiece|llama3_bpe] [--tiktoken <vocab.tiktoken>] [--per-block-overhead <n>] [--json]
+  ctxir mcp pin|check <tools.json> --lock <ctxir-mcp.lock.json> [--name <server>] [--fail-on-drift] [--json]
 "
 }
 
@@ -41,6 +45,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         "sim" => cmd_sim(&args[1..]),
         "compile" => cmd_compile(&args[1..]),
         "tokens" => cmd_tokens(&args[1..]),
+        "mcp" => cmd_mcp(&args[1..]),
         other => Err(format!("unknown subcommand `{other}`\n\n{}", usage())),
     }
 }
@@ -358,4 +363,344 @@ fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     args.windows(2)
         .find(|pair| pair[0] == flag)
         .map(|pair| pair[1].as_str())
+}
+
+fn canonicalize_json_value(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut sorted: BTreeMap<&str, Value> = BTreeMap::new();
+            for (k, v) in map {
+                sorted.insert(k.as_str(), canonicalize_json_value(v));
+            }
+            let mut out = Map::new();
+            for (k, v) in sorted {
+                out.insert(k.to_owned(), v);
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json_value).collect()),
+        other => other.clone(),
+    }
+}
+
+fn extract_raw_mcp_tools(raw: &Value) -> Result<&[Value], String> {
+    if let Some(arr) = raw.as_array() {
+        return Ok(arr.as_slice());
+    }
+    if let Some(obj) = raw.as_object() {
+        if let Some(arr) = obj
+            .get("result")
+            .and_then(|r| r.as_object())
+            .and_then(|r| r.get("tools"))
+            .and_then(|t| t.as_array())
+        {
+            return Ok(arr.as_slice());
+        }
+        if let Some(arr) = obj.get("tools").and_then(|t| t.as_array()) {
+            return Ok(arr.as_slice());
+        }
+    }
+    Err("expected a list of tools, {\"tools\": [...]}, or MCP JSON-RPC tools/list payload".to_owned())
+}
+
+fn canonicalize_mcp_snapshot(raw: &Value, server_name: &str) -> Result<Value, String> {
+    let entries = extract_raw_mcp_tools(raw)?;
+    let mut by_name: BTreeMap<String, (Value, ToolDef)> = BTreeMap::new();
+    for item in entries {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let (name, desc, raw_schema) = if obj.get("type").and_then(|v| v.as_str()) == Some("function")
+            && obj.get("function").is_some_and(|v| v.is_object())
+        {
+            let fn_obj = obj["function"].as_object().expect("checked object");
+            let n = fn_obj
+                .get("name")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "function tool missing string `name`".to_owned())?;
+            let d = fn_obj
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let s = fn_obj
+                .get("parameters")
+                .cloned()
+                .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+            (n.to_owned(), d.to_owned(), s)
+        } else {
+            let n = obj
+                .get("name")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "tool entry missing string `name`".to_owned())?;
+            let d = obj
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let s = obj
+                .get("inputSchema")
+                .or_else(|| obj.get("input_schema"))
+                .or_else(|| obj.get("parameters"))
+                .cloned()
+                .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+            (n.to_owned(), d.to_owned(), s)
+        };
+
+        let canon_schema = canonicalize_json_value(&raw_schema);
+        let tdef = ToolDef::new(&name, &desc, canon_schema.clone()).map_err(|e| e.to_string())?;
+        let canon_tool = canonicalize_json_value(&json!({
+            "name": name,
+            "description": desc,
+            "inputSchema": canon_schema,
+        }));
+        by_name.insert(name, (canon_tool, tdef));
+    }
+
+    let mut canon_tools: Vec<Value> = Vec::with_capacity(by_name.len());
+    let mut tool_defs: Vec<ToolDef> = Vec::with_capacity(by_name.len());
+    for (_, (ct, td)) in by_name {
+        canon_tools.push(ct);
+        tool_defs.push(td);
+    }
+
+    let fingerprint = if tool_defs.is_empty() {
+        "empty".to_owned()
+    } else {
+        let frame = ContextFrame::new()
+            .with_tool_set(format!("mcp:{server_name}"), tool_defs)
+            .map_err(|e| e.to_string())?;
+        frame
+            .stable_prefix_hash()
+            .or_else(|| frame.root_prefix_hash())
+            .unwrap_or_default()
+    };
+
+    Ok(canonicalize_json_value(&json!({
+        "server_name": server_name,
+        "fingerprint_blake3": fingerprint,
+        "tool_count": canon_tools.len(),
+        "tools": canon_tools,
+    })))
+}
+
+fn cmd_mcp(args: &[String]) -> Result<ExitCode, String> {
+    let action = args
+        .first()
+        .map(String::as_str)
+        .ok_or_else(|| "mcp requires action `pin` or `check`".to_owned())?;
+    if !matches!(action, "pin" | "check") {
+        return Err(format!("unknown mcp action `{action}`; expected `pin` or `check`"));
+    }
+    let tools_path = args
+        .get(1)
+        .ok_or_else(|| format!("mcp {action} requires <tools.json>"))?;
+    let lock_path = flag_value(args, "--lock")
+        .ok_or_else(|| format!("mcp {action} requires --lock <ctxir-mcp.lock.json>"))?;
+    let server_name = flag_value(args, "--name").unwrap_or("default");
+    let fail_on_drift = args.iter().any(|a| a == "--fail-on-drift");
+    let as_json = args.iter().any(|a| a == "--json");
+
+    let raw_str =
+        fs::read_to_string(tools_path).map_err(|e| format!("failed to read `{tools_path}`: {e}"))?;
+    let raw_val: Value =
+        serde_json::from_str(&raw_str).map_err(|e| format!("invalid JSON in `{tools_path}`: {e}"))?;
+    let snap = canonicalize_mcp_snapshot(&raw_val, server_name)?;
+
+    if action == "pin" {
+        let mut servers: BTreeMap<String, Value> = BTreeMap::new();
+        if Path::new(lock_path).is_file() {
+            let existing = fs::read_to_string(lock_path)
+                .map_err(|e| format!("failed to read `{lock_path}`: {e}"))?;
+            let parsed: Value = serde_json::from_str(&existing)
+                .map_err(|e| format!("invalid lockfile JSON in `{lock_path}`: {e}"))?;
+            if let Some(map) = parsed.get("servers").and_then(|v| v.as_object()) {
+                for (k, v) in map {
+                    servers.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        servers.insert(server_name.to_owned(), snap.clone());
+        let mut srv_map = Map::new();
+        for (k, v) in servers {
+            srv_map.insert(k, v);
+        }
+        let lock_obj = canonicalize_json_value(&json!({
+            "schema_version": 1,
+            "servers": Value::Object(srv_map),
+        }));
+        if let Some(parent) = Path::new(lock_path).parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| format!("failed to create dir: {e}"))?;
+            }
+        }
+        let serialized = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&lock_obj).map_err(|e| e.to_string())?
+        );
+        fs::write(lock_path, serialized)
+            .map_err(|e| format!("failed to write `{lock_path}`: {e}"))?;
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&snap).map_err(|e| e.to_string())?
+            );
+        } else {
+            let fp = snap["fingerprint_blake3"].as_str().unwrap_or("");
+            let short_fp = &fp[..fp.len().min(16)];
+            println!(
+                "Pinned MCP server `{server_name}` ({} tools, blake3={short_fp}) -> {lock_path}",
+                snap["tool_count"].as_u64().unwrap_or(0)
+            );
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let lock_raw =
+        fs::read_to_string(lock_path).map_err(|e| format!("failed to read `{lock_path}`: {e}"))?;
+    let lock_val: Value = serde_json::from_str(&lock_raw)
+        .map_err(|e| format!("invalid lockfile JSON in `{lock_path}`: {e}"))?;
+    let pinned_opt = lock_val
+        .get("servers")
+        .and_then(|v| v.as_object())
+        .and_then(|m| m.get(server_name));
+
+    let cand_fp = snap["fingerprint_blake3"].as_str().unwrap_or("").to_owned();
+    let cand_tools = snap["tools"].as_array().cloned().unwrap_or_default();
+
+    let (pinned_fp, added, removed, modified, drifted) = match pinned_opt {
+        None => {
+            let added_names: Vec<String> = cand_tools
+                .iter()
+                .filter_map(|t| t.get("name").and_then(|v| v.as_str()).map(str::to_owned))
+                .collect();
+            (String::new(), added_names, Vec::new(), Vec::new(), true)
+        }
+        Some(pinned) => {
+            let p_fp = pinned
+                .get("fingerprint_blake3")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            let mut p_map: BTreeMap<String, String> = BTreeMap::new();
+            if let Some(arr) = pinned.get("tools").and_then(|v| v.as_array()) {
+                for t in arr {
+                    if let Some(n) = t.get("name").and_then(|v| v.as_str()) {
+                        let canon = serde_json::to_string(&canonicalize_json_value(t))
+                            .unwrap_or_default();
+                        p_map.insert(n.to_owned(), canon);
+                    }
+                }
+            }
+            let mut c_map: BTreeMap<String, String> = BTreeMap::new();
+            for t in &cand_tools {
+                if let Some(n) = t.get("name").and_then(|v| v.as_str()) {
+                    let canon =
+                        serde_json::to_string(&canonicalize_json_value(t)).unwrap_or_default();
+                    c_map.insert(n.to_owned(), canon);
+                }
+            }
+            let p_keys: BTreeSet<&String> = p_map.keys().collect();
+            let c_keys: BTreeSet<&String> = c_map.keys().collect();
+            let added: Vec<String> = c_keys.difference(&p_keys).map(|s| (*s).clone()).collect();
+            let removed: Vec<String> = p_keys.difference(&c_keys).map(|s| (*s).clone()).collect();
+            let modified: Vec<String> = p_keys
+                .intersection(&c_keys)
+                .filter(|k| p_map[**k] != c_map[**k])
+                .map(|s| (*s).clone())
+                .collect();
+            let is_drifted =
+                !added.is_empty() || !removed.is_empty() || !modified.is_empty() || p_fp != cand_fp;
+            (p_fp, added, removed, modified, is_drifted)
+        }
+    };
+
+    let report = canonicalize_json_value(&json!({
+        "server_name": server_name,
+        "drifted": drifted,
+        "cache_busting": drifted,
+        "pinned_fingerprint": pinned_fp,
+        "candidate_fingerprint": cand_fp,
+        "added_tools": added,
+        "removed_tools": removed,
+        "modified_tools": modified,
+    }));
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+    } else {
+        let status = if drifted { "DRIFT" } else { "CLEAN" };
+        println!(
+            "ctxir-mcp {status} (`{server_name}`): added={}, removed={}, modified={}",
+            added.len(),
+            removed.len(),
+            modified.len()
+        );
+    }
+
+    if fail_on_drift && drifted {
+        Ok(ExitCode::from(1))
+    } else {
+        Ok(ExitCode::SUCCESS)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_canonicalize_produces_identical_blake3_across_shuffled_schemas() {
+        let left = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "tools": [
+                    {
+                        "name": "z_tool",
+                        "description": "Z",
+                        "inputSchema": {
+                            "properties": {"b": {"type": "integer"}, "a": {"type": "string"}},
+                            "type": "object"
+                        }
+                    },
+                    {
+                        "name": "a_tool",
+                        "description": "A",
+                        "inputSchema": {"type": "object", "properties": {}}
+                    }
+                ]
+            }
+        });
+        let right = json!({
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "a_tool",
+                        "description": "A",
+                        "parameters": {"properties": {}, "type": "object"}
+                    }
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "z_tool",
+                        "description": "Z",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"a": {"type": "string"}, "b": {"type": "integer"}}
+                        }
+                    }
+                }
+            ]
+        });
+
+        let s1 = canonicalize_mcp_snapshot(&left, "demo").unwrap();
+        let s2 = canonicalize_mcp_snapshot(&right, "demo").unwrap();
+        assert_eq!(s1["fingerprint_blake3"], s2["fingerprint_blake3"]);
+        assert_eq!(s1["tools"], s2["tools"]);
+        assert_eq!(s1["tool_count"], 2);
+    }
 }

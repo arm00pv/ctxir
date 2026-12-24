@@ -11,6 +11,7 @@ adopt `ctxir` without rewriting prompt assembly:
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence
@@ -107,11 +108,12 @@ def messages_to_frame(
     extracted_volatile: list[str] = []
 
     if tools:
-        tool_defs: list[ToolDef] = [
-            t if isinstance(t, ToolDef) else _normalize_tool_dict(t) for t in tools
-        ]
-        if tool_defs:
-            frame = frame.with_tool_set("adapted-tools", tool_defs)
+        deduped_tools: dict[str, ToolDef] = {}
+        for t in tools:
+            td = t if isinstance(t, ToolDef) else _normalize_tool_dict(t)
+            deduped_tools[td.name] = td
+        if deduped_tools:
+            frame = frame.with_tool_set("adapted-tools", list(deduped_tools.values()))
 
     seen_non_system = False
     sys_idx = 0
@@ -139,10 +141,15 @@ def messages_to_frame(
             valid_role = role if role in ("system", "user", "assistant", "tool") else "user"
             tool_call_id = msg.get("tool_call_id") or msg.get("tool_use_id")
             name = msg.get("name")
+            turn_text = text
+            raw_tcs = msg.get("tool_calls")
+            if isinstance(raw_tcs, list) and raw_tcs:
+                tc_json = json.dumps(raw_tcs, sort_keys=True, separators=(",", ":"))
+                turn_text = f"{turn_text}\n{tc_json}" if turn_text else tc_json
             frame = frame.with_turn(
                 f"turn-{turn_idx}",
                 valid_role,  # type: ignore[arg-type]
-                text,
+                turn_text,
                 tool_call_id=str(tool_call_id) if tool_call_id else None,
                 name=str(name) if name else None,
             )

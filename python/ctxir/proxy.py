@@ -66,6 +66,7 @@ _HOP_BY_HOP_HEADERS: frozenset[str] = frozenset(
         "host",
         "content-length",
         "accept-encoding",
+        "expect",
         "x-ctxir-api-key",
     }
 )
@@ -1041,11 +1042,123 @@ def _detect_route_protocol(path: str) -> str | None:
     clean = path.split("?", 1)[0].rstrip("/")
     if clean.endswith("/chat/completions"):
         return "openai"
+    if clean.endswith("/api/chat"):
+        return "ollama"
     if clean.endswith("/responses"):
         return "openai_responses"
     if clean.endswith("/messages"):
         return "anthropic"
     return None
+
+
+def _canonicalize_json_keys(val: Any) -> Any:
+    if isinstance(val, dict):
+        return {str(k): _canonicalize_json_keys(val[k]) for k in sorted(val.keys(), key=str)}
+    if isinstance(val, list):
+        return [_canonicalize_json_keys(item) for item in val]
+    return val
+
+
+def _canonicalize_raw_tools_preserving_fields(raw_tools: list[Any]) -> list[Any]:
+    by_name: dict[str, Any] = {}
+    unnamed: list[Any] = []
+    for raw in raw_tools:
+        if not isinstance(raw, dict):
+            unnamed.append(raw)
+            continue
+        if raw.get("type") == "function" and isinstance(raw.get("function"), dict):
+            cloned = dict(raw)
+            fn_clone = dict(raw["function"])
+            name = str(fn_clone.get("name") or "")
+            if "parameters" in fn_clone:
+                fn_clone["parameters"] = _canonicalize_json_keys(fn_clone["parameters"])
+            cloned["function"] = fn_clone
+            if name:
+                by_name[name] = cloned
+            else:
+                unnamed.append(cloned)
+        else:
+            cloned = dict(raw)
+            name = str(cloned.get("name") or "")
+            for key in ("input_schema", "inputSchema", "parameters"):
+                if key in cloned:
+                    cloned[key] = _canonicalize_json_keys(cloned[key])
+            if name:
+                by_name[name] = cloned
+            else:
+                unnamed.append(cloned)
+    return [by_name[k] for k in sorted(by_name.keys())] + unnamed
+
+
+def _heal_chat_messages_losslessly(raw_msgs: list[Any], extract_volatile: bool) -> list[Any]:
+    from ctxir.adapters import _split_volatile_lines
+
+    healed: list[Any] = []
+    extracted: list[str] = []
+    seen_non_system = False
+
+    for msg in raw_msgs:
+        if not isinstance(msg, dict):
+            healed.append(msg)
+            continue
+        role = str(msg.get("role", "user")).lower()
+        if role in ("system", "developer") and not seen_non_system:
+            if extract_volatile and isinstance(msg.get("content"), str):
+                clean, vol = _split_volatile_lines(msg["content"])
+                if vol:
+                    extracted.extend(vol)
+                    if clean or len(msg) > 2:
+                        cloned = dict(msg)
+                        cloned["content"] = clean
+                        healed.append(cloned)
+                    continue
+            healed.append(msg)
+        else:
+            seen_non_system = True
+            # Preserve non-system turns 100% verbatim (tool_calls, reasoning_content, thinking, images, content arrays).
+            healed.append(msg)
+
+    if extracted:
+        healed.append(
+            {
+                "role": "user",
+                "content": f"[ephemeral id=auto-extracted-ephemeral]\n" + "\n".join(extracted),
+            }
+        )
+    return healed
+
+
+def _read_inbound_body(rfile: Any, headers: Any, max_body_bytes: int) -> bytes:
+    """Read an HTTP request body supporting both Content-Length and Transfer-Encoding: chunked."""
+    te = str(headers.get("Transfer-Encoding") or "").lower()
+    if "chunked" in te:
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            size_line = rfile.readline()
+            if not size_line:
+                break
+            hex_part = size_line.decode("latin-1").strip().split(";", 1)[0]
+            chunk_size = int(hex_part or "0", 16)
+            if chunk_size == 0:
+                # Consume trailing CRLF / trailer headers
+                while True:
+                    trailer = rfile.readline()
+                    if not trailer or trailer in (b"\r\n", b"\n"):
+                        break
+                break
+            if total + chunk_size > max_body_bytes:
+                raise OverflowError("chunked body exceeds max_body_bytes limit")
+            data = rfile.read(chunk_size)
+            chunks.append(data)
+            total += len(data)
+            rfile.readline()
+        return b"".join(chunks)
+
+    content_length = int(headers.get("Content-Length") or "0")
+    if content_length > max_body_bytes:
+        raise OverflowError("request body exceeds max_body_bytes limit")
+    return rfile.read(content_length) if content_length > 0 else b""
 
 
 def heal_proxy_payload(
@@ -1068,7 +1181,7 @@ def heal_proxy_payload(
     tools = body.get("tools")
     temperature = body.get("temperature")
 
-    if protocol == "openai":
+    if protocol in ("openai", "ollama"):
         raw_msgs = body.get("messages")
         if not isinstance(raw_msgs, list):
             return body, {}, None
@@ -1078,17 +1191,20 @@ def heal_proxy_payload(
             norm_msgs,
             tools=tools if isinstance(tools, list) else None,
             model=model,
-            provider="openai",
+            provider="openai" if protocol == "openai" else "vllm",
             max_tokens=max_tokens if isinstance(max_tokens, int) else None,
             temperature=temperature if isinstance(temperature, (int, float)) else None,
         )
         compiled_payload = audit.compiled.payload
         out = dict(body)
-        out["messages"] = compiled_payload["messages"]
-        if "tools" in compiled_payload:
-            out["tools"] = compiled_payload["tools"]
+        out["messages"] = _heal_chat_messages_losslessly(
+            raw_msgs, config.extract_volatile_ephemerals
+        )
+        if isinstance(tools, list) and tools:
+            out["tools"] = _canonicalize_raw_tools_preserving_fields(tools)
         if (
-            config.forward_prompt_cache_key
+            protocol == "openai"
+            and config.forward_prompt_cache_key
             and "prompt_cache_key" in compiled_payload
             and "prompt_cache_key" not in out
         ):
@@ -1140,11 +1256,23 @@ def heal_proxy_payload(
     )
     compiled_payload = audit.compiled.payload
     out = dict(body)
-    out["messages"] = compiled_payload["messages"]
+    has_structured_blocks = any(
+        isinstance(m, dict) and isinstance(m.get("content"), list) for m in raw_msgs
+    )
+    if not has_structured_blocks:
+        out["messages"] = compiled_payload["messages"]
+    elif audit.extracted_volatile_lines:
+        out["messages"] = list(raw_msgs) + [
+            {
+                "role": "user",
+                "content": "[ephemeral id=auto-extracted-ephemeral]\n"
+                + "\n".join(audit.extracted_volatile_lines),
+            }
+        ]
     if "system" in compiled_payload:
         out["system"] = compiled_payload["system"]
-    if "tools" in compiled_payload:
-        out["tools"] = compiled_payload["tools"]
+    if isinstance(tools, list) and tools:
+        out["tools"] = _canonicalize_raw_tools_preserving_fields(tools)
     return out, dict(audit.compiled.headers), audit
 
 
@@ -1768,13 +1896,16 @@ def _build_handler_class(
                 self.wfile.write(raw)
                 return
 
-            content_length = int(self.headers.get("Content-Length") or "0")
-            if content_length > config.max_body_bytes:
+            try:
+                raw_body = _read_inbound_body(self.rfile, self.headers, config.max_body_bytes)
+            except OverflowError as exc:
                 metrics.record_error()
-                self._send_json(413, {"error": "request body exceeds max_body_bytes limit"})
+                self._send_json(413, {"error": str(exc)})
                 return
-
-            raw_body = self.rfile.read(content_length) if content_length > 0 else b""
+            except ValueError as exc:
+                metrics.record_error()
+                self._send_json(400, {"error": f"invalid request body framing: {exc}"})
+                return
 
             if config.proxy_api_key and not _verify_proxy_auth(config.proxy_api_key, self.headers):
                 metrics.record_unauthorized()
@@ -2197,7 +2328,13 @@ def _build_handler_class(
                                 )
                         status = upstream.status
                         upstream_ct = upstream.headers.get("Content-Type", "application/json")
-                        streaming_resp = is_stream or ("text/event-stream" in upstream_ct.lower())
+                        ct_low = upstream_ct.lower()
+                        streaming_resp = (
+                            is_stream
+                            or ("text/event-stream" in ct_low)
+                            or ("application/x-ndjson" in ct_low)
+                            or ("application/ndjson" in ct_low)
+                        )
 
                         if streaming_resp:
                             self.send_response(status)

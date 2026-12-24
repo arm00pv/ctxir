@@ -27,9 +27,11 @@ async function refreshAll() {
     const [health, metrics] = await Promise.all([fetchJson("/health"), fetchJson("/metrics")]);
     pill.textContent = `Online v${health.version || "?"} (${health.pricing_profile || "vllm"})`;
     pill.className = "pill ok";
-    const hitPct = ((metrics.overall_hit_ratio ?? metrics.avg_prefix_hit_ratio ?? 0) * 100).toFixed(1);
+    const hitPct = (
+      (metrics.avg_simulated_cache_hit_ratio ?? metrics.overall_hit_ratio ?? metrics.avg_prefix_hit_ratio ?? 0) * 100
+    ).toFixed(1);
     $("kpi-hit").textContent = `${hitPct}%`;
-    $("kpi-reqs").textContent = String(metrics.total_requests ?? 0);
+    $("kpi-reqs").textContent = String(metrics.requests_total ?? metrics.total_requests ?? 0);
     $("kpi-cost").textContent = `$${Number(metrics.total_estimated_cost_usd_today ?? 0).toFixed(4)}`;
     $("kpi-saved").textContent = `$${Number(metrics.total_estimated_savings_usd_today ?? 0).toFixed(4)}`;
 
@@ -80,11 +82,11 @@ $("inspect-btn").addEventListener("click", async () => {
     let payload;
     try {
       const parsed = JSON.parse(raw);
-      payload = parsed.messages ? { path: "/v1/chat/completions", payload: parsed } : parsed;
+      payload = parsed.messages ? { path: "/v1/chat/completions", body: parsed } : parsed;
     } catch (_e) {
       payload = {
         path: "/v1/chat/completions",
-        payload: { model: "gpt-4o", messages: [{ role: "system", content: raw }, { role: "user", content: "Inspect" }] },
+        body: { model: "gpt-4o", messages: [{ role: "system", content: raw }, { role: "user", content: "Inspect" }] },
       };
     }
     const out = await fetchJson("/ui/inspect", {

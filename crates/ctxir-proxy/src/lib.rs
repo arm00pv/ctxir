@@ -1145,6 +1145,8 @@ pub fn detect_route_protocol(path: &str) -> Option<&'static str> {
     let clean = path.split('?').next().unwrap_or(path).trim_end_matches('/');
     if clean.ends_with("/chat/completions") {
         Some("openai")
+    } else if clean.ends_with("/api/chat") {
+        Some("ollama")
     } else if clean.ends_with("/responses") {
         Some("openai_responses")
     } else if clean.ends_with("/messages") {
@@ -1152,6 +1154,123 @@ pub fn detect_route_protocol(path: &str) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+fn canonicalize_value_keys(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut sorted: BTreeMap<&str, Value> = BTreeMap::new();
+            for (k, v) in map {
+                sorted.insert(k.as_str(), canonicalize_value_keys(v));
+            }
+            let mut out = Map::new();
+            for (k, v) in sorted {
+                out.insert(k.to_owned(), v);
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize_value_keys).collect()),
+        other => other.clone(),
+    }
+}
+
+fn canonicalize_raw_tools_preserving_fields(raw_tools: &[Value]) -> Vec<Value> {
+    let mut by_name: BTreeMap<String, Value> = BTreeMap::new();
+    let mut unnamed: Vec<Value> = Vec::new();
+    for raw in raw_tools {
+        let Some(obj) = raw.as_object() else {
+            unnamed.push(raw.clone());
+            continue;
+        };
+        if obj.get("type").and_then(|v| v.as_str()) == Some("function")
+            && obj.get("function").is_some_and(|v| v.is_object())
+        {
+            let mut tool_clone = obj.clone();
+            let mut fn_clone = obj["function"].as_object().expect("checked").clone();
+            let name = fn_clone
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            if let Some(params) = fn_clone.get("parameters") {
+                fn_clone.insert("parameters".to_owned(), canonicalize_value_keys(params));
+            }
+            tool_clone.insert("function".to_owned(), Value::Object(fn_clone));
+            if name.is_empty() {
+                unnamed.push(Value::Object(tool_clone));
+            } else {
+                by_name.insert(name, Value::Object(tool_clone));
+            }
+        } else {
+            let mut tool_clone = obj.clone();
+            let name = tool_clone
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            for key in ["input_schema", "inputSchema", "parameters"] {
+                if let Some(s) = tool_clone.get(key) {
+                    tool_clone.insert(key.to_owned(), canonicalize_value_keys(s));
+                }
+            }
+            if name.is_empty() {
+                unnamed.push(Value::Object(tool_clone));
+            } else {
+                by_name.insert(name, Value::Object(tool_clone));
+            }
+        }
+    }
+    let mut out: Vec<Value> = by_name.into_values().collect();
+    out.extend(unnamed);
+    out
+}
+
+fn heal_chat_messages_losslessly(raw_msgs: &[Value], extract_volatile: bool) -> Vec<Value> {
+    let mut healed: Vec<Value> = Vec::with_capacity(raw_msgs.len() + 1);
+    let mut extracted: Vec<String> = Vec::new();
+    let mut seen_non_system = false;
+
+    for msg in raw_msgs {
+        let Some(obj) = msg.as_object() else {
+            healed.push(msg.clone());
+            continue;
+        };
+        let role = obj
+            .get("role")
+            .and_then(|v| v.as_str())
+            .unwrap_or("user")
+            .to_ascii_lowercase();
+        let is_leading_system = (role == "system" || role == "developer") && !seen_non_system;
+        if is_leading_system {
+            if extract_volatile {
+                if let Some(content_str) = obj.get("content").and_then(|v| v.as_str()) {
+                    let (clean, vol) = split_volatile_lines(content_str);
+                    if !vol.is_empty() {
+                        extracted.extend(vol);
+                        if !clean.is_empty() || obj.len() > 2 {
+                            let mut cloned = obj.clone();
+                            cloned.insert("content".to_owned(), Value::String(clean));
+                            healed.push(Value::Object(cloned));
+                        }
+                        continue;
+                    }
+                }
+            }
+            healed.push(msg.clone());
+        } else {
+            seen_non_system = true;
+            // Preserve non-system turns 100% verbatim (tool_calls, reasoning_content, thinking, images, content arrays).
+            healed.push(msg.clone());
+        }
+    }
+
+    if !extracted.is_empty() {
+        healed.push(json!({
+            "role": "user",
+            "content": format!("[ephemeral id=auto-extracted-ephemeral]\n{}", extracted.join("\n")),
+        }));
+    }
+    healed
 }
 
 fn extract_content_text(val: &Value) -> String {
@@ -1187,7 +1306,7 @@ fn split_volatile_lines(text: &str) -> (String, Vec<String>) {
 }
 
 fn normalize_tools(raw_tools: &[Value]) -> Vec<ToolDef> {
-    let mut out = Vec::new();
+    let mut by_name: BTreeMap<String, ToolDef> = BTreeMap::new();
     for raw in raw_tools {
         let tool = if raw.get("type").and_then(|v| v.as_str()) == Some("function")
             && raw.get("function").is_some_and(|v| v.is_object())
@@ -1212,10 +1331,10 @@ fn normalize_tools(raw_tools: &[Value]) -> Vec<ToolDef> {
             ToolDef::new(name, desc, schema).ok()
         };
         if let Some(t) = tool {
-            out.push(t);
+            by_name.insert(t.name.clone(), t);
         }
     }
-    out
+    by_name.into_values().collect()
 }
 
 fn build_frame_from_messages(
@@ -1280,11 +1399,25 @@ fn build_frame_from_messages(
                 .and_then(|v| v.as_str())
                 .map(str::to_owned);
             let name = msg.get("name").and_then(|v| v.as_str()).map(str::to_owned);
+            let mut turn_text = text;
+            if let Some(tc) = msg.get("tool_calls").and_then(|v| v.as_array()) {
+                if !tc.is_empty() {
+                    let tc_json = serde_json::to_string(&canonicalize_value_keys(&Value::Array(
+                        tc.clone(),
+                    )))
+                    .unwrap_or_default();
+                    if turn_text.is_empty() {
+                        turn_text = tc_json;
+                    } else {
+                        turn_text = format!("{turn_text}\n{tc_json}");
+                    }
+                }
+            }
             frame = frame
                 .with_turn(
                     format!("turn-{turn_idx}"),
                     parsed_role,
-                    text,
+                    turn_text,
                     tool_call_id,
                     name,
                 )
@@ -1333,6 +1466,13 @@ pub fn heal_proxy_payload(
             norm_msgs.extend(arr.iter().cloned());
             let mt = obj.get("max_tokens").and_then(|v| v.as_u64()).map(|n| n as usize);
             (Provider::OpenAi, mt)
+        }
+        "ollama" => {
+            let Some(arr) = obj.get("messages").and_then(|v| v.as_array()) else {
+                return Ok(None);
+            };
+            norm_msgs.extend(arr.iter().cloned());
+            (Provider::Vllm, None)
         }
         "openai_responses" => {
             if !obj.contains_key("input") && !obj.contains_key("instructions") {
@@ -1418,14 +1558,24 @@ pub fn heal_proxy_payload(
     let mut out: Map<String, Value> = obj.clone();
 
     match protocol {
-        "openai" => {
-            if let Some(m) = compiled.payload.get("messages") {
-                out.insert("messages".to_owned(), m.clone());
+        "openai" | "ollama" => {
+            if let Some(arr) = obj.get("messages").and_then(|v| v.as_array()) {
+                let healed_msgs =
+                    heal_chat_messages_losslessly(arr, config.extract_volatile_ephemerals);
+                out.insert("messages".to_owned(), Value::Array(healed_msgs));
             }
-            if let Some(t) = compiled.payload.get("tools") {
-                out.insert("tools".to_owned(), t.clone());
+            if let Some(raw_t) = tools {
+                if !raw_t.is_empty() {
+                    out.insert(
+                        "tools".to_owned(),
+                        Value::Array(canonicalize_raw_tools_preserving_fields(raw_t)),
+                    );
+                }
             }
-            if config.forward_prompt_cache_key && !out.contains_key("prompt_cache_key") {
+            if protocol == "openai"
+                && config.forward_prompt_cache_key
+                && !out.contains_key("prompt_cache_key")
+            {
                 if let Some(k) = compiled.payload.get("prompt_cache_key") {
                     out.insert("prompt_cache_key".to_owned(), k.clone());
                 }
@@ -1448,14 +1598,37 @@ pub fn heal_proxy_payload(
             }
         }
         "anthropic" => {
-            if let Some(m) = compiled.payload.get("messages") {
-                out.insert("messages".to_owned(), m.clone());
+            let has_structured_blocks = obj
+                .get("messages")
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .any(|m| m.get("content").is_some_and(|c| c.is_array()))
+                });
+            if !has_structured_blocks {
+                if let Some(m) = compiled.payload.get("messages") {
+                    out.insert("messages".to_owned(), m.clone());
+                }
+            } else if !extracted.is_empty() {
+                if let Some(arr) = obj.get("messages").and_then(|v| v.as_array()) {
+                    let mut preserved = arr.clone();
+                    preserved.push(json!({
+                        "role": "user",
+                        "content": format!("[ephemeral id=auto-extracted-ephemeral]\n{}", extracted.join("\n")),
+                    }));
+                    out.insert("messages".to_owned(), Value::Array(preserved));
+                }
             }
             if let Some(s) = compiled.payload.get("system") {
                 out.insert("system".to_owned(), s.clone());
             }
-            if let Some(t) = compiled.payload.get("tools") {
-                out.insert("tools".to_owned(), t.clone());
+            if let Some(raw_t) = tools {
+                if !raw_t.is_empty() {
+                    out.insert(
+                        "tools".to_owned(),
+                        Value::Array(canonicalize_raw_tools_preserving_fields(raw_t)),
+                    );
+                }
             }
         }
         _ => {}
@@ -1499,6 +1672,7 @@ fn is_hop_by_hop(name: &str) -> bool {
             | "host"
             | "content-length"
             | "accept-encoding"
+            | "expect"
             | "x-ctxir-api-key"
     )
 }
@@ -2757,6 +2931,7 @@ fn read_http_request(
     let mut header_bytes = req_line.len();
     let mut content_length: usize = 0;
     let mut is_chunked = false;
+    let mut expect_continue = false;
 
     loop {
         let mut line = String::new();
@@ -2785,6 +2960,10 @@ fn read_http_request(
                 && val.to_ascii_lowercase().contains("chunked")
             {
                 is_chunked = true;
+            } else if key.eq_ignore_ascii_case("expect")
+                && val.to_ascii_lowercase().contains("100-continue")
+            {
+                expect_continue = true;
             }
             headers.push((key, val));
         }
@@ -2792,6 +2971,12 @@ fn read_http_request(
 
     if content_length > max_body_bytes {
         return Err((413, "request body exceeds max_body_bytes limit".to_owned()));
+    }
+
+    if expect_continue {
+        let mut s = stream;
+        let _ = s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        let _ = s.flush();
     }
 
     let mut body = Vec::new();
@@ -3875,10 +4060,14 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
         if let Some((k, v)) = trimmed.split_once(':') {
             let key = k.trim().to_owned();
             let val = v.trim().to_owned();
-            if key.eq_ignore_ascii_case("content-type")
-                && val.to_ascii_lowercase().contains("text/event-stream")
-            {
-                resp_is_sse = true;
+            if key.eq_ignore_ascii_case("content-type") {
+                let ct_low = val.to_ascii_lowercase();
+                if ct_low.contains("text/event-stream")
+                    || ct_low.contains("application/x-ndjson")
+                    || ct_low.contains("application/ndjson")
+                {
+                    resp_is_sse = true;
+                }
             } else if key.eq_ignore_ascii_case("transfer-encoding")
                 && val.to_ascii_lowercase().contains("chunked")
             {
