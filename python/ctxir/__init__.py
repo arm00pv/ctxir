@@ -65,6 +65,12 @@ from ctxir.gate import (
     evaluate_gate,
     load_gate_frames,
 )
+from ctxir.mesh import (
+    MeshClusterRouter,
+    MeshNode,
+    MeshRouteDecision,
+    MeshScalingAdvice,
+)
 from ctxir.integrations import (
     CtxirAgentsHook,
     CtxirAnthropicClient,
@@ -167,6 +173,10 @@ __all__ = [
     "LintFinding",
     "LintReport",
     "McpImportOptions",
+    "MeshClusterRouter",
+    "MeshNode",
+    "MeshRouteDecision",
+    "MeshScalingAdvice",
     "MiddlewareAudit",
     "MockHttpTransport",
     "ModelCandidate",

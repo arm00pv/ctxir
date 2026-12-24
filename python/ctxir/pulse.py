@@ -40,6 +40,8 @@ class PulseConfig:
     webhook_secret: str | None = None
     admin_api_key: str | None = None
     cors_allow_origin: str | None = None
+    alert_webhook_url: str | None = None
+    alert_min_hit_ratio: float | None = None
 
 
 def _extract_otlp_attr_value(val: Any) -> Any:
@@ -289,10 +291,16 @@ class PulseStore:
             self._conn.commit()
         return digest
 
-    def summary(self) -> dict[str, Any]:
+    def summary(self, *, since_hours: float | None = None) -> dict[str, Any]:
+        cutoff: float | None = None
+        if since_hours is not None and since_hours > 0:
+            cutoff = time.time() - (since_hours * 3600.0)
+        where_ts = "WHERE ts_epoch >= ?" if cutoff is not None else ""
+        ts_params: tuple[Any, ...] = (cutoff,) if cutoff is not None else ()
+
         with self._lock:
             tot = self._conn.execute(
-                """
+                f"""
                 SELECT
                     COUNT(*) AS total_events,
                     COALESCE(SUM(input_tokens), 0) AS total_input_tokens,
@@ -301,11 +309,13 @@ class PulseStore:
                     COALESCE(SUM(est_cost_usd), 0.0) AS total_cost_usd,
                     COALESCE(SUM(est_savings_usd), 0.0) AS total_savings_usd
                 FROM telemetry_events
-                """
+                {where_ts}
+                """,
+                ts_params,
             ).fetchone()
 
             tenant_rows = self._conn.execute(
-                """
+                f"""
                 SELECT
                     tenant,
                     COUNT(*) AS requests,
@@ -315,13 +325,15 @@ class PulseStore:
                     COALESCE(SUM(est_cost_usd), 0.0) AS est_cost_usd,
                     COALESCE(SUM(est_savings_usd), 0.0) AS est_savings_usd
                 FROM telemetry_events
+                {where_ts}
                 GROUP BY tenant
                 ORDER BY est_cost_usd DESC, requests DESC
-                """
+                """,
+                ts_params,
             ).fetchall()
 
             cluster_rows = self._conn.execute(
-                """
+                f"""
                 SELECT
                     cluster,
                     COUNT(*) AS requests,
@@ -329,18 +341,22 @@ class PulseStore:
                     COALESCE(SUM(est_cost_usd), 0.0) AS est_cost_usd,
                     COALESCE(SUM(est_savings_usd), 0.0) AS est_savings_usd
                 FROM telemetry_events
+                {where_ts}
                 GROUP BY cluster
                 ORDER BY requests DESC
-                """
+                """,
+                ts_params,
             ).fetchall()
 
             alert_rows = self._conn.execute(
-                """
+                f"""
                 SELECT event_type, COUNT(*) AS cnt
                 FROM governance_alerts
+                {where_ts}
                 GROUP BY event_type
                 ORDER BY cnt DESC
-                """
+                """,
+                ts_params,
             ).fetchall()
 
             rev_count = self._conn.execute("SELECT COUNT(*) FROM policy_revisions").fetchone()[0]
@@ -349,6 +365,7 @@ class PulseStore:
         total_cached = int(tot["total_cached_tokens"])
         weighted_hit = (total_cached / total_in) if total_in > 0 else float(tot["avg_hit_ratio"])
         return {
+            "since_hours": since_hours,
             "total_events": int(tot["total_events"]),
             "total_input_tokens": total_in,
             "total_cached_tokens": total_cached,
@@ -360,6 +377,52 @@ class PulseStore:
             "tenants": [dict(r) for r in tenant_rows],
             "clusters": [dict(r) for r in cluster_rows],
         }
+
+    def prometheus_metrics(self) -> str:
+        s = self.summary()
+        def _esc(val: str) -> str:
+            return val.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")
+
+        lines = [
+            "# HELP ctxir_pulse_events_total Total telemetry events ingested by ctxir-pulse.",
+            "# TYPE ctxir_pulse_events_total counter",
+            f"ctxir_pulse_events_total {s['total_events']}",
+            "# HELP ctxir_pulse_fleet_hit_ratio Weighted fleet-wide KV-cache hit ratio.",
+            "# TYPE ctxir_pulse_fleet_hit_ratio gauge",
+            f"ctxir_pulse_fleet_hit_ratio {s['fleet_hit_ratio']:.6f}",
+            "# HELP ctxir_pulse_total_cost_usd Total estimated input USD spend across fleet.",
+            "# TYPE ctxir_pulse_total_cost_usd gauge",
+            f"ctxir_pulse_total_cost_usd {s['total_est_cost_usd']:.6f}",
+            "# HELP ctxir_pulse_total_savings_usd Total estimated KV-cache USD savings across fleet.",
+            "# TYPE ctxir_pulse_total_savings_usd gauge",
+            f"ctxir_pulse_total_savings_usd {s['total_est_savings_usd']:.6f}",
+            "# HELP ctxir_pulse_policy_revisions_total Total centralized policy revisions pushed.",
+            "# TYPE ctxir_pulse_policy_revisions_total counter",
+            f"ctxir_pulse_policy_revisions_total {s['policy_revisions_pushed']}",
+            "# HELP ctxir_pulse_tenant_cost_usd Estimated input USD spend per tenant.",
+            "# TYPE ctxir_pulse_tenant_cost_usd gauge",
+        ]
+        for t in s["tenants"]:
+            lbl = _esc(str(t["tenant"]))
+            lines.append(f'ctxir_pulse_tenant_cost_usd{{tenant="{lbl}"}} {float(t["est_cost_usd"]):.6f}')
+        lines.extend(
+            [
+                "# HELP ctxir_pulse_tenant_savings_usd Estimated KV-cache USD savings per tenant.",
+                "# TYPE ctxir_pulse_tenant_savings_usd gauge",
+            ]
+        )
+        for t in s["tenants"]:
+            lbl = _esc(str(t["tenant"]))
+            lines.append(f'ctxir_pulse_tenant_savings_usd{{tenant="{lbl}"}} {float(t["est_savings_usd"]):.6f}')
+        lines.extend(
+            [
+                "# HELP ctxir_pulse_alerts_total Governance alerts recorded by event type.",
+                "# TYPE ctxir_pulse_alerts_total counter",
+            ]
+        )
+        for ev, cnt in s["alerts_by_type"].items():
+            lines.append(f'ctxir_pulse_alerts_total{{event="{_esc(ev)}"}} {cnt}')
+        return "\n".join(lines) + "\n"
 
     def list_alerts(
         self,
@@ -579,10 +642,22 @@ class CtxirPulseServer:
                     self._send_html(200, _PULSE_UI_HTML)
                     return
 
+                if route == "/metrics/prometheus":
+                    body = pulse.store.prometheus_metrics().encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
                 if route == "/api/summary":
                     if not self._check_admin_auth():
                         return
-                    self._send_json(200, pulse.store.summary())
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    since_raw = (qs.get("since_hours") or [None])[0]
+                    since_hours = float(since_raw) if since_raw is not None else None
+                    self._send_json(200, pulse.store.summary(since_hours=since_hours))
                     return
 
                 if route == "/api/alerts":
@@ -625,6 +700,12 @@ class CtxirPulseServer:
                         signature_verified=verified,
                         cluster=cluster,
                     )
+                    pulse._dispatch_outbound_alert(
+                        severity="warning" if ev_type != "policy_reloaded" else "info",
+                        event_type=ev_type,
+                        text=f"[ctxir-pulse] Governance event `{ev_type}` on cluster `{cluster}`",
+                        details=payload if isinstance(payload, dict) else {"raw": payload},
+                    )
                     self._send_json(202, {"accepted": True, "event": ev_type, "signature_verified": verified})
                     return
 
@@ -646,6 +727,20 @@ class CtxirPulseServer:
                         if isinstance(item, dict):
                             pulse.store.record_audit_event(item, cluster=cluster)
                             ingested += 1
+                            if cfg.alert_min_hit_ratio is not None:
+                                hr = float(item.get("hit_ratio") or item.get("prefix_hit_ratio") or 0.0)
+                                if hr + 1e-9 < cfg.alert_min_hit_ratio:
+                                    tenant = str(item.get("tenant") or "default")
+                                    pulse._dispatch_outbound_alert(
+                                        severity="warning",
+                                        event_type="cache_hit_degraded",
+                                        text=(
+                                            f"[ctxir-pulse] KV-cache hit ratio dropped to {hr * 100:.1f}% "
+                                            f"for tenant `{tenant}` on `{cluster}` "
+                                            f"(threshold: {cfg.alert_min_hit_ratio * 100:.1f}%)"
+                                        ),
+                                        details={"tenant": tenant, "cluster": cluster, "hit_ratio": hr},
+                                    )
                     self._send_json(202, {"accepted": True, "ingested": ingested})
                     return
 
@@ -706,6 +801,42 @@ class CtxirPulseServer:
                 self._send_json(404, {"error": "not_found"})
 
         return _Handler
+
+    def _dispatch_outbound_alert(
+        self,
+        *,
+        severity: str,
+        event_type: str,
+        text: str,
+        details: dict[str, Any],
+    ) -> None:
+        url = self.config.alert_webhook_url
+        if not url:
+            return
+        body = json.dumps(
+            {
+                "text": text,
+                "severity": severity,
+                "event": event_type,
+                "timestamp_epoch": time.time(),
+                "details": details,
+            }
+        ).encode("utf-8")
+
+        def _send() -> None:
+            req = urllib.request.Request(
+                url,
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=5):
+                    pass
+            except Exception:  # noqa: BLE001
+                pass
+
+        threading.Thread(target=_send, daemon=True).start()
 
     def start(self) -> CtxirPulseServer:
         if self._httpd is not None:

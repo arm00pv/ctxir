@@ -350,6 +350,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_pulse.add_argument("--webhook-secret", default=None, help="Optional HMAC-SHA256 secret to verify /ingest/webhook")
     p_pulse.add_argument("--admin-api-key", default=None, help="Optional X-Ctxir-Api-Key protecting /api/* and /ingest/audit")
     p_pulse.add_argument("--cors-origin", default=None, help="Optional CORS Access-Control-Allow-Origin")
+    p_pulse.add_argument("--alert-webhook-url", default=None, help="Optional outbound alert webhook URL (Slack/Discord/PagerDuty)")
+    p_pulse.add_argument("--alert-min-hit-ratio", type=float, default=None, help="Optional KV-cache hit ratio threshold below which an alert fires")
 
     args = parser.parse_args(argv)
 
@@ -665,6 +667,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             webhook_secret=args.webhook_secret,
             admin_api_key=args.admin_api_key,
             cors_allow_origin=args.cors_origin,
+            alert_webhook_url=args.alert_webhook_url,
+            alert_min_hit_ratio=args.alert_min_hit_ratio,
         )
         server = CtxirPulseServer(pulse_cfg)
         print(
