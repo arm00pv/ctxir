@@ -13,13 +13,16 @@ from ctxir import (
     CompileOptions,
     ContextFrame,
     CtxirProxyServer,
+    GateThresholds,
     PrefixCacheSimulator,
     PricingModel,
     ProxyConfig,
     TraceRecorder,
     check_for_update,
     compare_workloads,
+    evaluate_gate,
     lint_sequence,
+    load_gate_frames,
     parse_otlp_headers,
     perform_update,
 )
@@ -49,7 +52,7 @@ def _pricing_by_name(name: str) -> PricingModel:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="ctxir",
-        description="Prefix-cache-safe Context IR CLI (lint, diff, sim, compile, tokens, proxy, update)",
+        description="Prefix-cache-safe Context IR CLI (lint, diff, sim, gate, compile, tokens, proxy, update)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -286,6 +289,54 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Print the pip upgrade command without executing it",
     )
     p_upd.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+
+    p_gate = sub.add_parser(
+        "gate",
+        help="Run ctxir-gate KV-cache & USD regression checks for CI / Pull Requests",
+    )
+    p_gate.add_argument("candidate", help="Candidate trace JSON/JSONL or ContextFrame JSON path")
+    p_gate.add_argument("--baseline", default=None, help="Optional baseline trace path for cost/prefix diff")
+    p_gate.add_argument(
+        "--pricing",
+        choices=["vllm", "openai", "anthropic"],
+        default="anthropic",
+        help="Pricing profile for USD simulation (default: anthropic)",
+    )
+    p_gate.add_argument("--capacity", type=int, default=500_000, help="Simulator KV cache capacity in tokens")
+    p_gate.add_argument(
+        "--min-hit-ratio",
+        type=float,
+        default=0.0,
+        help="Minimum required KV-cache hit ratio in [0.0, 1.0] (default: 0.0)",
+    )
+    p_gate.add_argument(
+        "--max-cost-increase-pct",
+        type=float,
+        default=None,
+        help="Maximum allowed cost increase percentage vs --baseline (e.g. 10.0)",
+    )
+    p_gate.add_argument(
+        "--max-lint-errors",
+        type=int,
+        default=0,
+        help="Maximum allowed lint errors (-1 disables lint gating; default: 0)",
+    )
+    p_gate.add_argument(
+        "--auto-heal",
+        action="store_true",
+        help="Apply auto-heal volatile line extraction when loading candidate messages",
+    )
+    p_gate.add_argument(
+        "--compare-healed",
+        action="store_true",
+        help="Also simulate auto-healed candidate frames to report recoverable savings",
+    )
+    p_gate.add_argument(
+        "--markdown-out",
+        default=None,
+        help="Optional path to write a Pull Request Markdown report (e.g. report.md)",
+    )
+    p_gate.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
     args = parser.parse_args(argv)
 
@@ -555,6 +606,43 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             print(f"Updated ctxir to {chk.latest_version} successfully.")
         return 0
+
+    if args.command == "gate":
+        cand_frames = load_gate_frames(args.candidate, auto_heal=args.auto_heal)
+        base_frames = (
+            load_gate_frames(args.baseline, auto_heal=args.auto_heal) if args.baseline else None
+        )
+        healed_frames = (
+            load_gate_frames(args.candidate, auto_heal=True) if args.compare_healed else None
+        )
+        max_lint = None if args.max_lint_errors < 0 else args.max_lint_errors
+        report = evaluate_gate(
+            cand_frames,
+            baseline_frames=base_frames,
+            healed_frames=healed_frames,
+            pricing=args.pricing,
+            capacity_tokens=args.capacity,
+            thresholds=GateThresholds(
+                min_hit_ratio=args.min_hit_ratio,
+                max_cost_increase_pct=args.max_cost_increase_pct,
+                max_lint_errors=max_lint,
+            ),
+        )
+        if args.markdown_out:
+            Path(args.markdown_out).write_text(report.to_markdown(), encoding="utf-8")
+        if args.as_json:
+            print(json.dumps(report.to_dict(), indent=2))
+        else:
+            status = "PASS" if report.passed else "FAIL"
+            print(
+                f"ctxir-gate {status}: hit={report.candidate.hit_ratio * 100:.1f}%, "
+                f"cost=${report.candidate.actual_cost_usd:.6f}, "
+                f"lint_errors={report.candidate.lint_errors}, "
+                f"violations={len(report.violations)}"
+            )
+            for v in report.violations:
+                print(f"  - {v}")
+        return 0 if report.passed else 1
 
     return 1
 

@@ -1,0 +1,114 @@
+name: "ctxir-gate — KV-Cache & FinOps PR Gate"
+description: "Prevent prompt changes from silently busting LLM KV-cache prefixes or inflating inference costs on every Pull Request."
+branding:
+  icon: "shield"
+  color: "orange"
+
+inputs:
+  candidate:
+    description: "Path to candidate prompt/frame trace (JSON or JSONL)"
+    required: true
+  baseline:
+    description: "Optional path to baseline trace (JSON or JSONL) for cost and prefix diff"
+    required: false
+    default: ""
+  pricing:
+    description: "Pricing profile (vllm, openai, or anthropic)"
+    required: false
+    default: "anthropic"
+  min-hit-ratio:
+    description: "Minimum required KV-cache hit ratio between 0.0 and 1.0"
+    required: false
+    default: "0.5"
+  max-cost-increase-pct:
+    description: "Optional max allowed USD cost increase percentage vs baseline (e.g. 10)"
+    required: false
+    default: ""
+  max-lint-errors:
+    description: "Maximum allowed cache-busting lint errors (-1 disables lint gating)"
+    required: false
+    default: "0"
+  compare-healed:
+    description: "Compare candidate against ctxir auto-healed potential ('true' or 'false')"
+    required: false
+    default: "true"
+  ctxir-install-spec:
+    description: "Pip package specification for ctxir (default: ctxir)"
+    required: false
+    default: "ctxir"
+  comment-pr:
+    description: "Post Markdown summary as a Pull Request comment when running on pull_request ('true' or 'false')"
+    required: false
+    default: "true"
+
+outputs:
+  passed:
+    description: "Whether the ctxir-gate check passed ('true' or 'false')"
+    value: ${{ steps.run_gate.outputs.passed }}
+  report-path:
+    description: "Path to the generated Markdown report"
+    value: ${{ steps.run_gate.outputs.report_path }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Ensure Python is available
+      uses: actions/setup-python@v7
+      with:
+        python-version: "3.12"
+
+    - name: Install ctxir if not already present
+      shell: bash
+      run: |
+        if ! python -c "import ctxir" >/dev/null 2>&1; then
+          python -m pip install --upgrade "${{ inputs.ctxir-install-spec }}"
+        fi
+
+    - name: Run ctxir-gate evaluation
+      id: run_gate
+      shell: bash
+      run: |
+        REPORT_PATH="${RUNNER_TEMP}/ctxir-gate-report.md"
+        ARGS=(
+          "${{ inputs.candidate }}"
+          --pricing "${{ inputs.pricing }}"
+          --min-hit-ratio "${{ inputs.min-hit-ratio }}"
+          --max-lint-errors "${{ inputs.max-lint-errors }}"
+          --markdown-out "${REPORT_PATH}"
+        )
+        if [ -n "${{ inputs.baseline }}" ]; then
+          ARGS+=(--baseline "${{ inputs.baseline }}")
+        fi
+        if [ -n "${{ inputs.max-cost-increase-pct }}" ]; then
+          ARGS+=(--max-cost-increase-pct "${{ inputs.max-cost-increase-pct }}")
+        fi
+        if [ "${{ inputs.compare-healed }}" = "true" ]; then
+          ARGS+=(--compare-healed)
+        fi
+
+        set +e
+        python -m ctxir gate "${ARGS[@]}"
+        CODE=$?
+        set -e
+
+        echo "report_path=${REPORT_PATH}" >> "$GITHUB_OUTPUT"
+        if [ "$CODE" -eq 0 ]; then
+          echo "passed=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "passed=false" >> "$GITHUB_OUTPUT"
+        fi
+        if [ -f "${REPORT_PATH}" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          cat "${REPORT_PATH}" >> "$GITHUB_STEP_SUMMARY"
+        fi
+        exit "$CODE"
+
+    - name: Post Pull Request comment
+      if: always() && inputs.comment-pr == 'true' && github.event_name == 'pull_request'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        REPORT_PATH="${{ steps.run_gate.outputs.report_path }}"
+        if [ -f "${REPORT_PATH}" ]; then
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file "${REPORT_PATH}" || true
+        fi

@@ -50,6 +50,13 @@ from ctxir._core import (
     slice_for_subagent,
 )
 from ctxir.adapters import ContextMiddleware, MiddlewareAudit, messages_to_frame
+from ctxir.gate import (
+    GateMetrics,
+    GateReport,
+    GateThresholds,
+    evaluate_gate,
+    load_gate_frames,
+)
 from ctxir.integrations import (
     CtxirAgentsHook,
     CtxirAnthropicClient,
@@ -138,6 +145,9 @@ __all__ = [
     "ExecutionState",
     "ExecutionTracker",
     "FanOutReport",
+    "GateMetrics",
+    "GateReport",
+    "GateThresholds",
     "HttpTransport",
     "LintFinding",
     "LintReport",
@@ -188,6 +198,7 @@ __all__ = [
     "compact_frame",
     "compare_workloads",
     "compile_frame",
+    "evaluate_gate",
     "execute_compiled",
     "execute_compiled_stream",
     "export_mcp_tools",
@@ -196,6 +207,7 @@ __all__ = [
     "hmac_sha256_hex",
     "langchain_messages_to_dicts",
     "lint_sequence",
+    "load_gate_frames",
     "messages_to_frame",
     "parse_mcp_tools",
     "parse_otlp_headers",

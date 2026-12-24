@@ -97,4 +97,4 @@ def test_license_crates_metadata_and_multiregistry_release_gates() -> None:
 
     arch = (root / "docs" / "ECOSYSTEM_ARCHITECTURE.md").read_text(encoding="utf-8")
     assert "```mermaid" in arch
-    assert "ctxir-evals" in arch and "ctxir-agents" in arch and "ctxir Flame" in arch
+    assert "ctxir-gate" in arch and "ctxir-flow" in arch and "ctxir-pulse" in arch
