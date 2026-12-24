@@ -19,7 +19,7 @@ from ctxir import CtxirProxyServer, ProxyConfig
 def test_python_proxy_model_pricing_overrides_and_sanitized_audit_log(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert ctxir.__version__ == "1.12.0"
+    assert ctxir.__version__ >= "1.12.0"
 
     class _StubUpstream(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"

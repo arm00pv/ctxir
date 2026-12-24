@@ -2,6 +2,20 @@
 
 All notable changes to `ctxir` are documented in this file.
 
+## [1.13.0] - 2026-12-24
+
+Developer Product Suite Launch: VS Code / Cursor extension (`ctxir-vscode`), Layer 2 PR regression gate (`ctxir-gate` CLI + reusable GitHub Action), Layer 2 prefix-native multi-agent orchestrator (`ctxir-flow`), Apache-2.0 licenses, `SHA256SUMS.txt` release manifests, and pre-wired multi-registry publishing automation (PyPI, npm, crates.io, VS Code Marketplace, Open VSX).
+
+### Added
+- **Phase 34 — VS Code / Cursor Extension (`extensions/vscode`, `ctxir-vscode`) & Multi-Registry Distribution**:
+  - Zero-runtime-dependency extension (`9.99 KB` `.vsix`) with live KV-cache status bar gauge, Telemetry & FinOps + Tenant Governance sidebar views, OS Keychain (`context.secrets`) API key storage, one-click selection/file `POST /ui/inspect` auto-heal Markdown report, policy hot-reload, and local proxy launcher.
+  - Added root and package Apache-2.0 `LICENSE` files, `crates.io` dependency version pins, `docs/PUBLISHING.md`, `SHA256SUMS.txt` generation, and opt-in `ENABLE_*_PUBLISH` CI release jobs in `.github/workflows/release.yml`.
+- **Phase 35 — `ctxir-gate` (KV-Cache & FinOps PR Regression Gate)**:
+  - Added `ctxir.gate` (`load_gate_frames`, `evaluate_gate`, `GateThresholds`, `GateReport`), `ctxir gate` CLI subcommand (`--baseline`, `--min-hit-ratio`, `--max-cost-increase-pct`, `--max-lint-errors`, `--compare-healed`, `--markdown-out`), and reusable composite GitHub Action `actions/ctxir-gate/action.yml` posting PR comments and `$GITHUB_STEP_SUMMARY` reports.
+  - Added trademark-safe product ecosystem blueprint & viability study (`docs/ECOSYSTEM_ARCHITECTURE.md`) and gitignored `/internal/` for private founder playbooks.
+- **Phase 36 — `ctxir-flow` (Prefix-Native Multi-Agent Workflow Orchestrator)**:
+  - Added `ctxir.flow` (`PrefixFlow`, `FlowAgent`, `FlowState`, `FlowStepRecord`, `FlowRunResult`) orchestrating sequential, conditionally branching, and tool-using specialist agents over a shared immutable root `ContextFrame` via `slice_for_subagent`, preserving 100% of the root prefix across handoffs, enforcing `max_steps` / `max_cost_usd`, and composing directly with `evaluate_gate(result.frames)`.
+
 ## [1.12.0] - 2026-12-23
 
 Multi-model FinOps accuracy & compliance auditing: per-model custom USD pricing overrides (`model_pricing` in `--policy-file`, hot-reloadable) and sanitized JSONL governance audit logging (`--audit-log` / `CTXIR_AUDIT_LOG`) across Rust `ctxir-proxy`, Python `ctxir proxy`, Helm chart, OpenAPI 3.1, and `@ctxir/sdk`.

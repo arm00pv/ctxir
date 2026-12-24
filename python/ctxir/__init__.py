@@ -50,6 +50,13 @@ from ctxir._core import (
     slice_for_subagent,
 )
 from ctxir.adapters import ContextMiddleware, MiddlewareAudit, messages_to_frame
+from ctxir.flow import (
+    FlowAgent,
+    FlowRunResult,
+    FlowState,
+    FlowStepRecord,
+    PrefixFlow,
+)
 from ctxir.gate import (
     GateMetrics,
     GateReport,
@@ -145,6 +152,10 @@ __all__ = [
     "ExecutionState",
     "ExecutionTracker",
     "FanOutReport",
+    "FlowAgent",
+    "FlowRunResult",
+    "FlowState",
+    "FlowStepRecord",
     "GateMetrics",
     "GateReport",
     "GateThresholds",
@@ -159,6 +170,7 @@ __all__ = [
     "PolicyConfig",
     "PrefixCacheSimulator",
     "PrefixEntry",
+    "PrefixFlow",
     "PrefixMatch",
     "PricingModel",
     "Provenance",
@@ -223,4 +235,4 @@ __all__ = [
     "wrap_openai_client",
 ]
 
-__version__ = "1.12.0"
+__version__ = "1.13.0"
