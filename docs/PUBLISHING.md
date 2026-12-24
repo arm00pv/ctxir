@@ -1,6 +1,18 @@
 # Publishing & Distribution Guide for `ctxir`
 
-This guide covers the exact registration steps to publish `ctxir` across every major developer registry, IDE marketplace, and OS package manager — leveraging the automated artifacts already built on every `v*` Git tag (`sdist`, `cp310-abi3` wheels, standalone Rust `ctxir`/`ctxir-proxy` archives, GHCR Docker image, and GHCR OCI Helm chart).
+This guide covers the exact registration steps to publish `ctxir` across every major developer registry, IDE marketplace, and OS package manager — leveraging the automated artifacts built on every `v*` Git tag (`sdist`, `cp310-abi3` wheels, standalone Rust `ctxir`/`ctxir-proxy` archives, `.vsix` extension package, `SHA256SUMS.txt`, GHCR Docker image, and GHCR OCI Helm chart).
+
+### Pre-Wired GitHub Actions Release Switches (`v*` Tags)
+
+| Target | Repo Variable (`Actions → Variables`) | Required Secret / Auth | Workflow |
+| --- | --- | --- | --- |
+| **GitHub Release** (wheels, binaries, `.vsix`, `SHA256SUMS.txt`) | Always ON | `GITHUB_TOKEN` (automatic) | `.github/workflows/release.yml` |
+| **GHCR Docker + Helm OCI** | `ENABLE_GHCR_PUBLISH=true` (enabled) | `GITHUB_TOKEN` (automatic) | `.github/workflows/publish-ghcr.yml` |
+| **PyPI** (`ctxir`) | `ENABLE_PYPI_PUBLISH=true` | OIDC Trusted Publisher (env `pypi`) | `.github/workflows/release.yml` |
+| **npm** (`@ctxir/sdk`) | `ENABLE_NPM_PUBLISH=true` | `NPM_TOKEN` (+ OIDC `--provenance`) | `.github/workflows/release.yml` |
+| **crates.io** (`ctxir-core`, `ctxir-cli`, `ctxir-proxy`) | `ENABLE_CRATES_PUBLISH=true` | `CARGO_REGISTRY_TOKEN` | `.github/workflows/release.yml` |
+| **VS Code Marketplace** (`ctxir-vscode`) | `ENABLE_VSCE_PUBLISH=true` | `VSCE_PAT` | `.github/workflows/release.yml` |
+| **Open VSX** (Cursor / Windsurf / VSCodium) | `ENABLE_OVSX_PUBLISH=true` | `OVSX_PAT` | `.github/workflows/release.yml` |
 
 ---
 

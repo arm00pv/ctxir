@@ -71,3 +71,30 @@ console.log("VSCODE_E2E_OK");
             check=True,
         )
         assert "VSCODE_E2E_OK" in proc.stdout
+
+
+def test_license_crates_metadata_and_multiregistry_release_gates() -> None:
+    root = Path(__file__).resolve().parents[2]
+    for rel in ("LICENSE", "extensions/vscode/LICENSE", "sdks/ts/LICENSE"):
+        text = (root / rel).read_text(encoding="utf-8")
+        assert "Apache License" in text and "Version 2.0" in text
+
+    for crate in ("ctxir-cli", "ctxir-proxy"):
+        cargo = (root / "crates" / crate / "Cargo.toml").read_text(encoding="utf-8")
+        assert 'ctxir-core = { version = "' in cargo, f"{crate} must specify ctxir-core version for crates.io"
+
+    release_wf = (root / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    for needle in (
+        "build_vscode:",
+        "SHA256SUMS.txt",
+        "ENABLE_PYPI_PUBLISH",
+        "ENABLE_NPM_PUBLISH",
+        "ENABLE_CRATES_PUBLISH",
+        "ENABLE_VSCE_PUBLISH",
+        "ENABLE_OVSX_PUBLISH",
+    ):
+        assert needle in release_wf
+
+    arch = (root / "docs" / "ECOSYSTEM_ARCHITECTURE.md").read_text(encoding="utf-8")
+    assert "```mermaid" in arch
+    assert "ctxir-evals" in arch and "ctxir-agents" in arch and "ctxir Flame" in arch

@@ -80,8 +80,29 @@ jobs:
           name: binaries-${{ matrix.os }}
           path: dist/*
 
+  build_vscode:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+      - name: Build, test, and package VS Code / Cursor extension (.vsix)
+        working-directory: extensions/vscode
+        run: |
+          npm install --no-audit --no-fund
+          npm run build
+          npm test
+          npm run package
+          ls -la *.vsix
+      - name: Upload VSIX artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: vscode-extension
+          path: extensions/vscode/*.vsix
+
   publish_release:
-    needs: [build_wheels, sdist, build_binaries]
+    needs: [build_wheels, sdist, build_binaries, build_vscode]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -91,10 +112,11 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Publish GitHub Release with wheels, sdist, and native binaries
+      - name: Generate SHA256SUMS.txt and publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          (cd dist && sha256sum * > SHA256SUMS.txt)
           ls -la dist/
           if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
             gh release upload "${GITHUB_REF_NAME}" dist/* --clobber
@@ -122,3 +144,65 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist/
+
+  publish_npm:
+    needs: [publish_release]
+    if: startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_NPM_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+      - name: Build, test, and publish @ctxir/sdk to npm
+        working-directory: sdks/ts
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          npx -y typescript@5.7 tsc -p tsconfig.json
+          npm test
+          npm publish --access public --provenance
+
+  publish_crates:
+    needs: [publish_release]
+    if: startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_CRATES_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Publish ctxir-core, ctxir-cli, and ctxir-proxy to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          cargo publish -p ctxir-core
+          sleep 30
+          cargo publish -p ctxir-cli
+          cargo publish -p ctxir-proxy
+
+  publish_vscode:
+    needs: [build_vscode, publish_release]
+    if: startsWith(github.ref, 'refs/tags/v') && (vars.ENABLE_VSCE_PUBLISH == 'true' || vars.ENABLE_OVSX_PUBLISH == 'true')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+      - name: Download VSIX artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: vscode-extension
+          path: dist
+      - name: Publish to VS Code Marketplace
+        if: vars.ENABLE_VSCE_PUBLISH == 'true'
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: npx -y @vscode/vsce publish --packagePath dist/*.vsix
+      - name: Publish to Open VSX (Cursor / Windsurf / VSCodium)
+        if: vars.ENABLE_OVSX_PUBLISH == 'true'
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        run: npx -y ovsx publish dist/*.vsix
