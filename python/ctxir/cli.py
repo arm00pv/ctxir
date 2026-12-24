@@ -224,6 +224,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Optional JSON file path to persist rolling UTC-day per-tenant token usage across restarts (env: CTXIR_STATE_FILE)",
     )
     p_proxy.add_argument(
+        "--audit-log",
+        default=None,
+        help="Optional JSONL file path for sanitized governance audit logs (env: CTXIR_AUDIT_LOG)",
+    )
+    p_proxy.add_argument(
         "--webhook-url",
         default=None,
         help="Optional HTTP(S) webhook URL for non-blocking governance events (env: CTXIR_WEBHOOK_URL)",
@@ -492,6 +497,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             policy_file=args.policy_file,
             policy_watch_interval_s=args.policy_watch_interval,
             state_file=args.state_file,
+            audit_log_path=args.audit_log,
             webhook_url=args.webhook_url,
             webhook_secret=args.webhook_secret,
             trace_recorder=recorder,

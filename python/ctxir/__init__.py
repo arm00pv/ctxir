@@ -68,6 +68,7 @@ from ctxir.orchestrator import (
 )
 from ctxir.proxy import (
     CtxirProxyServer,
+    ModelPricingOverride,
     PolicyConfig,
     ProxyConfig,
     ProxyMetrics,
@@ -144,6 +145,7 @@ __all__ = [
     "MiddlewareAudit",
     "MockHttpTransport",
     "ModelCandidate",
+    "ModelPricingOverride",
     "PolicyConfig",
     "PrefixCacheSimulator",
     "PrefixEntry",
@@ -209,4 +211,4 @@ __all__ = [
     "wrap_openai_client",
 ]
 
-__version__ = "1.11.0"
+__version__ = "1.12.0"

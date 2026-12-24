@@ -9,8 +9,9 @@
 //! `/health`, `/metrics`, and `/metrics/prometheus`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{File, OpenOptions};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -85,6 +86,8 @@ pub struct ProxyConfig {
     pub policy_watch_interval_ms: u64,
     /// Optional JSON file path to persist rolling UTC-day per-tenant token usage across restarts.
     pub state_file: Option<String>,
+    /// Optional JSONL file path for sanitized governance audit logs (never logs prompt text or secrets).
+    pub audit_log_path: Option<String>,
     /// Optional HTTP(S) webhook URL for non-blocking signed governance events (`quota_exceeded`, `rate_limited`, `policy_denied`, `replica_failover`, `policy_reloaded`).
     pub webhook_url: Option<String>,
     /// Optional HMAC-SHA256 signing secret for `X-Ctxir-Signature-256: sha256=<hex>` webhook headers (never logged or exposed).
@@ -121,6 +124,7 @@ impl Default for ProxyConfig {
             policy_file: None,
             policy_watch_interval_ms: 0,
             state_file: None,
+            audit_log_path: None,
             webhook_url: None,
             webhook_secret: None,
         }
@@ -189,11 +193,39 @@ impl ResolvedTenantPolicy {
     }
 }
 
-/// JSON-backed multi-tenant policy configuration (`default` + per-tenant overrides).
+/// Per-model custom USD input token pricing rates (per 1M tokens) configured in `--policy-file`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModelPricingOverride {
+    pub input_per_million_usd: f64,
+    pub cached_input_per_million_usd: f64,
+    pub cache_write_per_million_usd: f64,
+}
+
+impl ModelPricingOverride {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "input_per_million_usd": self.input_per_million_usd,
+            "cached_input_per_million_usd": self.cached_input_per_million_usd,
+            "cache_write_per_million_usd": self.cache_write_per_million_usd,
+        })
+    }
+
+    /// Compute `(actual_cost_usd, saved_usd)` for a request with `cached_tokens` & `prefill_tokens`.
+    pub fn compute_cost_and_savings(&self, cached_tokens: usize, prefill_tokens: usize) -> (f64, f64) {
+        let total = cached_tokens + prefill_tokens;
+        let uncached = (total as f64 / 1_000_000.0) * self.input_per_million_usd;
+        let actual = (cached_tokens as f64 / 1_000_000.0) * self.cached_input_per_million_usd
+            + (prefill_tokens as f64 / 1_000_000.0) * self.cache_write_per_million_usd;
+        (actual, (uncached - actual).max(0.0))
+    }
+}
+
+/// JSON-backed multi-tenant policy configuration (`default` + per-tenant overrides + optional `model_pricing`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PolicyConfig {
     pub default: TenantPolicy,
     pub tenants: BTreeMap<String, TenantPolicy>,
+    pub model_pricing: BTreeMap<String, ModelPricingOverride>,
 }
 
 impl PolicyConfig {
@@ -258,6 +290,59 @@ impl PolicyConfig {
         Ok(tier)
     }
 
+    fn parse_model_pricing(val: &Value, ctx: &str) -> Result<ModelPricingOverride, String> {
+        let Some(obj) = val.as_object() else {
+            return Err(format!("policy `{ctx}` must be a JSON object"));
+        };
+        let Some(input) = obj.get("input_per_million_usd").and_then(|v| v.as_f64()) else {
+            return Err(format!(
+                "policy `{ctx}.input_per_million_usd` must be a non-negative number"
+            ));
+        };
+        if !input.is_finite() || input < 0.0 {
+            return Err(format!(
+                "policy `{ctx}.input_per_million_usd` must be a finite non-negative number"
+            ));
+        }
+        let cached = match obj.get("cached_input_per_million_usd") {
+            Some(v) => {
+                let Some(f) = v.as_f64() else {
+                    return Err(format!(
+                        "policy `{ctx}.cached_input_per_million_usd` must be a non-negative number"
+                    ));
+                };
+                if !f.is_finite() || f < 0.0 {
+                    return Err(format!(
+                        "policy `{ctx}.cached_input_per_million_usd` must be a finite non-negative number"
+                    ));
+                }
+                f
+            }
+            None => input * 0.1,
+        };
+        let write = match obj.get("cache_write_per_million_usd") {
+            Some(v) => {
+                let Some(f) = v.as_f64() else {
+                    return Err(format!(
+                        "policy `{ctx}.cache_write_per_million_usd` must be a non-negative number"
+                    ));
+                };
+                if !f.is_finite() || f < 0.0 {
+                    return Err(format!(
+                        "policy `{ctx}.cache_write_per_million_usd` must be a finite non-negative number"
+                    ));
+                }
+                f
+            }
+            None => input,
+        };
+        Ok(ModelPricingOverride {
+            input_per_million_usd: input,
+            cached_input_per_million_usd: cached,
+            cache_write_per_million_usd: write,
+        })
+    }
+
     pub fn from_json_str(raw: &str) -> Result<Self, String> {
         let root: Value =
             serde_json::from_str(raw).map_err(|e| format!("invalid policy JSON: {e}"))?;
@@ -278,7 +363,48 @@ impl PolicyConfig {
                 tenants.insert(tenant_id.clone(), tier);
             }
         }
-        Ok(Self { default, tenants })
+        let mut model_pricing = BTreeMap::new();
+        if let Some(mp_val) = obj.get("model_pricing") {
+            let Some(mp_obj) = mp_val.as_object() else {
+                return Err(
+                    "policy `model_pricing` must be a JSON object mapping model patterns to pricing rates"
+                        .to_owned(),
+                );
+            };
+            for (pat, rate_val) in mp_obj {
+                let trimmed = pat.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let rate = Self::parse_model_pricing(rate_val, &format!("model_pricing.{trimmed}"))?;
+                model_pricing.insert(trimmed.to_owned(), rate);
+            }
+        }
+        Ok(Self {
+            default,
+            tenants,
+            model_pricing,
+        })
+    }
+
+    /// Resolve a per-model pricing override (exact match first, then longest trailing-`*` prefix wildcard).
+    pub fn resolve_model_pricing(&self, model: &str) -> Option<ModelPricingOverride> {
+        if let Some(exact) = self.model_pricing.get(model) {
+            return Some(*exact);
+        }
+        let mut best: Option<(usize, ModelPricingOverride)> = None;
+        for (pat, rate) in &self.model_pricing {
+            if pat == "*" {
+                if best.is_none() {
+                    best = Some((0, *rate));
+                }
+            } else if let Some(prefix) = pat.strip_suffix('*') {
+                if model.starts_with(prefix) && best.is_none_or(|(len, _)| prefix.len() > len) {
+                    best = Some((prefix.len(), *rate));
+                }
+            }
+        }
+        best.map(|(_, r)| r)
     }
 
     pub fn from_json_file(path: &str) -> Result<Self, String> {
@@ -617,6 +743,12 @@ impl ProxyConfig {
                 cfg.state_file = Some(trimmed.to_owned());
             }
         }
+        if let Ok(v) = std::env::var("CTXIR_AUDIT_LOG") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                cfg.audit_log_path = Some(trimmed.to_owned());
+            }
+        }
         if let Ok(v) = std::env::var("CTXIR_WEBHOOK_URL") {
             let trimmed = v.trim();
             if !trimmed.is_empty() {
@@ -652,6 +784,7 @@ pub struct ProxyMetrics {
     pub otlp_export_errors: u64,
     pub webhooks_delivered: u64,
     pub webhook_errors: u64,
+    pub audit_events_written: u64,
     sim_hit_sum: f64,
     sim_hit_count: u64,
     unique_prefixes: HashSet<String>,
@@ -767,6 +900,10 @@ impl ProxyMetrics {
         self.webhook_errors += 1;
     }
 
+    pub fn record_audit_event(&mut self) {
+        self.audit_events_written += 1;
+    }
+
     pub fn set_tenant_tokens_today(&mut self, tenant: &str, used: u64) {
         if self.tenant_tokens_today.len() >= 4096 && !self.tenant_tokens_today.contains_key(tenant) {
             return;
@@ -839,6 +976,7 @@ impl ProxyMetrics {
             "otlp_export_errors": self.otlp_export_errors,
             "webhooks_delivered": self.webhooks_delivered,
             "webhook_errors": self.webhook_errors,
+            "audit_events_written": self.audit_events_written,
             "avg_simulated_cache_hit_ratio": self.avg_sim_hit_ratio(),
             "unique_stable_prefixes": self.unique_prefixes.len(),
             "requests_by_protocol": self.protocol_counts,
@@ -907,6 +1045,9 @@ impl ProxyMetrics {
             "# HELP ctxir_proxy_webhook_errors_total Failed governance webhook delivery attempts.".to_owned(),
             "# TYPE ctxir_proxy_webhook_errors_total counter".to_owned(),
             format!("ctxir_proxy_webhook_errors_total {}", self.webhook_errors),
+            "# HELP ctxir_proxy_audit_events_written_total Sanitized governance events appended to the configured JSONL audit log.".to_owned(),
+            "# TYPE ctxir_proxy_audit_events_written_total counter".to_owned(),
+            format!("ctxir_proxy_audit_events_written_total {}", self.audit_events_written),
             "# HELP ctxir_proxy_avg_simulated_cache_hit_ratio Rolling average simulated KV-cache prefix hit ratio (0.0-1.0).".to_owned(),
             "# TYPE ctxir_proxy_avg_simulated_cache_hit_ratio gauge".to_owned(),
             format!("ctxir_proxy_avg_simulated_cache_hit_ratio {}", self.avg_sim_hit_ratio()),
@@ -987,6 +1128,8 @@ pub struct HealOutcome {
     pub protocol: &'static str,
     pub model: String,
     pub input_tokens: usize,
+    pub cached_tokens: usize,
+    pub prefill_tokens: usize,
     pub body: Value,
     pub extra_upstream_headers: Vec<(String, String)>,
     pub extracted_volatile_lines: Vec<String>,
@@ -1328,6 +1471,8 @@ pub fn heal_proxy_payload(
         protocol,
         model,
         input_tokens: frame.estimated_tokens(),
+        cached_tokens: sim_res.cached_tokens,
+        prefill_tokens: sim_res.prefill_tokens,
         body: Value::Object(out),
         extra_upstream_headers,
         extracted_volatile_lines: extracted,
@@ -2238,6 +2383,7 @@ struct SharedState {
     otlp_tx: Option<SyncSender<Option<OtlpSpanRecord>>>,
     webhook_enabled: bool,
     webhook_tx: Option<SyncSender<Option<WebhookEventRecord>>>,
+    audit_log: Option<Mutex<BufWriter<File>>>,
     next_span_id: AtomicU64,
     policy: RwLock<Option<PolicyConfig>>,
     rate_limiter: Mutex<TenantRateLimiter>,
@@ -2254,6 +2400,56 @@ impl SharedState {
             .read()
             .map(|g| g.is_some())
             .unwrap_or(false)
+    }
+
+    fn resolve_model_cost(
+        &self,
+        model: &str,
+        cached_tokens: usize,
+        prefill_tokens: usize,
+        default_cost: f64,
+        default_savings: f64,
+    ) -> (f64, f64) {
+        if let Ok(guard) = self.policy.read() {
+            if let Some(ref p) = *guard {
+                if let Some(override_rate) = p.resolve_model_pricing(model) {
+                    return override_rate.compute_cost_and_savings(cached_tokens, prefill_tokens);
+                }
+            }
+        }
+        (default_cost, default_savings)
+    }
+
+    fn write_audit(&self, event: &str, details: Value) {
+        let Some(ref log_mutex) = self.audit_log else {
+            return;
+        };
+        let ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let mut obj = Map::new();
+        obj.insert("timestamp_unix_ms".to_owned(), Value::from(ts_ms));
+        obj.insert("event".to_owned(), Value::from(event));
+        obj.insert(
+            "service".to_owned(),
+            Value::from(self.config.otlp_service_name.as_str()),
+        );
+        obj.insert("version".to_owned(), Value::from(env!("CARGO_PKG_VERSION")));
+        if let Value::Object(dmap) = details {
+            for (k, v) in dmap {
+                obj.insert(k, v);
+            }
+        }
+        if let Ok(line) = serde_json::to_string(&Value::Object(obj)) {
+            if let Ok(mut w) = log_mutex.lock() {
+                if writeln!(w, "{line}").is_ok() && w.flush().is_ok() {
+                    if let Ok(mut m) = self.metrics.lock() {
+                        m.record_audit_event();
+                    }
+                }
+            }
+        }
     }
 
     fn resolve_policy(&self, tenant: &str) -> ResolvedTenantPolicy {
@@ -2283,19 +2479,39 @@ impl SharedState {
             .lock()
             .map(|m| (m.policy_reloads, m.policy_reload_errors))
             .unwrap_or((0, 0));
-        let (policy_loaded, default_json, tenants_json) = if let Ok(guard) = self.policy.read() {
-            if let Some(ref p) = *guard {
-                let mut tmap = Map::new();
-                for (tid, tier) in &p.tenants {
-                    tmap.insert(tid.clone(), tier.to_json());
+        let (policy_loaded, default_json, tenants_json, model_pricing_json) =
+            if let Ok(guard) = self.policy.read() {
+                if let Some(ref p) = *guard {
+                    let mut tmap = Map::new();
+                    for (tid, tier) in &p.tenants {
+                        tmap.insert(tid.clone(), tier.to_json());
+                    }
+                    let mut mp_map = Map::new();
+                    for (pat, rate) in &p.model_pricing {
+                        mp_map.insert(pat.clone(), rate.to_json());
+                    }
+                    (
+                        true,
+                        p.default.to_json(),
+                        Value::Object(tmap),
+                        Value::Object(mp_map),
+                    )
+                } else {
+                    (
+                        false,
+                        Value::Null,
+                        Value::Object(Map::new()),
+                        Value::Object(Map::new()),
+                    )
                 }
-                (true, p.default.to_json(), Value::Object(tmap))
             } else {
-                (false, Value::Null, Value::Object(Map::new()))
-            }
-        } else {
-            (false, Value::Null, Value::Object(Map::new()))
-        };
+                (
+                    false,
+                    Value::Null,
+                    Value::Object(Map::new()),
+                    Value::Object(Map::new()),
+                )
+            };
         json!({
             "policy_loaded": policy_loaded,
             "policy_watch_enabled": self.config.policy_file.is_some() && self.config.policy_watch_interval_ms > 0,
@@ -2310,6 +2526,7 @@ impl SharedState {
             },
             "default": default_json,
             "tenants": tenants_json,
+            "model_pricing": model_pricing_json,
         })
     }
 
@@ -2408,6 +2625,14 @@ impl SharedState {
             .map(|mut m| m.record_policy_reloaded())
             .unwrap_or(1);
         self.emit_webhook(
+            "policy_reloaded",
+            json!({
+                "source": source,
+                "tenants_count": tenants_count,
+                "reload_count": reload_count,
+            }),
+        );
+        self.write_audit(
             "policy_reloaded",
             json!({
                 "source": source,
@@ -2953,6 +3178,7 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
             "policy_loaded": state.has_policy(),
             "policy_watch_enabled": state.config.policy_file.is_some() && state.config.policy_watch_interval_ms > 0,
             "state_file_enabled": state.config.state_file.is_some(),
+            "audit_log_enabled": state.audit_log.is_some(),
             "webhook_enabled": state.webhook_enabled,
             "pricing_profile": state.pricing_profile,
             "rate_limit_rpm": state.config.rate_limit_rpm,
@@ -3016,6 +3242,14 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
             if let Ok(mut m) = state.metrics.lock() {
                 m.record_unauthorized();
             }
+            state.write_audit(
+                "unauthorized",
+                json!({
+                    "method": method,
+                    "path": clean_path,
+                    "http_status": 401,
+                }),
+            );
             let mut auth_hdrs = cors_headers_for(cors_origin, false);
             auth_hdrs.push((
                 "WWW-Authenticate".to_owned(),
@@ -3034,6 +3268,18 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
         }
     }
 
+    struct HealedMeta {
+        protocol: &'static str,
+        model: String,
+        extracted_count: usize,
+        sim_hit_ratio: f64,
+        stable_prefix_hash: Option<String>,
+        input_tokens: usize,
+        cached_tokens: usize,
+        estimated_cost_usd: f64,
+        estimated_savings_usd: f64,
+    }
+
     let mut forward_headers: Vec<(String, String)> = headers
         .into_iter()
         .filter(|(k, _)| !is_hop_by_hop(k))
@@ -3043,7 +3289,7 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
     let mut outgoing_body = raw_body;
     let mut ctxir_resp_headers: Vec<(String, String)> = cors_headers_for(cors_origin, false);
     let mut is_stream = false;
-    let mut healed_meta: Option<(&'static str, String, usize, f64, Option<String>)> = None;
+    let mut healed_meta: Option<HealedMeta> = None;
     let mut affinity_key: Option<String> = None;
 
     // Optional per-tenant token-bucket rate limiting on LLM API routes (never blocks /health or /metrics).
@@ -3070,6 +3316,17 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
                     json!({
                         "tenant": tenant_key,
                         "path": clean_path,
+                        "rpm_limit": resolved_policy.rpm,
+                        "retry_after_seconds": retry_after,
+                    }),
+                );
+                state.write_audit(
+                    "rate_limited",
+                    json!({
+                        "tenant": tenant_key,
+                        "method": method,
+                        "path": clean_path,
+                        "http_status": 429,
                         "rpm_limit": resolved_policy.rpm,
                         "retry_after_seconds": retry_after,
                     }),
@@ -3150,6 +3407,16 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
                             "allowed_models": resolved_policy.allowed_models,
                         }),
                     );
+                    state.write_audit(
+                        "policy_denied",
+                        json!({
+                            "tenant": tenant_key,
+                            "method": method,
+                            "path": clean_path,
+                            "model": outcome.model,
+                            "http_status": 403,
+                        }),
+                    );
                     let deny_hdrs = cors_headers_for(cors_origin, false);
                     let err_json = json!({
                         "error": "model not allowed for tenant policy",
@@ -3169,14 +3436,23 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
                     return;
                 }
 
+                // Apply optional per-model custom pricing override from `--policy-file` (hot-reloadable!).
+                let (eff_cost_usd, eff_savings_usd) = state.resolve_model_cost(
+                    &outcome.model,
+                    outcome.cached_tokens,
+                    outcome.prefill_tokens,
+                    outcome.estimated_cost_usd,
+                    outcome.estimated_savings_usd,
+                );
+
                 // Atomic pre-upstream per-tenant rolling UTC-day token quota, USD budget cap, and cost/savings attribution.
                 let usage_res = state.daily_quota.lock().map(|mut q| {
                     q.try_consume_usage(
                         &tenant_key,
                         outcome.input_tokens as u64,
                         resolved_policy.daily_tokens,
-                        outcome.estimated_cost_usd,
-                        outcome.estimated_savings_usd,
+                        eff_cost_usd,
+                        eff_savings_usd,
                         resolved_policy.daily_budget_usd,
                     )
                 });
@@ -3240,6 +3516,19 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
                                 "retry_after_seconds": retry_after,
                             }),
                         );
+                        state.write_audit(
+                            "quota_exceeded",
+                            json!({
+                                "tenant": tenant_key,
+                                "method": method,
+                                "path": clean_path,
+                                "model": outcome.model,
+                                "http_status": 429,
+                                "tokens_used": used,
+                                "tokens_requested": outcome.input_tokens,
+                                "tokens_limit": resolved_policy.daily_tokens,
+                            }),
+                        );
                         let mut q_hdrs = cors_headers_for(cors_origin, false);
                         q_hdrs.push(("Retry-After".to_owned(), retry_after.to_string()));
                         q_hdrs.push(("X-Ctxir-Tenant-Tokens-Used".to_owned(), used.to_string()));
@@ -3284,9 +3573,22 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
                                 "path": clean_path,
                                 "model": outcome.model,
                                 "cost_used_usd": spent_usd,
-                                "cost_requested_usd": round_usd(outcome.estimated_cost_usd),
+                                "cost_requested_usd": round_usd(eff_cost_usd),
                                 "budget_limit_usd": resolved_policy.daily_budget_usd,
                                 "retry_after_seconds": retry_after,
+                            }),
+                        );
+                        state.write_audit(
+                            "budget_exceeded",
+                            json!({
+                                "tenant": tenant_key,
+                                "method": method,
+                                "path": clean_path,
+                                "model": outcome.model,
+                                "http_status": 429,
+                                "cost_used_usd": spent_usd,
+                                "cost_requested_usd": round_usd(eff_cost_usd),
+                                "budget_limit_usd": resolved_policy.daily_budget_usd,
                             }),
                         );
                         let mut b_hdrs = cors_headers_for(cors_origin, false);
@@ -3307,7 +3609,7 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
                             "error": "tenant daily USD budget exceeded",
                             "tenant": tenant_key,
                             "cost_used_usd": spent_usd,
-                            "cost_requested_usd": round_usd(outcome.estimated_cost_usd),
+                            "cost_requested_usd": round_usd(eff_cost_usd),
                             "budget_limit_usd": resolved_policy.daily_budget_usd,
                             "retry_after_seconds": retry_after,
                         })
@@ -3326,11 +3628,11 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
                 }
                 ctxir_resp_headers.push((
                     "X-Ctxir-Est-Cost-Usd".to_owned(),
-                    format!("{:.6}", outcome.estimated_cost_usd),
+                    format!("{eff_cost_usd:.6}"),
                 ));
                 ctxir_resp_headers.push((
                     "X-Ctxir-Est-Savings-Usd".to_owned(),
-                    format!("{:.6}", outcome.estimated_savings_usd),
+                    format!("{eff_savings_usd:.6}"),
                 ));
                 outgoing_body = serde_json::to_vec(&outcome.body).unwrap_or_default();
                 if !forward_headers
@@ -3372,13 +3674,17 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
                     format!("{:.4}", outcome.simulated_cache_hit_ratio),
                 ));
                 affinity_key = outcome.affinity_key;
-                healed_meta = Some((
-                    outcome.protocol,
-                    outcome.model,
-                    outcome.extracted_volatile_count,
-                    outcome.simulated_cache_hit_ratio,
-                    outcome.stable_prefix_hash,
-                ));
+                healed_meta = Some(HealedMeta {
+                    protocol: outcome.protocol,
+                    model: outcome.model,
+                    extracted_count: outcome.extracted_volatile_count,
+                    sim_hit_ratio: outcome.simulated_cache_hit_ratio,
+                    stable_prefix_hash: outcome.stable_prefix_hash,
+                    input_tokens: outcome.input_tokens,
+                    cached_tokens: outcome.cached_tokens,
+                    estimated_cost_usd: eff_cost_usd,
+                    estimated_savings_usd: eff_savings_usd,
+                });
             }
             Ok(None) => {
                 if let Ok(mut m) = state.metrics.lock() {
@@ -3491,15 +3797,15 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
         "X-Ctxir-Target-Replica".to_owned(),
         chosen_replica.raw_url.clone(),
     ));
-    if let Some((proto, ref _model, extracted_cnt, sim_hit, ref sp_hash)) = healed_meta {
+    if let Some(ref hm) = healed_meta {
         if let Ok(mut m) = state.metrics.lock() {
             m.record_healed(
-                proto,
+                hm.protocol,
                 &path,
                 &chosen_replica.raw_url,
-                extracted_cnt,
-                sim_hit,
-                sp_hash.clone(),
+                hm.extracted_count,
+                hm.sim_hit_ratio,
+                hm.stable_prefix_hash.clone(),
             );
         }
     }
@@ -3637,30 +3943,47 @@ fn handle_connection(mut client: TcpStream, state: Arc<SharedState>) {
         let _ = client.flush();
     }
 
-    if let (Some(tx), Some((proto, model, extracted_cnt, sim_hit, sp_hash))) =
-        (&state.otlp_tx, healed_meta)
-    {
+    if let Some(hm) = healed_meta {
         let http_status = status_line
             .split_whitespace()
             .nth(1)
             .and_then(|s| s.parse::<u16>().ok())
             .unwrap_or(200);
-        let span_id_num = state.next_span_id.fetch_add(1, Ordering::Relaxed);
-        let _ = tx.try_send(Some(OtlpSpanRecord {
-            span_id_num,
-            start_ns: req_start_ns,
-            end_ns: unix_time_nanos(),
-            protocol: proto,
-            model,
-            route: clean_path.to_owned(),
-            replica: chosen_replica.raw_url.clone(),
-            auto_healed: extracted_cnt > 0,
-            extracted_count: extracted_cnt,
-            sim_cache_hit_ratio: sim_hit,
-            stable_prefix_hash: sp_hash,
-            affinity_key,
-            http_status,
-        }));
+        state.write_audit(
+            "allowed",
+            json!({
+                "tenant": tenant_key,
+                "method": method,
+                "path": clean_path,
+                "protocol": hm.protocol,
+                "model": hm.model,
+                "http_status": http_status,
+                "input_tokens": hm.input_tokens,
+                "cached_tokens": hm.cached_tokens,
+                "estimated_cost_usd": round_usd(hm.estimated_cost_usd),
+                "estimated_savings_usd": round_usd(hm.estimated_savings_usd),
+                "auto_healed": hm.extracted_count > 0,
+                "target_replica": chosen_replica.raw_url,
+            }),
+        );
+        if let Some(ref tx) = state.otlp_tx {
+            let span_id_num = state.next_span_id.fetch_add(1, Ordering::Relaxed);
+            let _ = tx.try_send(Some(OtlpSpanRecord {
+                span_id_num,
+                start_ns: req_start_ns,
+                end_ns: unix_time_nanos(),
+                protocol: hm.protocol,
+                model: hm.model,
+                route: clean_path.to_owned(),
+                replica: chosen_replica.raw_url.clone(),
+                auto_healed: hm.extracted_count > 0,
+                extracted_count: hm.extracted_count,
+                sim_cache_hit_ratio: hm.sim_hit_ratio,
+                stable_prefix_hash: hm.stable_prefix_hash,
+                affinity_key,
+                http_status,
+            }));
+        }
     }
 }
 
@@ -3798,6 +4121,24 @@ impl ProxyServer {
         let probe_interval_ms = config.health_check_interval_ms;
         let policy_watch_interval_ms = config.policy_watch_interval_ms;
         let policy_watch_path = config.policy_file.clone();
+        let audit_log = match config.audit_log_path.as_deref() {
+            Some(path) if !path.trim().is_empty() => {
+                let p = Path::new(path);
+                if let Some(parent) = p.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("failed to create audit log directory: {e}"))?;
+                    }
+                }
+                let file = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(p)
+                    .map_err(|e| format!("failed to open audit log `{path}`: {e}"))?;
+                Some(Mutex::new(BufWriter::new(file)))
+            }
+            _ => None,
+        };
         let state = Arc::new(SharedState {
             config,
             pricing_profile,
@@ -3807,6 +4148,7 @@ impl ProxyServer {
             otlp_tx,
             webhook_enabled,
             webhook_tx,
+            audit_log,
             next_span_id: AtomicU64::new(1),
             policy: RwLock::new(policy),
             rate_limiter,
@@ -5610,5 +5952,107 @@ mod tests {
 
         server.shutdown();
         let _ = std::fs::remove_file(&policy_path);
+    }
+
+    #[test]
+    fn rust_proxy_applies_model_pricing_overrides_and_writes_sanitized_audit_log() {
+        let (up_addr, _seen) = start_stub_upstream();
+        let uniq = unix_time_nanos();
+        let policy_path = std::env::temp_dir().join(format!("ctxir_mp_policy_{uniq}.json"));
+        let audit_path = std::env::temp_dir().join(format!("ctxir_audit_{uniq}.jsonl"));
+        std::fs::write(
+            &policy_path,
+            json!({
+                "model_pricing": {
+                    "gpt-4o-mini": { "input_per_million_usd": 0.15, "cached_input_per_million_usd": 0.015 },
+                    "claude-opus-*": { "input_per_million_usd": 15.0, "cached_input_per_million_usd": 1.5, "cache_write_per_million_usd": 18.75 }
+                },
+                "default": { "allowed_models": ["gpt-4o-mini", "claude-opus-*"] }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let cfg = ProxyConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            upstream_base_url: format!("http://{up_addr}"),
+            proxy_api_key: Some("audit-secret-33".to_owned()),
+            policy_file: Some(policy_path.to_string_lossy().into_owned()),
+            audit_log_path: Some(audit_path.to_string_lossy().into_owned()),
+            ..ProxyConfig::default()
+        };
+        let mut server = ProxyServer::start(cfg).unwrap();
+        let addr = server.addr();
+
+        let health = http_request(addr, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(health.contains("\"audit_log_enabled\":true"));
+
+        // 1. Call cheap model vs frontier wildcard model with identical prompt -> frontier costs ~100x+ more!
+        let prompt = "Super secret customer PII text that must NEVER appear in audit logs. ".repeat(10);
+        let send = |model: &str, tag: &str| {
+            let body = json!({
+                "model": model,
+                "messages": [{"role": "user", "content": format!("{tag} {prompt}")}]
+            })
+            .to_string();
+            let req = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nX-Ctxir-Api-Key: audit-secret-33\r\nX-Ctxir-Tenant: finops\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            http_request(addr, &req)
+        };
+        let r_mini = send("gpt-4o-mini", "call-mini");
+        let r_opus = send("claude-opus-4-5", "call-opus");
+        let r_denied = send("forbidden-model", "call-deny");
+        assert!(r_mini.contains("200 OK"));
+        assert!(r_opus.contains("200 OK"));
+        assert!(r_denied.contains("403 Forbidden"));
+
+        let extract_cost = |resp: &str| -> f64 {
+            resp.lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("x-ctxir-est-cost-usd:"))
+                .and_then(|l| l.split_once(':'))
+                .and_then(|(_, v)| v.trim().parse::<f64>().ok())
+                .unwrap_or(0.0)
+        };
+        let mini_cost = extract_cost(&r_mini);
+        let opus_cost = extract_cost(&r_opus);
+        assert!(mini_cost > 0.0);
+        assert!(
+            opus_cost > mini_cost * 50.0,
+            "expected opus ({opus_cost}) >> mini ({mini_cost})"
+        );
+
+        // 2. GET /admin/policy exposes model_pricing
+        let pol = http_request(
+            addr,
+            "GET /admin/policy HTTP/1.1\r\nHost: localhost\r\nX-Ctxir-Api-Key: audit-secret-33\r\n\r\n",
+        );
+        assert!(pol.contains("\"model_pricing\""));
+        assert!(pol.contains("\"claude-opus-*\""));
+
+        // 3. Verify sanitized JSONL audit log has 3 events and ZERO prompt text or API key leakage!
+        let prom = http_request(addr, "GET /metrics/prometheus HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(prom.contains("ctxir_proxy_audit_events_written_total 3"));
+
+        server.shutdown();
+
+        let audit_raw = std::fs::read_to_string(&audit_path).unwrap();
+        assert!(!audit_raw.contains("Super secret customer PII"));
+        assert!(!audit_raw.contains("audit-secret-33"));
+        let lines: Vec<Value> = audit_raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 3);
+        let evs: Vec<&str> = lines.iter().map(|v| v["event"].as_str().unwrap()).collect();
+        assert_eq!(evs, vec!["allowed", "allowed", "policy_denied"]);
+        assert_eq!(lines[1]["model"], "claude-opus-4-5");
+        assert!(lines[1]["estimated_cost_usd"].as_f64().unwrap() > mini_cost * 50.0);
+
+        let _ = std::fs::remove_file(&policy_path);
+        let _ = std::fs::remove_file(&audit_path);
     }
 }

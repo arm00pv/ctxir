@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "ctxir Prefix-Cache Reverse Proxy API",
-    "version": "1.11.0",
+    "version": "1.12.0",
     "summary": "Prefix-cache-safe LLM reverse proxy, multi-replica HRW affinity router, and multi-tenant gateway",
     "description": "Language-agnostic HTTP/HTTPS reverse proxy that automatically heals cache-busting volatile metadata out of system prompts, canonicalizes tool/MCP schemas, routes multi-turn sessions via BLAKE3 Rendezvous (HRW) hashing, enforces per-tenant policy tiers (RPM, token quotas, model allowlists), and emits HMAC-SHA256 signed governance webhooks.",
     "license": {
@@ -121,6 +121,7 @@
           "policy_loaded": { "type": "boolean" },
           "policy_watch_enabled": { "type": "boolean" },
           "state_file_enabled": { "type": "boolean" },
+          "audit_log_enabled": { "type": "boolean" },
           "webhook_enabled": { "type": "boolean" },
           "pricing_profile": { "type": "string", "enum": ["vllm", "openai", "anthropic"] },
           "rate_limit_rpm": { "type": "integer" },
@@ -166,6 +167,7 @@
           "otlp_export_errors": { "type": "integer" },
           "webhooks_delivered": { "type": "integer" },
           "webhook_errors": { "type": "integer" },
+          "audit_events_written": { "type": "integer" },
           "avg_simulated_cache_hit_ratio": { "type": "number" },
           "unique_stable_prefixes": { "type": "integer" },
           "requests_by_protocol": { "type": "object", "additionalProperties": { "type": "integer" } },
@@ -221,6 +223,15 @@
           "budget_limit_usd": { "type": "number" }
         }
       },
+      "ModelPricingOverride": {
+        "type": "object",
+        "required": ["input_per_million_usd", "cached_input_per_million_usd", "cache_write_per_million_usd"],
+        "properties": {
+          "input_per_million_usd": { "type": "number" },
+          "cached_input_per_million_usd": { "type": "number" },
+          "cache_write_per_million_usd": { "type": "number" }
+        }
+      },
       "TenantPolicyTier": {
         "type": "object",
         "properties": {
@@ -255,6 +266,10 @@
           "tenants": {
             "type": "object",
             "additionalProperties": { "$ref": "#/components/schemas/TenantPolicyTier" }
+          },
+          "model_pricing": {
+            "type": "object",
+            "additionalProperties": { "$ref": "#/components/schemas/ModelPricingOverride" }
           }
         }
       },

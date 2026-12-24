@@ -52,6 +52,7 @@ Modern inference engines save 50–90% on GPU prefill compute and API costs by r
 - **Phase 30 (Done — `v1.9.0`):** Authenticated admin governance APIs (`GET /admin/policy`, `GET /admin/tenants`), live Tenant Governance & One-Click Policy Reload panel in the built-in `/ui` Web Dashboard, OpenAPI 3.1 schemas, and typed `client.getPolicy()` / `client.getTenants()` in `@ctxir/sdk`.
 - **Phase 31 (Done — `v1.10.0`):** Per-tenant FinOps USD cost & KV-cache prefix savings attribution (`X-Ctxir-Est-Cost-Usd`, `X-Ctxir-Est-Savings-Usd`, per-tenant & total USD gauges in `/admin/tenants`, `/metrics`, Prometheus, persistent `--state-file` v2 snapshots, `/ui` Governance Panel, and `@ctxir/sdk`).
 - **Phase 32 (Done — `v1.11.0`):** Configurable provider pricing profiles (`--pricing-profile vllm|openai|anthropic` / `CTXIR_PRICING_PROFILE`) and hard per-tenant rolling UTC-day USD spend caps (`daily_budget_usd` in `--policy-file` & `--tenant-daily-budget-usd`, HTTP `429`, `"budget_exceeded"` webhooks, `X-Ctxir-Tenant-Budget-*` headers, and `CtxirHttpError.isBudgetExceeded` in `@ctxir/sdk`).
+- **Phase 33 (Done — `v1.12.0`):** Per-model custom USD pricing overrides (`model_pricing` in `--policy-file` with exact & trailing-`*` wildcard matching, live hot-reloadable) and sanitized JSONL governance audit logging (`--audit-log` / `CTXIR_AUDIT_LOG`, `ctxir_proxy_audit_events_written_total`, Helm `proxy.auditLog`).
 
 ## Quickstart
 

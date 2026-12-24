@@ -18,6 +18,7 @@ USAGE:
               [--tenant-daily-budget-usd <usd>] [--pricing-profile vllm|openai|anthropic]
               [--cors-origin <origin>] [--policy-file <json-path>]
               [--policy-watch-interval <secs>] [--state-file <json-path>]
+              [--audit-log <jsonl-path>]
               [--webhook-url <http(s)://...>] [--webhook-secret <secret>]
               [--anthropic-ttl 5m|1h] [--strict-lint] [--no-extract-volatile]
 
@@ -29,7 +30,7 @@ ENVIRONMENT VARIABLES:
   CTXIR_PROXY_API_KEY, CTXIR_TENANT_DAILY_TOKENS, CTXIR_TENANT_DAILY_BUDGET_USD,
   CTXIR_PRICING_PROFILE, CTXIR_CORS_ORIGIN,
   CTXIR_POLICY_FILE, CTXIR_POLICY_WATCH_INTERVAL_S, CTXIR_STATE_FILE,
-  CTXIR_WEBHOOK_URL, CTXIR_WEBHOOK_SECRET,
+  CTXIR_AUDIT_LOG, CTXIR_WEBHOOK_URL, CTXIR_WEBHOOK_SECRET,
   CTXIR_ANTHROPIC_TTL, CTXIR_STRICT_LINT, CTXIR_NO_EXTRACT_VOLATILE
 
 ENDPOINTS:
@@ -279,6 +280,17 @@ fn main() -> ExitCode {
                     }
                 } else {
                     eprintln!("error: --state-file requires a JSON file path");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--audit-log" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    if !v.is_empty() {
+                        cfg.audit_log_path = Some(v.clone());
+                    }
+                } else {
+                    eprintln!("error: --audit-log requires a JSONL file path");
                     return ExitCode::FAILURE;
                 }
             }

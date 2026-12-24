@@ -123,6 +123,10 @@ spec:
             - name: CTXIR_STATE_FILE
               value: "/var/lib/ctxir/{{ .Values.proxy.statePersistence.fileName | default "quota-state.json" }}"
             {{- end }}
+            {{- if .Values.proxy.auditLog.enabled }}
+            - name: CTXIR_AUDIT_LOG
+              value: "/var/lib/ctxir/{{ .Values.proxy.auditLog.fileName | default "audit.jsonl" }}"
+            {{- end }}
             {{- if .Values.proxy.webhookUrl }}
             - name: CTXIR_WEBHOOK_URL
               value: {{ .Values.proxy.webhookUrl | quote }}
@@ -154,7 +158,7 @@ spec:
             timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
           {{- $hasCa := or .Values.proxy.customCa.existingSecret .Values.proxy.customCa.existingConfigMap }}
           {{- $hasPolicy := .Values.proxy.policyConfigMap.existingConfigMap }}
-          {{- $hasState := .Values.proxy.statePersistence.enabled }}
+          {{- $hasState := or .Values.proxy.statePersistence.enabled .Values.proxy.auditLog.enabled }}
           {{- if or $hasCa $hasPolicy $hasState }}
           volumeMounts:
             {{- if $hasCa }}
@@ -175,7 +179,7 @@ spec:
           {{- end }}
       {{- $hasCaVol := or .Values.proxy.customCa.existingSecret .Values.proxy.customCa.existingConfigMap }}
       {{- $hasPolicyVol := .Values.proxy.policyConfigMap.existingConfigMap }}
-      {{- $hasStateVol := .Values.proxy.statePersistence.enabled }}
+      {{- $hasStateVol := or .Values.proxy.statePersistence.enabled .Values.proxy.auditLog.enabled }}
       {{- if or $hasCaVol $hasPolicyVol $hasStateVol }}
       volumes:
         {{- if $hasCaVol }}

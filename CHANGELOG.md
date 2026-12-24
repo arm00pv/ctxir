@@ -2,6 +2,16 @@
 
 All notable changes to `ctxir` are documented in this file.
 
+## [1.12.0] - 2026-12-23
+
+Multi-model FinOps accuracy & compliance auditing: per-model custom USD pricing overrides (`model_pricing` in `--policy-file`, hot-reloadable) and sanitized JSONL governance audit logging (`--audit-log` / `CTXIR_AUDIT_LOG`) across Rust `ctxir-proxy`, Python `ctxir proxy`, Helm chart, OpenAPI 3.1, and `@ctxir/sdk`.
+
+### Added
+- **Phase 33 — Per-Model Custom Pricing Overrides & Sanitized JSONL Audit Logging**:
+  - Added optional `model_pricing` map in `--policy-file` (`ModelPricingOverride` with `input_per_million_usd`, optional `cached_input_per_million_usd`, optional `cache_write_per_million_usd`, supporting exact names & longest trailing-`*` prefix wildcards) across Rust `ctxir-proxy` and Python `ctxir proxy`, live hot-reloadable via `POST /admin/policy/reload` and exposed in `GET /admin/policy`.
+  - Added optional sanitized JSONL compliance audit log (`--audit-log` / `CTXIR_AUDIT_LOG`) recording every governance decision (`allowed`, `policy_denied`, `quota_exceeded`, `budget_exceeded`, `rate_limited`, `unauthorized`, `policy_reloaded`) with tenant, model, token, cost/savings, and HTTP status metadata — strictly excluding prompt text, response bodies, and credentials.
+  - Exposed `audit_log_enabled` in `GET /health`, `audit_events_written` / `ctxir_proxy_audit_events_written_total` in `/metrics` & Prometheus, wired `proxy.auditLog` into `charts/ctxir-proxy` (compatible with `readOnlyRootFilesystem: true`), updated OpenAPI 3.1.0, and added `ModelPricingOverride` to `@ctxir/sdk`.
+
 ## [1.11.0] - 2026-12-23
 
 Hard FinOps spend guardrails: configurable provider pricing profiles (`--pricing-profile vllm|openai|anthropic` / `CTXIR_PRICING_PROFILE`) and atomic per-tenant rolling UTC-day USD spend caps (`daily_budget_usd` in `--policy-file` and `--tenant-daily-budget-usd` / `CTXIR_TENANT_DAILY_BUDGET_USD`) across Rust `ctxir-proxy`, Python `ctxir proxy`, Helm chart, OpenAPI 3.1, and `@ctxir/sdk`.

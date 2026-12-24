@@ -28,6 +28,7 @@ export interface HealthResponse {
   policy_loaded?: boolean;
   policy_watch_enabled?: boolean;
   state_file_enabled?: boolean;
+  audit_log_enabled?: boolean;
   webhook_enabled?: boolean;
   pricing_profile?: "vllm" | "openai" | "anthropic" | string;
   rate_limit_rpm?: number;
@@ -66,6 +67,7 @@ export interface MetricsSnapshot {
   otlp_export_errors?: number;
   webhooks_delivered?: number;
   webhook_errors?: number;
+  audit_events_written?: number;
   avg_simulated_cache_hit_ratio: number;
   unique_stable_prefixes: number;
   requests_by_protocol: Record<string, number>;
@@ -151,6 +153,12 @@ export interface PolicyReloadResponse {
   error?: string;
 }
 
+export interface ModelPricingOverride {
+  input_per_million_usd: number;
+  cached_input_per_million_usd: number;
+  cache_write_per_million_usd: number;
+}
+
 export interface TenantPolicyTier {
   rpm: number | null;
   burst: number | null;
@@ -173,6 +181,7 @@ export interface AdminPolicyResponse {
   };
   default: TenantPolicyTier | null;
   tenants: Record<string, TenantPolicyTier>;
+  model_pricing?: Record<string, ModelPricingOverride>;
 }
 
 export interface TenantGovernanceStatus {

@@ -20,7 +20,7 @@ from ctxir import CtxirProxyServer, ProxyConfig, resolve_pricing_profile
 
 
 def test_pricing_profile_resolution_and_validation() -> None:
-    assert ctxir.__version__ == "1.11.0"
+    assert ctxir.parse_version_tuple(ctxir.__version__) >= (1, 11, 0)
     name_v, pm_v = resolve_pricing_profile("vllm")
     name_o, pm_o = resolve_pricing_profile("openai")
     name_a, pm_a = resolve_pricing_profile("anthropic")

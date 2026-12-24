@@ -96,6 +96,7 @@ jobs:
             --set proxy.policyWatchIntervalSeconds=5 \
             --set proxy.statePersistence.enabled=true \
             --set proxy.statePersistence.existingClaim=ctxir-state-pvc \
+            --set proxy.auditLog.enabled=true \
             --set proxy.webhookUrl=https://hooks.example.com/ctxir \
             --set proxy.webhookSecret.existingSecret=webhook-secret \
             --set serviceMonitor.enabled=true \

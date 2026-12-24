@@ -22,13 +22,14 @@ test("CtxirClient calls health, openapi, inspect, chatCompletions, SSE stream, a
       res.end(
         JSON.stringify({
           status: "ok",
-          version: "1.11.0",
+          version: "1.12.0",
           engine: "rust-native",
           tls_enabled: true,
           cors_enabled: true,
           policy_loaded: true,
           policy_watch_enabled: true,
           state_file_enabled: true,
+          audit_log_enabled: true,
           webhook_enabled: true,
           pricing_profile: "anthropic",
           upstream: "http://127.0.0.1:11434",
@@ -61,6 +62,13 @@ test("CtxirClient calls health, openapi, inspect, chatCompletions, SSE stream, a
           global_defaults: { rpm: 0, burst: 0, daily_tokens: 0 },
           default: { rpm: 60, burst: 10, daily_tokens: 1000, allowed_models: ["gpt-4o-mini"] },
           tenants: { acme: { rpm: 600, burst: null, daily_tokens: 50000, allowed_models: [] } },
+          model_pricing: {
+            "gpt-4o-mini": {
+              input_per_million_usd: 0.15,
+              cached_input_per_million_usd: 0.015,
+              cache_write_per_million_usd: 0.15,
+            },
+          },
         }),
       );
       return;
@@ -215,8 +223,9 @@ test("CtxirClient calls health, openapi, inspect, chatCompletions, SSE stream, a
     });
 
     const health = await client.health();
-    assert.equal(health.version, "1.11.0");
+    assert.equal(health.version, "1.12.0");
     assert.equal(health.pricing_profile, "anthropic");
+    assert.equal(health.audit_log_enabled, true);
     assert.equal(health.cors_enabled, true);
     assert.equal(health.policy_loaded, true);
     assert.equal(health.policy_watch_enabled, true);
@@ -226,6 +235,7 @@ test("CtxirClient calls health, openapi, inspect, chatCompletions, SSE stream, a
     const pol = await client.getPolicy();
     assert.equal(pol.policy_loaded, true);
     assert.equal(pol.tenants.acme?.daily_tokens, 50000);
+    assert.equal(pol.model_pricing?.["gpt-4o-mini"]?.input_per_million_usd, 0.15);
 
     const tenants = await client.getTenants();
     assert.equal(tenants.tenant_count, 1);

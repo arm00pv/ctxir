@@ -14,6 +14,7 @@ export type {
   InspectResponse,
   InspectRoutePath,
   MetricsSnapshot,
+  ModelPricingOverride,
   PolicyReloadResponse,
   ProxyCallResult,
   RateLimitMeta,

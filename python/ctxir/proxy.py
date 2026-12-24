@@ -152,11 +152,37 @@ class ResolvedTenantPolicy:
 
 
 @dataclass
+class ModelPricingOverride:
+    """Per-model custom USD input token pricing rates (per 1M tokens) in `--policy-file`."""
+
+    input_per_million_usd: float
+    cached_input_per_million_usd: float
+    cache_write_per_million_usd: float
+
+    def to_dict(self) -> dict[str, float]:
+        return {
+            "input_per_million_usd": self.input_per_million_usd,
+            "cached_input_per_million_usd": self.cached_input_per_million_usd,
+            "cache_write_per_million_usd": self.cache_write_per_million_usd,
+        }
+
+    def compute_cost_and_savings(self, cached_tokens: int, prefill_tokens: int) -> tuple[float, float]:
+        total = max(0, int(cached_tokens)) + max(0, int(prefill_tokens))
+        uncached = (total / 1_000_000.0) * self.input_per_million_usd
+        actual = (
+            (max(0, int(cached_tokens)) / 1_000_000.0) * self.cached_input_per_million_usd
+            + (max(0, int(prefill_tokens)) / 1_000_000.0) * self.cache_write_per_million_usd
+        )
+        return actual, max(0.0, uncached - actual)
+
+
+@dataclass
 class PolicyConfig:
-    """JSON-backed multi-tenant policy configuration (`default` + per-tenant overrides)."""
+    """JSON-backed multi-tenant policy configuration (`default` + per-tenant overrides + `model_pricing`)."""
 
     default: TenantPolicy = field(default_factory=TenantPolicy)
     tenants: dict[str, TenantPolicy] = field(default_factory=dict)
+    model_pricing: dict[str, ModelPricingOverride] = field(default_factory=dict)
 
     @staticmethod
     def _parse_tier(raw: Any, ctx: str) -> TenantPolicy:
@@ -204,6 +230,40 @@ class PolicyConfig:
             tier.allowed_models = models
         return tier
 
+    @staticmethod
+    def _parse_model_pricing(raw: Any, ctx: str) -> ModelPricingOverride:
+        if not isinstance(raw, dict):
+            raise ValueError(f"policy `{ctx}` must be a JSON object")
+
+        def _nonneg_float(val: Any, field_name: str) -> float:
+            if (
+                isinstance(val, bool)
+                or not isinstance(val, (int, float))
+                or not math.isfinite(float(val))
+                or float(val) < 0.0
+            ):
+                raise ValueError(f"policy `{ctx}.{field_name}` must be a finite non-negative number")
+            return float(val)
+
+        if "input_per_million_usd" not in raw:
+            raise ValueError(f"policy `{ctx}.input_per_million_usd` is required")
+        inp = _nonneg_float(raw["input_per_million_usd"], "input_per_million_usd")
+        cached = (
+            _nonneg_float(raw["cached_input_per_million_usd"], "cached_input_per_million_usd")
+            if "cached_input_per_million_usd" in raw
+            else inp * 0.1
+        )
+        write = (
+            _nonneg_float(raw["cache_write_per_million_usd"], "cache_write_per_million_usd")
+            if "cache_write_per_million_usd" in raw
+            else inp
+        )
+        return ModelPricingOverride(
+            input_per_million_usd=inp,
+            cached_input_per_million_usd=cached,
+            cache_write_per_million_usd=write,
+        )
+
     @classmethod
     def from_dict(cls, data: Any) -> PolicyConfig:
         if not isinstance(data, dict):
@@ -216,7 +276,37 @@ class PolicyConfig:
                 raise ValueError("policy `tenants` must be a JSON object mapping tenant IDs to tiers")
             for tid, tval in raw_tenants.items():
                 tenants[str(tid)] = cls._parse_tier(tval, f"tenants.{tid}")
-        return cls(default=default, tenants=tenants)
+        model_pricing: dict[str, ModelPricingOverride] = {}
+        if "model_pricing" in data:
+            raw_mp = data["model_pricing"]
+            if not isinstance(raw_mp, dict):
+                raise ValueError(
+                    "policy `model_pricing` must be a JSON object mapping model patterns to rates"
+                )
+            for pat, rval in raw_mp.items():
+                trimmed = str(pat).strip()
+                if trimmed:
+                    model_pricing[trimmed] = cls._parse_model_pricing(
+                        rval, f"model_pricing.{trimmed}"
+                    )
+        return cls(default=default, tenants=tenants, model_pricing=model_pricing)
+
+    def resolve_model_pricing(self, model: str) -> ModelPricingOverride | None:
+        if model in self.model_pricing:
+            return self.model_pricing[model]
+        best_len = -1
+        best_rate: ModelPricingOverride | None = None
+        for pat, rate in self.model_pricing.items():
+            if pat == "*":
+                if best_len < 0:
+                    best_len = 0
+                    best_rate = rate
+            elif pat.endswith("*"):
+                prefix = pat[:-1]
+                if model.startswith(prefix) and len(prefix) > best_len:
+                    best_len = len(prefix)
+                    best_rate = rate
+        return best_rate
 
     @classmethod
     def from_json_file(cls, path: str) -> PolicyConfig:
@@ -526,6 +616,7 @@ class ProxyConfig:
     policy_file: str | None = None
     policy_watch_interval_s: float = 0.0
     state_file: str | None = None
+    audit_log_path: str | None = None
     webhook_url: str | None = None
     webhook_secret: str | None = None
     trace_recorder: TraceRecorder | None = None
@@ -590,6 +681,7 @@ class ProxyConfig:
                 os.environ.get("CTXIR_POLICY_WATCH_INTERVAL_S") or "0"
             ),
             "state_file": (os.environ.get("CTXIR_STATE_FILE") or "").strip() or None,
+            "audit_log_path": (os.environ.get("CTXIR_AUDIT_LOG") or "").strip() or None,
             "webhook_url": (os.environ.get("CTXIR_WEBHOOK_URL") or "").strip() or None,
             "webhook_secret": (os.environ.get("CTXIR_WEBHOOK_SECRET") or "").strip() or None,
             "trace_recorder": recorder,
@@ -623,6 +715,7 @@ class ProxyMetrics:
     otlp_export_errors: int = 0
     webhooks_delivered: int = 0
     webhook_errors: int = 0
+    audit_events_written: int = 0
     _sim_hit_sum: float = 0.0
     _sim_hit_count: int = 0
     _unique_prefixes: set[str] = field(default_factory=set)
@@ -733,6 +826,10 @@ class ProxyMetrics:
         with self._lock:
             self.webhook_errors += 1
 
+    def record_audit_event(self) -> None:
+        with self._lock:
+            self.audit_events_written += 1
+
     def set_tenant_tokens_today(self, tenant: str, used: int) -> None:
         with self._lock:
             if len(self._tenant_tokens_today) >= 4096 and tenant not in self._tenant_tokens_today:
@@ -796,6 +893,7 @@ class ProxyMetrics:
                 "otlp_export_errors": self.otlp_export_errors,
                 "webhooks_delivered": self.webhooks_delivered,
                 "webhook_errors": self.webhook_errors,
+                "audit_events_written": self.audit_events_written,
                 "avg_simulated_cache_hit_ratio": round(avg_hit, 6),
                 "unique_stable_prefixes": len(self._unique_prefixes),
                 "requests_by_protocol": dict(sorted(self._protocol_counts.items())),
@@ -869,6 +967,9 @@ class ProxyMetrics:
             "# HELP ctxir_proxy_webhook_errors_total Failed governance webhook delivery attempts.",
             "# TYPE ctxir_proxy_webhook_errors_total counter",
             f"ctxir_proxy_webhook_errors_total {snap['webhook_errors']}",
+            "# HELP ctxir_proxy_audit_events_written_total Sanitized governance events appended to the configured JSONL audit log.",
+            "# TYPE ctxir_proxy_audit_events_written_total counter",
+            f"ctxir_proxy_audit_events_written_total {snap['audit_events_written']}",
             "# HELP ctxir_proxy_avg_simulated_cache_hit_ratio Rolling average simulated KV-cache prefix hit ratio (0.0-1.0).",
             "# TYPE ctxir_proxy_avg_simulated_cache_hit_ratio gauge",
             f"ctxir_proxy_avg_simulated_cache_hit_ratio {snap['avg_simulated_cache_hit_ratio']}",
@@ -1166,6 +1267,50 @@ def _build_otlp_proxy_span_payload(
     }
 
 
+class _AuditLogger:
+    """Thread-safe JSONL compliance audit logger (metadata only; never logs prompts or secrets)."""
+
+    def __init__(self, path: str, service_name: str, metrics: ProxyMetrics) -> None:
+        self._path = path
+        self._service_name = service_name
+        self._metrics = metrics
+        self._lock = threading.Lock()
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        self._fh = open(path, "a", encoding="utf-8")
+
+    def write(self, event: str, details: dict[str, Any]) -> None:
+        from ctxir import __version__
+
+        record: dict[str, Any] = {
+            "timestamp_unix_ms": int(time.time() * 1000),
+            "event": event,
+            "service": self._service_name,
+            "version": __version__,
+        }
+        record.update(details)
+        line = json.dumps(record, separators=(",", ":"))
+        with self._lock:
+            if self._fh.closed:
+                return
+            try:
+                self._fh.write(line + "\n")
+                self._fh.flush()
+                self._metrics.record_audit_event()
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        with self._lock:
+            if not self._fh.closed:
+                try:
+                    self._fh.flush()
+                except OSError:
+                    pass
+                self._fh.close()
+
+
 class _PolicyState:
     """Thread-safe container supporting zero-downtime live policy hot-reload."""
 
@@ -1212,6 +1357,22 @@ class _PolicyState:
         with self._lock:
             return self._policy
 
+    def resolve_model_cost(
+        self,
+        model: str,
+        cached_tokens: int,
+        prefill_tokens: int,
+        default_cost: float,
+        default_savings: float,
+    ) -> tuple[float, float]:
+        with self._lock:
+            p = self._policy
+        if p is not None:
+            rate = p.resolve_model_pricing(model)
+            if rate is not None:
+                return rate.compute_cost_and_savings(cached_tokens, prefill_tokens)
+        return default_cost, default_savings
+
 
 def _build_handler_class(
     config: ProxyConfig,
@@ -1226,6 +1387,7 @@ def _build_handler_class(
     rate_limiter: _TenantRateLimiter | None = None,
     daily_quota: _TenantDailyTokenQuota | None = None,
     pricing_profile: str = "vllm",
+    audit_logger: _AuditLogger | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     def _resolve_policy(tenant: str) -> ResolvedTenantPolicy:
         if policy_state is not None:
@@ -1441,6 +1603,14 @@ def _build_handler_class(
                                 if pol is not None
                                 else {}
                             ),
+                            "model_pricing": (
+                                {
+                                    pat: rate.to_dict()
+                                    for pat, rate in sorted(pol.model_pricing.items())
+                                }
+                                if pol is not None
+                                else {}
+                            ),
                         },
                     )
                     return
@@ -1571,6 +1741,7 @@ def _build_handler_class(
                             config.policy_file and config.policy_watch_interval_s > 0.0
                         ),
                         "state_file_enabled": bool(config.state_file),
+                        "audit_log_enabled": audit_logger is not None,
                         "webhook_enabled": webhook_queue is not None,
                         "pricing_profile": pricing_profile,
                         "rate_limit_rpm": config.rate_limit_rpm,
@@ -1607,6 +1778,11 @@ def _build_handler_class(
 
             if config.proxy_api_key and not _verify_proxy_auth(config.proxy_api_key, self.headers):
                 metrics.record_unauthorized()
+                if audit_logger is not None:
+                    audit_logger.write(
+                        "unauthorized",
+                        {"method": method, "path": clean_path, "http_status": 401},
+                    )
                 raw = json.dumps(
                     {"error": "unauthorized: valid X-Ctxir-Api-Key or Bearer token required"}
                 ).encode("utf-8")
@@ -1648,6 +1824,18 @@ def _build_handler_class(
                             "retry_after_seconds": retry_after,
                         },
                     )
+                    if audit_logger is not None:
+                        audit_logger.write(
+                            "rate_limited",
+                            {
+                                "tenant": tenant_key,
+                                "method": method,
+                                "path": clean_path,
+                                "http_status": 429,
+                                "rpm_limit": resolved_policy.rpm,
+                                "retry_after_seconds": retry_after,
+                            },
+                        )
                     raw = json.dumps(
                         {
                             "error": "rate limit exceeded",
@@ -1671,6 +1859,8 @@ def _build_handler_class(
                 ctxir_resp_headers["X-RateLimit-Remaining"] = str(remaining)
 
             audit: MiddlewareAudit | None = None
+            eff_cost_usd = 0.0
+            eff_savings_usd = 0.0
             is_stream = False
             outgoing_body = raw_body
             affinity_key: str | None = None
@@ -1707,6 +1897,17 @@ def _build_handler_class(
                                     "allowed_models": resolved_policy.allowed_models,
                                 },
                             )
+                            if audit_logger is not None:
+                                audit_logger.write(
+                                    "policy_denied",
+                                    {
+                                        "tenant": tenant_key,
+                                        "method": method,
+                                        "path": clean_path,
+                                        "model": audit.compiled.model,
+                                        "http_status": 403,
+                                    },
+                                )
                             self._send_json(
                                 403,
                                 {
@@ -1718,14 +1919,26 @@ def _build_handler_class(
                             )
                             return
 
+                        eff_cost_usd, eff_savings_usd = (
+                            policy_state.resolve_model_cost(
+                                audit.compiled.model,
+                                audit.cached_tokens,
+                                audit.prefill_tokens,
+                                audit.estimated_cost_usd,
+                                audit.estimated_savings_usd,
+                            )
+                            if policy_state is not None
+                            else (audit.estimated_cost_usd, audit.estimated_savings_usd)
+                        )
+
                         if daily_quota is not None:
                             req_tokens = int(audit.frame.estimated_tokens())
                             outcome_kind, info = daily_quota.try_consume_usage(
                                 tenant_key,
                                 req_tokens,
                                 daily_token_limit=resolved_policy.daily_tokens,
-                                cost_delta=audit.estimated_cost_usd,
-                                savings_delta=audit.estimated_savings_usd,
+                                cost_delta=eff_cost_usd,
+                                savings_delta=eff_savings_usd,
                                 daily_budget_usd=resolved_policy.daily_budget_usd,
                             )
                             if outcome_kind == "token_quota":
@@ -1744,6 +1957,20 @@ def _build_handler_class(
                                         "retry_after_seconds": q_retry,
                                     },
                                 )
+                                if audit_logger is not None:
+                                    audit_logger.write(
+                                        "quota_exceeded",
+                                        {
+                                            "tenant": tenant_key,
+                                            "method": method,
+                                            "path": clean_path,
+                                            "model": audit.compiled.model,
+                                            "http_status": 429,
+                                            "tokens_used": q_used,
+                                            "tokens_requested": req_tokens,
+                                            "tokens_limit": resolved_policy.daily_tokens,
+                                        },
+                                    )
                                 raw = json.dumps(
                                     {
                                         "error": "tenant daily token quota exceeded",
@@ -1774,7 +2001,7 @@ def _build_handler_class(
                                 metrics.record_budget_exceeded()
                                 spent_usd = float(info["spent_usd"])
                                 b_retry = int(info["retry_after"])
-                                req_cost = round(float(audit.estimated_cost_usd), 6)
+                                req_cost = round(float(eff_cost_usd), 6)
                                 _emit_webhook(
                                     "budget_exceeded",
                                     {
@@ -1787,6 +2014,20 @@ def _build_handler_class(
                                         "retry_after_seconds": b_retry,
                                     },
                                 )
+                                if audit_logger is not None:
+                                    audit_logger.write(
+                                        "budget_exceeded",
+                                        {
+                                            "tenant": tenant_key,
+                                            "method": method,
+                                            "path": clean_path,
+                                            "model": audit.compiled.model,
+                                            "http_status": 429,
+                                            "cost_used_usd": spent_usd,
+                                            "cost_requested_usd": req_cost,
+                                            "budget_limit_usd": resolved_policy.daily_budget_usd,
+                                        },
+                                    )
                                 raw = json.dumps(
                                     {
                                         "error": "tenant daily USD budget exceeded",
@@ -1848,12 +2089,8 @@ def _build_handler_class(
                                 ctxir_resp_headers["X-Ctxir-Tenant-Budget-Limit-Usd"] = (
                                     f"{resolved_policy.daily_budget_usd:.6f}"
                                 )
-                        ctxir_resp_headers["X-Ctxir-Est-Cost-Usd"] = (
-                            f"{audit.estimated_cost_usd:.6f}"
-                        )
-                        ctxir_resp_headers["X-Ctxir-Est-Savings-Usd"] = (
-                            f"{audit.estimated_savings_usd:.6f}"
-                        )
+                        ctxir_resp_headers["X-Ctxir-Est-Cost-Usd"] = f"{eff_cost_usd:.6f}"
+                        ctxir_resp_headers["X-Ctxir-Est-Savings-Usd"] = f"{eff_savings_usd:.6f}"
                         outgoing_body = json.dumps(healed_body).encode("utf-8")
                         forward_headers["Content-Type"] = "application/json"
                         for hk, hv in extra_hdrs.items():
@@ -1989,6 +2226,24 @@ def _build_handler_class(
                             self.send_header("Connection", "close")
                             self.end_headers()
                             self.wfile.write(resp_bytes)
+                        if audit_logger is not None and audit is not None:
+                            audit_logger.write(
+                                "allowed",
+                                {
+                                    "tenant": tenant_key,
+                                    "method": method,
+                                    "path": clean_path,
+                                    "protocol": _detect_route_protocol(self.path) or "openai",
+                                    "model": audit.compiled.model,
+                                    "http_status": int(status),
+                                    "input_tokens": int(audit.frame.estimated_tokens()),
+                                    "cached_tokens": int(audit.cached_tokens),
+                                    "estimated_cost_usd": round(eff_cost_usd, 6),
+                                    "estimated_savings_usd": round(eff_savings_usd, 6),
+                                    "auto_healed": bool(audit.extracted_volatile_lines),
+                                    "target_replica": replica_base,
+                                },
+                            )
                         if otlp_queue is not None and audit is not None:
                             try:
                                 otlp_queue.put_nowait(
@@ -2117,6 +2372,15 @@ class CtxirProxyServer:
             self.metrics.set_tenant_cost_today(
                 tenant_id, cost_val, restored_savings.get(tenant_id, 0.0)
             )
+        self._audit_logger = (
+            _AuditLogger(
+                self.config.audit_log_path,
+                self.config.otlp_service_name,
+                self.metrics,
+            )
+            if self.config.audit_log_path
+            else None
+        )
         self._mw_lock = threading.Lock()
         handler_cls = _build_handler_class(
             self.config,
@@ -2131,6 +2395,7 @@ class CtxirProxyServer:
             rate_limiter=self._rate_limiter,
             daily_quota=self._daily_quota,
             pricing_profile=self._pricing_profile,
+            audit_logger=self._audit_logger,
         )
         self._httpd = ThreadingHTTPServer((self.config.host, self.config.port), handler_cls)
         self._thread: threading.Thread | None = None
@@ -2167,6 +2432,15 @@ class CtxirProxyServer:
                 self._webhook_queue.put_nowait(("policy_reloaded", envelope))
             except queue.Full:
                 pass
+        if self._audit_logger is not None:
+            self._audit_logger.write(
+                "policy_reloaded",
+                {
+                    "source": source,
+                    "tenants_count": tenants_count,
+                    "reload_count": reload_count,
+                },
+            )
         return tenants_count, reload_count
 
     def _run_policy_watch_loop(self) -> None:
@@ -2337,6 +2611,8 @@ class CtxirProxyServer:
             self._policy_watch_thread.join(timeout=5.0)
             self._policy_watch_thread = None
         self._daily_quota.persist()
+        if self._audit_logger is not None:
+            self._audit_logger.close()
         if self._otlp_queue is not None and self._otlp_thread is not None:
             try:
                 self._otlp_queue.put_nowait(None)
@@ -2361,6 +2637,7 @@ class CtxirProxyServer:
 
 __all__ = [
     "CtxirProxyServer",
+    "ModelPricingOverride",
     "PolicyConfig",
     "ProxyConfig",
     "ProxyMetrics",

@@ -4,7 +4,7 @@ replicaCount: 2
 image:
   repository: ghcr.io/arm00pv/ctxir
   pullPolicy: IfNotPresent
-  tag: "1.11.0"
+  tag: "1.12.0"
 
 imagePullSecrets: []
 nameOverride: ""
@@ -67,6 +67,11 @@ proxy:
     enabled: false
     existingClaim: ""
     fileName: "quota-state.json"
+  # Optional sanitized JSONL governance audit log mounted at /var/lib/ctxir/<fileName> -> CTXIR_AUDIT_LOG
+  # (shares /var/lib/ctxir PVC/emptyDir volume so it stays compatible with readOnlyRootFilesystem: true).
+  auditLog:
+    enabled: false
+    fileName: "audit.jsonl"
   # Optional HTTP(S) webhook URL for non-blocking signed governance events (quota_exceeded, rate_limited, policy_denied, replica_failover).
   webhookUrl: ""
   # Optional Kubernetes Secret holding `CTXIR_WEBHOOK_SECRET` for HMAC-SHA256 `X-Ctxir-Signature-256` signing.

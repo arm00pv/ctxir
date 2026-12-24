@@ -168,6 +168,8 @@ class MiddlewareAudit:
     simulated_cache_hit_ratio: float
     estimated_cost_usd: float = 0.0
     estimated_savings_usd: float = 0.0
+    cached_tokens: int = 0
+    prefill_tokens: int = 0
 
 
 class ContextMiddleware:
@@ -270,6 +272,8 @@ class ContextMiddleware:
             simulated_cache_hit_ratio=sim_res.cache_hit_ratio,
             estimated_cost_usd=float(sim_res.actual_cost_usd),
             estimated_savings_usd=float(sim_res.saved_usd),
+            cached_tokens=int(sim_res.cached_tokens),
+            prefill_tokens=int(sim_res.prefill_tokens),
         )
 
     def invoke(
