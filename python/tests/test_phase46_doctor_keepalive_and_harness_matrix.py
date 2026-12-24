@@ -487,3 +487,153 @@ def test_five_harness_protocol_compatibility_matrix_rust_and_python() -> None:
     finally:
         up_srv.shutdown()
         up_srv.server_close()
+
+
+# ---------------------------------------------------------------------------
+# 4. OpenAPI Version Parity (Incl. Wheel Fallback) & Real Upstream-Reported Cache Metrics
+# ---------------------------------------------------------------------------
+
+
+def test_openapi_version_sync_and_real_upstream_cache_metrics_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify `/openapi.json` info.version always matches live `ctxir.__version__` (even in installed
+    wheels without repo files) and both Rust & Python proxies track real upstream-reported token &
+    KV-cache hits separately from `avg_simulated_cache_hit_ratio`."""
+    import ctxir
+    import ctxir.openapi as openapi_mod
+
+    rust_bin = _resolve_rust_proxy_bin()
+    if rust_bin is None:
+        pytest.skip("compiled ctxir-proxy binary and cargo not available")
+
+    # Prove PyPI wheel fallback never returns stale "1.6.0"
+    monkeypatch.setattr(openapi_mod, "_SPEC_SOURCE_PATH", Path("/nonexistent/openapi.json"))
+    monkeypatch.setattr(openapi_mod, "_DOCS_SPEC_PATH", Path("/nonexistent/docs-openapi.json"))
+    fallback_spec = json.loads(openapi_mod.get_openapi_json())
+    assert fallback_spec["info"]["version"] == ctxir.__version__
+    assert "/api/chat" in fallback_spec["paths"]
+    assert "/admin/tenants" in fallback_spec["paths"]
+
+    class _RealUsageUpstream(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length) if length > 0 else b"{}"
+            if self.path == "/v1/chat/completions":
+                body = json.dumps(
+                    {
+                        "id": "cmpl-real",
+                        "object": "chat.completion",
+                        "model": "deepseek-v4.1-flash:1214-cloud",
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                        "usage": {
+                            "prompt_tokens": 1000,
+                            "completion_tokens": 10,
+                            "prompt_tokens_details": {"cached_tokens": 900},
+                        },
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/v1/messages":
+                body = json.dumps(
+                    {
+                        "id": "msg-real",
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "ok"}],
+                        "usage": {
+                            "input_tokens": 100,
+                            "cache_read_input_tokens": 900,
+                            "cache_creation_input_tokens": 0,
+                            "output_tokens": 8,
+                        },
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/api/chat":
+                ndjson = (
+                    b'{"model":"lfm3-omni:32k","message":{"role":"assistant","content":"hi"},"done":false}\n'
+                    b'{"model":"lfm3-omni:32k","message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":420,"eval_count":12}\n'
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson")
+                self.send_header("Content-Length", str(len(ndjson)))
+                self.end_headers()
+                self.wfile.write(ndjson)
+
+    up = ThreadingHTTPServer(("127.0.0.1", 0), _RealUsageUpstream)
+    threading.Thread(target=up.serve_forever, daemon=True).start()
+    up_url = f"http://127.0.0.1:{up.server_address[1]}"
+
+    try:
+        rs_port = _free_port()
+        rs_url = f"http://127.0.0.1:{rs_port}"
+        rs_proc = subprocess.Popen(
+            [str(rust_bin), "--host", "127.0.0.1", "--port", str(rs_port), "--upstream", up_url],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            _wait_ready(rs_url, rs_proc)
+            with CtxirProxyServer(
+                ProxyConfig(upstream_base_url=up_url, host="127.0.0.1", port=0)
+            ) as py_proxy:
+                for label, base in (("rust", rs_url), ("python", py_proxy.base_url)):
+                    # 1. /openapi.json version matches live package version
+                    st_oa, _, raw_oa = _http_call("GET", f"{base}/openapi.json")
+                    assert st_oa == 200, label
+                    assert json.loads(raw_oa)["info"]["version"] == ctxir.__version__, label
+
+                    # 2. Before any upstream usage, real_upstream_cache_hit_ratio is null (None)
+                    _, _, m0_raw = _http_call("GET", f"{base}/metrics")
+                    m0 = json.loads(m0_raw)
+                    assert m0["real_upstream_cache_hit_ratio"] is None, label
+
+                    # 3. OpenAI Chat (900/1000 cached) + Anthropic (900/1000 cached) + Ollama NDJSON (420 prompt_eval_count)
+                    assert _http_call(
+                        "POST",
+                        f"{base}/v1/chat/completions",
+                        body={"model": "deepseek-v4.1-flash:1214-cloud", "messages": [{"role": "user", "content": "hi"}]},
+                    )[0] == 200
+                    assert _http_call(
+                        "POST",
+                        f"{base}/v1/messages",
+                        body={"model": "claude-sonnet-4-5", "max_tokens": 32, "messages": [{"role": "user", "content": "hi"}]},
+                    )[0] == 200
+                    assert _http_call(
+                        "POST",
+                        f"{base}/api/chat",
+                        body={"model": "lfm3-omni:32k", "messages": [{"role": "user", "content": "hi"}]},
+                    )[0] == 200
+
+                    _, _, m1_raw = _http_call("GET", f"{base}/metrics")
+                    m1 = json.loads(m1_raw)
+                    assert m1["upstream_usage_responses"] == 3, f"{label}: {m1}"
+                    assert m1["upstream_prompt_tokens_total"] == 2420, f"{label}: {m1}"
+                    assert m1["upstream_cached_tokens_total"] == 1800, f"{label}: {m1}"
+                    assert abs(m1["real_upstream_cache_hit_ratio"] - 0.9) < 1e-6, f"{label}: {m1}"
+
+                    _, _, prom_raw = _http_call("GET", f"{base}/metrics/prometheus")
+                    prom = prom_raw.decode("utf-8")
+                    assert "ctxir_proxy_upstream_usage_responses_total 3" in prom, label
+                    assert "ctxir_proxy_upstream_prompt_tokens_total 2420" in prom, label
+                    assert "ctxir_proxy_upstream_cached_tokens_total 1800" in prom, label
+                    assert "ctxir_proxy_real_upstream_cache_hit_ratio 0.9" in prom, label
+        finally:
+            rs_proc.terminate()
+            try:
+                rs_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                rs_proc.kill()
+    finally:
+        up.shutdown()
+        up.server_close()

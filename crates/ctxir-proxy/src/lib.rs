@@ -793,6 +793,10 @@ pub struct ProxyMetrics {
     pub webhooks_delivered: u64,
     pub webhook_errors: u64,
     pub audit_events_written: u64,
+    pub upstream_usage_responses: u64,
+    pub upstream_prompt_tokens_total: u64,
+    pub upstream_cached_tokens_total: u64,
+    upstream_cache_reported_prompt_tokens: u64,
     sim_hit_sum: f64,
     sim_hit_count: u64,
     unique_prefixes: HashSet<String>,
@@ -912,6 +916,30 @@ impl ProxyMetrics {
         self.audit_events_written += 1;
     }
 
+    pub fn record_upstream_usage(
+        &mut self,
+        prompt_tokens: u64,
+        cached_tokens: u64,
+        has_explicit_cache: bool,
+    ) {
+        self.upstream_usage_responses += 1;
+        self.upstream_prompt_tokens_total += prompt_tokens;
+        if has_explicit_cache {
+            self.upstream_cache_reported_prompt_tokens += prompt_tokens;
+            self.upstream_cached_tokens_total += cached_tokens;
+        }
+    }
+
+    pub fn real_upstream_cache_hit_ratio(&self) -> Option<f64> {
+        if self.upstream_cache_reported_prompt_tokens == 0 {
+            None
+        } else {
+            let ratio = self.upstream_cached_tokens_total as f64
+                / self.upstream_cache_reported_prompt_tokens as f64;
+            Some((ratio * 1_000_000.0).round() / 1_000_000.0)
+        }
+    }
+
     pub fn set_tenant_tokens_today(&mut self, tenant: &str, used: u64) {
         if self.tenant_tokens_today.len() >= 4096 && !self.tenant_tokens_today.contains_key(tenant) {
             return;
@@ -986,6 +1014,10 @@ impl ProxyMetrics {
             "webhook_errors": self.webhook_errors,
             "audit_events_written": self.audit_events_written,
             "avg_simulated_cache_hit_ratio": self.avg_sim_hit_ratio(),
+            "upstream_usage_responses": self.upstream_usage_responses,
+            "upstream_prompt_tokens_total": self.upstream_prompt_tokens_total,
+            "upstream_cached_tokens_total": self.upstream_cached_tokens_total,
+            "real_upstream_cache_hit_ratio": self.real_upstream_cache_hit_ratio(),
             "unique_stable_prefixes": self.unique_prefixes.len(),
             "requests_by_protocol": self.protocol_counts,
             "requests_by_replica": self.replica_counts,
@@ -1059,6 +1091,18 @@ impl ProxyMetrics {
             "# HELP ctxir_proxy_avg_simulated_cache_hit_ratio Rolling average simulated KV-cache prefix hit ratio (0.0-1.0).".to_owned(),
             "# TYPE ctxir_proxy_avg_simulated_cache_hit_ratio gauge".to_owned(),
             format!("ctxir_proxy_avg_simulated_cache_hit_ratio {}", self.avg_sim_hit_ratio()),
+            "# HELP ctxir_proxy_upstream_usage_responses_total Upstream LLM responses reporting real token usage.".to_owned(),
+            "# TYPE ctxir_proxy_upstream_usage_responses_total counter".to_owned(),
+            format!("ctxir_proxy_upstream_usage_responses_total {}", self.upstream_usage_responses),
+            "# HELP ctxir_proxy_upstream_prompt_tokens_total Real upstream-reported prompt/input tokens.".to_owned(),
+            "# TYPE ctxir_proxy_upstream_prompt_tokens_total counter".to_owned(),
+            format!("ctxir_proxy_upstream_prompt_tokens_total {}", self.upstream_prompt_tokens_total),
+            "# HELP ctxir_proxy_upstream_cached_tokens_total Real upstream-reported KV-cached prompt tokens.".to_owned(),
+            "# TYPE ctxir_proxy_upstream_cached_tokens_total counter".to_owned(),
+            format!("ctxir_proxy_upstream_cached_tokens_total {}", self.upstream_cached_tokens_total),
+            "# HELP ctxir_proxy_real_upstream_cache_hit_ratio Real upstream-reported KV-cache hit ratio (0.0-1.0, 0 when unreported).".to_owned(),
+            "# TYPE ctxir_proxy_real_upstream_cache_hit_ratio gauge".to_owned(),
+            format!("ctxir_proxy_real_upstream_cache_hit_ratio {}", self.real_upstream_cache_hit_ratio().unwrap_or(0.0)),
             "# HELP ctxir_proxy_unique_stable_prefixes Distinct stable prefix BLAKE3 hashes observed.".to_owned(),
             "# TYPE ctxir_proxy_unique_stable_prefixes gauge".to_owned(),
             format!("ctxir_proxy_unique_stable_prefixes {}", self.unique_prefixes.len()),
@@ -1990,8 +2034,81 @@ fn read_chunked_body_to_vec(reader: &mut impl BufRead) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-fn stream_chunked_sse(reader: &mut impl BufRead, client: &mut TcpStream) -> io::Result<()> {
+fn extract_upstream_usage_from_value(val: &Value) -> Option<(u64, u64, bool)> {
+    let obj = val.as_object()?;
+    let usage = obj
+        .get("usage")
+        .or_else(|| obj.get("response").and_then(|r| r.get("usage")))
+        .or_else(|| obj.get("message").and_then(|m| m.get("usage")))
+        .and_then(|u| u.as_object());
+
+    if let Some(u) = usage {
+        if let Some(pt) = u.get("prompt_tokens").and_then(|v| v.as_u64()) {
+            if let Some(cached) = u
+                .get("prompt_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+                .and_then(|v| v.as_u64())
+            {
+                return Some((pt, cached.min(pt), true));
+            }
+            if let Some(cached) = u.get("prompt_cache_hit_tokens").and_then(|v| v.as_u64()) {
+                return Some((pt, cached.min(pt), true));
+            }
+            return Some((pt, 0, false));
+        }
+        if let Some(it) = u.get("input_tokens").and_then(|v| v.as_u64()) {
+            if let Some(cached) = u
+                .get("input_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+                .and_then(|v| v.as_u64())
+            {
+                return Some((it, cached.min(it), true));
+            }
+            let cache_read = u.get("cache_read_input_tokens").and_then(|v| v.as_u64());
+            let cache_write = u.get("cache_creation_input_tokens").and_then(|v| v.as_u64());
+            if cache_read.is_some() || cache_write.is_some() {
+                let cr = cache_read.unwrap_or(0);
+                let cw = cache_write.unwrap_or(0);
+                let total = it + cr + cw;
+                return Some((total, cr.min(total), true));
+            }
+            return Some((it, 0, false));
+        }
+    }
+
+    if let Some(pe) = obj.get("prompt_eval_count").and_then(|v| v.as_u64()) {
+        return Some((pe, 0, false));
+    }
+    None
+}
+
+fn inspect_stream_line_usage(line: &[u8], latest: &mut Option<(u64, u64, bool)>) {
+    let Ok(s) = std::str::from_utf8(line) else {
+        return;
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() || (!trimmed.contains("usage") && !trimmed.contains("prompt_eval_count"))
+    {
+        return;
+    }
+    let json_part = trimmed.strip_prefix("data:").map(str::trim).unwrap_or(trimmed);
+    if !json_part.starts_with('{') {
+        return;
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(json_part) {
+        if let Some(u) = extract_upstream_usage_from_value(&val) {
+            *latest = Some(u);
+        }
+    }
+}
+
+fn stream_chunked_sse(
+    reader: &mut impl BufRead,
+    client: &mut TcpStream,
+    usage_out: &mut Option<(u64, u64, bool)>,
+) -> io::Result<()> {
     let mut buf = [0u8; 8192];
+    let mut line_acc: Vec<u8> = Vec::new();
     loop {
         let mut size_line = String::new();
         if reader.read_line(&mut size_line)? == 0 {
@@ -2017,14 +2134,28 @@ fn stream_chunked_sse(reader: &mut impl BufRead, client: &mut TcpStream) -> io::
             let to_read = remaining.min(buf.len());
             let n = reader.read(&mut buf[..to_read])?;
             if n == 0 {
+                if !line_acc.is_empty() {
+                    inspect_stream_line_usage(&line_acc, usage_out);
+                }
                 return Ok(());
             }
             client.write_all(&buf[..n])?;
             client.flush()?;
+            for &b in &buf[..n] {
+                if b == b'\n' {
+                    inspect_stream_line_usage(&line_acc, usage_out);
+                    line_acc.clear();
+                } else if line_acc.len() < 65_536 {
+                    line_acc.push(b);
+                }
+            }
             remaining -= n;
         }
         let mut crlf = String::new();
         let _ = reader.read_line(&mut crlf);
+    }
+    if !line_acc.is_empty() {
+        inspect_stream_line_usage(&line_acc, usage_out);
     }
     Ok(())
 }
@@ -3210,14 +3341,31 @@ fn handle_single_request(
 
     if method == "GET" && clean_path == "/openapi.json" {
         let hdrs = cors_headers_for(cors_origin, false);
-        let _ = write_simple_response(
+        let spec_bytes = match serde_json::from_str::<Value>(OPENAPI_JSON) {
+            Ok(mut v) => {
+                if let Some(info) = v.get_mut("info").and_then(|i| i.as_object_mut()) {
+                    info.insert(
+                        "version".to_owned(),
+                        Value::String(env!("CARGO_PKG_VERSION").to_owned()),
+                    );
+                }
+                serde_json::to_vec_pretty(&v).unwrap_or_else(|_| OPENAPI_JSON.as_bytes().to_vec())
+            }
+            Err(_) => OPENAPI_JSON.as_bytes().to_vec(),
+        };
+        if write_simple_response_with_conn(
             &mut client,
             200,
             "OK",
             "application/json",
             &hdrs,
-            OPENAPI_JSON.as_bytes(),
-        );
+            &spec_bytes,
+            keep_alive,
+        )
+        .is_ok()
+        {
+            *stay_open = keep_alive;
+        }
         return;
     }
 
@@ -4209,6 +4357,8 @@ fn handle_single_request(
         }
     }
 
+    let mut real_usage: Option<(u64, u64, bool)> = None;
+
     if resp_is_sse {
         let mut resp_head = format!("{}\r\n", status_line.trim_end_matches(&['\r', '\n'][..]));
         for (k, v) in &up_headers {
@@ -4222,7 +4372,7 @@ fn handle_single_request(
             return;
         }
         if resp_is_chunked {
-            let _ = stream_chunked_sse(&mut up_reader, &mut client);
+            let _ = stream_chunked_sse(&mut up_reader, &mut client, &mut real_usage);
         } else {
             let mut line_buf = Vec::new();
             loop {
@@ -4230,6 +4380,7 @@ fn handle_single_request(
                 match up_reader.read_until(b'\n', &mut line_buf) {
                     Ok(0) => break,
                     Ok(_) => {
+                        inspect_stream_line_usage(&line_buf, &mut real_usage);
                         if client.write_all(&line_buf).is_err() || client.flush().is_err() {
                             break;
                         }
@@ -4246,6 +4397,11 @@ fn handle_single_request(
             let _ = up_reader.read_to_end(&mut buf);
             buf
         };
+        if resp_body.first() == Some(&b'{') {
+            if let Ok(val) = serde_json::from_slice::<Value>(&resp_body) {
+                real_usage = extract_upstream_usage_from_value(&val);
+            }
+        }
         let mut resp_head = format!("{}\r\n", status_line.trim_end_matches(&['\r', '\n'][..]));
         for (k, v) in &up_headers {
             resp_head.push_str(&format!("{k}: {v}\r\n"));
@@ -4267,6 +4423,12 @@ fn handle_single_request(
             && client.flush().is_ok()
         {
             *stay_open = keep_alive;
+        }
+    }
+
+    if let Some((pt, ct, has_cache)) = real_usage {
+        if let Ok(mut m) = state.metrics.lock() {
+            m.record_upstream_usage(pt, ct, has_cache);
         }
     }
 

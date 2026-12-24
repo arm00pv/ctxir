@@ -721,6 +721,10 @@ class ProxyMetrics:
     webhooks_delivered: int = 0
     webhook_errors: int = 0
     audit_events_written: int = 0
+    upstream_usage_responses: int = 0
+    upstream_prompt_tokens_total: int = 0
+    upstream_cached_tokens_total: int = 0
+    _upstream_cache_reported_prompt_tokens: int = 0
     _sim_hit_sum: float = 0.0
     _sim_hit_count: int = 0
     _unique_prefixes: set[str] = field(default_factory=set)
@@ -835,6 +839,16 @@ class ProxyMetrics:
         with self._lock:
             self.audit_events_written += 1
 
+    def record_upstream_usage(
+        self, prompt_tokens: int, cached_tokens: int, has_explicit_cache: bool
+    ) -> None:
+        with self._lock:
+            self.upstream_usage_responses += 1
+            self.upstream_prompt_tokens_total += int(prompt_tokens)
+            if has_explicit_cache:
+                self._upstream_cache_reported_prompt_tokens += int(prompt_tokens)
+                self.upstream_cached_tokens_total += int(cached_tokens)
+
     def set_tenant_tokens_today(self, tenant: str, used: int) -> None:
         with self._lock:
             if len(self._tenant_tokens_today) >= 4096 and tenant not in self._tenant_tokens_today:
@@ -880,6 +894,15 @@ class ProxyMetrics:
             avg_hit = (
                 self._sim_hit_sum / self._sim_hit_count if self._sim_hit_count > 0 else 0.0
             )
+            real_hit = (
+                round(
+                    self.upstream_cached_tokens_total
+                    / self._upstream_cache_reported_prompt_tokens,
+                    6,
+                )
+                if self._upstream_cache_reported_prompt_tokens > 0
+                else None
+            )
             return {
                 "requests_total": self.requests_total,
                 "healed_requests": self.healed_requests,
@@ -900,6 +923,10 @@ class ProxyMetrics:
                 "webhook_errors": self.webhook_errors,
                 "audit_events_written": self.audit_events_written,
                 "avg_simulated_cache_hit_ratio": round(avg_hit, 6),
+                "upstream_usage_responses": self.upstream_usage_responses,
+                "upstream_prompt_tokens_total": self.upstream_prompt_tokens_total,
+                "upstream_cached_tokens_total": self.upstream_cached_tokens_total,
+                "real_upstream_cache_hit_ratio": real_hit,
                 "unique_stable_prefixes": len(self._unique_prefixes),
                 "requests_by_protocol": dict(sorted(self._protocol_counts.items())),
                 "requests_by_replica": dict(sorted(self._replica_counts.items())),
@@ -978,6 +1005,18 @@ class ProxyMetrics:
             "# HELP ctxir_proxy_avg_simulated_cache_hit_ratio Rolling average simulated KV-cache prefix hit ratio (0.0-1.0).",
             "# TYPE ctxir_proxy_avg_simulated_cache_hit_ratio gauge",
             f"ctxir_proxy_avg_simulated_cache_hit_ratio {snap['avg_simulated_cache_hit_ratio']}",
+            "# HELP ctxir_proxy_upstream_usage_responses_total Upstream LLM responses reporting real token usage.",
+            "# TYPE ctxir_proxy_upstream_usage_responses_total counter",
+            f"ctxir_proxy_upstream_usage_responses_total {snap['upstream_usage_responses']}",
+            "# HELP ctxir_proxy_upstream_prompt_tokens_total Real upstream-reported prompt/input tokens.",
+            "# TYPE ctxir_proxy_upstream_prompt_tokens_total counter",
+            f"ctxir_proxy_upstream_prompt_tokens_total {snap['upstream_prompt_tokens_total']}",
+            "# HELP ctxir_proxy_upstream_cached_tokens_total Real upstream-reported KV-cached prompt tokens.",
+            "# TYPE ctxir_proxy_upstream_cached_tokens_total counter",
+            f"ctxir_proxy_upstream_cached_tokens_total {snap['upstream_cached_tokens_total']}",
+            "# HELP ctxir_proxy_real_upstream_cache_hit_ratio Real upstream-reported KV-cache hit ratio (0.0-1.0, 0 when unreported).",
+            "# TYPE ctxir_proxy_real_upstream_cache_hit_ratio gauge",
+            f"ctxir_proxy_real_upstream_cache_hit_ratio {snap['real_upstream_cache_hit_ratio'] or 0.0}",
             "# HELP ctxir_proxy_unique_stable_prefixes Distinct stable prefix BLAKE3 hashes observed.",
             "# TYPE ctxir_proxy_unique_stable_prefixes gauge",
             f"ctxir_proxy_unique_stable_prefixes {snap['unique_stable_prefixes']}",
@@ -1130,6 +1169,56 @@ def _heal_chat_messages_losslessly(raw_msgs: list[Any], extract_volatile: bool) 
             }
         )
     return healed
+
+
+def _extract_upstream_usage_from_obj(obj: Any) -> tuple[int, int, bool] | None:
+    """Extract `(prompt_tokens, cached_tokens, has_explicit_cache)` from real upstream JSON."""
+    if not isinstance(obj, dict):
+        return None
+    usage = obj.get("usage")
+    if not isinstance(usage, dict) and isinstance(obj.get("response"), dict):
+        usage = obj["response"].get("usage")
+    if not isinstance(usage, dict) and isinstance(obj.get("message"), dict):
+        usage = obj["message"].get("usage")
+    if isinstance(usage, dict):
+        if isinstance(usage.get("prompt_tokens"), int):
+            pt = int(usage["prompt_tokens"])
+            details = usage.get("prompt_tokens_details")
+            if isinstance(details, dict) and isinstance(details.get("cached_tokens"), int):
+                return pt, min(pt, int(details["cached_tokens"])), True
+            if isinstance(usage.get("prompt_cache_hit_tokens"), int):
+                return pt, min(pt, int(usage["prompt_cache_hit_tokens"])), True
+            return pt, 0, False
+        if isinstance(usage.get("input_tokens"), int):
+            it = int(usage["input_tokens"])
+            details = usage.get("input_tokens_details")
+            if isinstance(details, dict) and isinstance(details.get("cached_tokens"), int):
+                return it, min(it, int(details["cached_tokens"])), True
+            cr = usage.get("cache_read_input_tokens")
+            cw = usage.get("cache_creation_input_tokens")
+            if isinstance(cr, int) or isinstance(cw, int):
+                cr_i = int(cr) if isinstance(cr, int) else 0
+                cw_i = int(cw) if isinstance(cw, int) else 0
+                total = it + cr_i + cw_i
+                return total, min(total, cr_i), True
+            return it, 0, False
+    if isinstance(obj.get("prompt_eval_count"), int):
+        return int(obj["prompt_eval_count"]), 0, False
+    return None
+
+
+def _extract_upstream_usage_from_line(raw_line: bytes) -> tuple[int, int, bool] | None:
+    if b"usage" not in raw_line and b"prompt_eval_count" not in raw_line:
+        return None
+    try:
+        text = raw_line.decode("utf-8", errors="ignore").strip()
+        if text.startswith("data:"):
+            text = text[5:].strip()
+        if not text.startswith("{"):
+            return None
+        return _extract_upstream_usage_from_obj(json.loads(text))
+    except Exception:
+        return None
 
 
 def _read_inbound_body(rfile: Any, headers: Any, max_body_bytes: int) -> bytes:
@@ -2340,6 +2429,7 @@ def _build_handler_class(
                             or ("application/ndjson" in ct_low)
                         )
 
+                        real_usage: tuple[int, int, bool] | None = None
                         if streaming_resp:
                             self.send_response(status)
                             for hk, hv in upstream.headers.items():
@@ -2353,10 +2443,20 @@ def _build_handler_class(
                                 chunk = upstream.readline()
                                 if not chunk:
                                     break
+                                found_u = _extract_upstream_usage_from_line(chunk)
+                                if found_u is not None:
+                                    real_usage = found_u
                                 self.wfile.write(chunk)
                                 self.wfile.flush()
                         else:
                             resp_bytes = upstream.read()
+                            if resp_bytes.lstrip().startswith(b"{"):
+                                try:
+                                    real_usage = _extract_upstream_usage_from_obj(
+                                        json.loads(resp_bytes.decode("utf-8"))
+                                    )
+                                except Exception:
+                                    pass
                             self.send_response(status)
                             for hk, hv in upstream.headers.items():
                                 if hk.lower() not in _HOP_BY_HOP_HEADERS:
@@ -2367,6 +2467,8 @@ def _build_handler_class(
                             self.send_header("Connection", "close")
                             self.end_headers()
                             self.wfile.write(resp_bytes)
+                        if real_usage is not None:
+                            metrics.record_upstream_usage(*real_usage)
                         if config.debug_requests:
                             elapsed_ms = max(0, int((time.time_ns() - req_start_ns) // 1_000_000))
                             proto_lbl = _detect_route_protocol(self.path) or "passthrough"

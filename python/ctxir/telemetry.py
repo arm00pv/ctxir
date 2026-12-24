@@ -157,6 +157,8 @@ class TraceRecorder:
                     "status": {"code": 1 if ev.verified else 2},
                 }
             )
+        from ctxir import __version__
+
         return {
             "resourceSpans": [
                 {
@@ -167,7 +169,7 @@ class TraceRecorder:
                     },
                     "scopeSpans": [
                         {
-                            "scope": {"name": "ctxir.telemetry", "version": "0.1.0"},
+                            "scope": {"name": "ctxir.telemetry", "version": __version__},
                             "spans": spans,
                         }
                     ],
