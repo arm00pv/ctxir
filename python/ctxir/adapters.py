@@ -36,12 +36,12 @@ from ctxir.runtime import (
 )
 from ctxir.telemetry import TraceRecorder
 
-# Matches volatile timestamp / request_id / UUID lines inside legacy system prompts
+# Matches volatile timestamp / request_id / Request ID / UUID lines inside legacy system prompts
 _VOLATILE_LINE_RE = re.compile(
     r"(?i)("
     r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?\b"
     r"|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b"
-    r"|\b(?:request_id|req_id|trace_id|span_id|session_id|correlation_id|timestamp|unix_ts|epoch)\s*[:=]\s*['\"]?[\w.-]*\d[\w.-]*"
+    r"|\b(?:request[ _-]id|req[ _-]id|trace[ _-]id|span[ _-]id|session[ _-]id|correlation[ _-]id|current[ _-]time|timestamp|unix_ts|epoch|nonce)\s*[:=]\s*['\"]?[\w.-]*\d[\w.-]*"
     r")"
 )
 

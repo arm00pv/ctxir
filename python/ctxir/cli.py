@@ -15,11 +15,13 @@ from ctxir import (
     CtxirProxyServer,
     CtxirPulseServer,
     GateThresholds,
+    McpSchemaRegistry,
     PrefixCacheSimulator,
     PricingModel,
     ProxyConfig,
     PulseConfig,
     TraceRecorder,
+    canonicalize_mcp_tools,
     check_for_update,
     compare_workloads,
     discover_gate_suite_dir,
@@ -57,7 +59,7 @@ def _pricing_by_name(name: str) -> PricingModel:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="ctxir",
-        description="Prefix-cache-safe Context IR CLI (lint, diff, sim, gate, compile, tokens, proxy, pulse, update)",
+        description="Prefix-cache-safe Context IR CLI (lint, diff, sim, gate, mcp, compile, tokens, proxy, pulse, update)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -368,6 +370,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_pulse.add_argument("--cors-origin", default=None, help="Optional CORS Access-Control-Allow-Origin")
     p_pulse.add_argument("--alert-webhook-url", default=None, help="Optional outbound alert webhook URL (Slack/Discord/PagerDuty)")
     p_pulse.add_argument("--alert-min-hit-ratio", type=float, default=None, help="Optional KV-cache hit ratio threshold below which an alert fires")
+
+    p_mcp = sub.add_parser(
+        "mcp",
+        help="Pin or drift-check deterministic MCP tool schemas (ctxir-mcp.lock.json)",
+    )
+    p_mcp.add_argument("action", choices=["pin", "check"], help="Action: pin a schema lockfile or check for drift")
+    p_mcp.add_argument("tools_file", help="Path to MCP tools/list JSON or tool array file")
+    p_mcp.add_argument("--lock", required=True, help="Path to ctxir-mcp.lock.json lockfile")
+    p_mcp.add_argument("--name", default="default", help="MCP server name in lockfile (default: default)")
+    p_mcp.add_argument("--fail-on-drift", action="store_true", help="Exit 1 when drift is detected on check")
+    p_mcp.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
     args = parser.parse_args(argv)
 
@@ -737,6 +750,35 @@ def main(argv: Sequence[str] | None = None) -> int:
         finally:
             server.shutdown()
         return 0
+
+    if args.command == "mcp":
+        raw_tools = json.loads(Path(args.tools_file).read_text(encoding="utf-8"))
+        snap = canonicalize_mcp_tools(raw_tools, server_name=args.name)
+        lock_path = Path(args.lock)
+        if args.action == "pin":
+            reg = McpSchemaRegistry.load_lockfile(lock_path) if lock_path.exists() else McpSchemaRegistry()
+            reg.pin(snap)
+            reg.save_lockfile(lock_path)
+            if args.as_json:
+                print(json.dumps(snap.to_dict(), indent=2))
+            else:
+                print(
+                    f"Pinned MCP server `{snap.server_name}` ({snap.tool_count} tools, "
+                    f"blake3={snap.fingerprint_blake3[:16]}) -> {lock_path}"
+                )
+            return 0
+        reg = McpSchemaRegistry.load_lockfile(lock_path)
+        drift = reg.check_drift(snap)
+        if args.as_json:
+            print(json.dumps(drift.to_dict(), indent=2))
+        else:
+            status = "DRIFT" if drift.drifted else "CLEAN"
+            print(
+                f"ctxir-mcp {status} (`{drift.server_name}`): "
+                f"added={len(drift.added_tools)}, removed={len(drift.removed_tools)}, "
+                f"modified={len(drift.modified_tools)}"
+            )
+        return 1 if (args.fail_on_drift and drift.drifted) else 0
 
     return 1
 

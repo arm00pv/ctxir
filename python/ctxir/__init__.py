@@ -70,6 +70,13 @@ from ctxir.gate import (
     load_gate_frames,
     load_gate_suite_config,
 )
+from ctxir.mcp_hub import (
+    McpDriftReport,
+    McpJsonRpcInterceptor,
+    McpSchemaRegistry,
+    McpSchemaSnapshot,
+    canonicalize_mcp_tools,
+)
 from ctxir.mesh import (
     MeshClusterRouter,
     MeshNode,
@@ -179,7 +186,11 @@ __all__ = [
     "HttpTransport",
     "LintFinding",
     "LintReport",
+    "McpDriftReport",
     "McpImportOptions",
+    "McpJsonRpcInterceptor",
+    "McpSchemaRegistry",
+    "McpSchemaSnapshot",
     "MeshClusterRouter",
     "MeshNode",
     "MeshRouteDecision",
@@ -228,6 +239,7 @@ __all__ = [
     "async_execute_compiled",
     "async_fan_out_subagents",
     "build_wire_request",
+    "canonicalize_mcp_tools",
     "check_budget",
     "check_for_update",
     "compact_frame",

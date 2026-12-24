@@ -442,19 +442,47 @@ pub fn line_is_volatile(line: &str) -> bool {
         || find_volatile_marker(line).is_some()
 }
 
-/// Detect common per-request volatile key markers (`request_id=`, `trace_id:`, etc.).
+/// Detect common per-request volatile key markers (`request_id=`, `Request ID:`, `trace-id:`, etc.).
 fn find_volatile_marker(text: &str) -> Option<&'static str> {
     const MARKERS: &[&str] = &[
         "request_id=",
         "request_id:",
+        "request-id=",
+        "request-id:",
+        "request id=",
+        "request id:",
+        "req_id=",
+        "req_id:",
+        "req-id=",
+        "req-id:",
         "trace_id=",
         "trace_id:",
+        "trace-id=",
+        "trace-id:",
+        "trace id=",
+        "trace id:",
+        "span_id=",
+        "span_id:",
+        "span-id=",
+        "span-id:",
         "session_id=",
         "session_id:",
+        "session-id=",
+        "session-id:",
+        "session id=",
+        "session id:",
         "correlation_id=",
         "correlation_id:",
+        "correlation-id=",
+        "correlation-id:",
+        "correlation id=",
+        "correlation id:",
         "current_time=",
         "current_time:",
+        "current-time=",
+        "current-time:",
+        "current time=",
+        "current time:",
         "nonce=",
         "nonce:",
     ];
