@@ -1,0 +1,324 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ctxir — Prefix-Cache-Safe Context IR &amp; AI FinOps Platform</title>
+  <meta name="description" content="Zero-dependency Rust Context-IR, KV-cache auto-healing proxy, PR regression gate, multi-agent runtime, and FinOps control plane." />
+  <style>
+    :root {
+      --bg: #070b16;
+      --surface: #0f172a;
+      --surface-2: #131f38;
+      --border: #233357;
+      --text: #eef3ff;
+      --muted: #98abc9;
+      --accent: #f97316;
+      --accent-soft: rgba(249, 115, 22, 0.14);
+      --ok: #22c55e;
+      --blue: #38bdf8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: radial-gradient(1200px 600px at 50% -10%, rgba(249,115,22,0.16), transparent 60%), var(--bg);
+      color: var(--text);
+      line-height: 1.55;
+    }
+    a { color: var(--blue); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .wrap { max-width: 1140px; margin: 0 auto; padding: 0 22px; }
+    nav {
+      position: sticky; top: 0; z-index: 20;
+      backdrop-filter: blur(10px);
+      background: rgba(7, 11, 22, 0.85);
+      border-bottom: 1px solid var(--border);
+    }
+    .nav-inner {
+      display: flex; align-items: center; justify-content: space-between;
+      height: 62px; gap: 16px;
+    }
+    .logo { font-weight: 800; font-size: 1.15rem; letter-spacing: -0.02em; color: var(--text); }
+    .logo span { color: var(--accent); }
+    .nav-links { display: flex; flex-wrap: wrap; gap: 18px; font-size: 0.9rem; }
+    .nav-links a { color: var(--muted); }
+    .nav-links a:hover { color: var(--text); text-decoration: none; }
+    .btn {
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 10px 18px; border-radius: 10px; font-weight: 700; font-size: 0.92rem;
+      border: 1px solid transparent; cursor: pointer; transition: transform 0.12s ease;
+    }
+    .btn:hover { transform: translateY(-1px); text-decoration: none; }
+    .btn-primary { background: var(--accent); color: #070b16; }
+    .btn-ghost { background: transparent; color: var(--text); border-color: var(--border); }
+
+    .hero { padding: 72px 0 48px; text-align: center; }
+    .badge {
+      display: inline-block; padding: 5px 12px; border-radius: 999px;
+      background: var(--accent-soft); border: 1px solid rgba(249,115,22,0.35);
+      color: #fdba74; font-size: 0.8rem; font-weight: 600; margin-bottom: 18px;
+    }
+    h1 {
+      font-size: clamp(2.1rem, 4.8vw, 3.5rem);
+      line-height: 1.08; letter-spacing: -0.03em; margin: 0 auto 18px; max-width: 900px;
+    }
+    .subtitle {
+      font-size: 1.12rem; color: var(--muted); max-width: 740px; margin: 0 auto 28px;
+    }
+    .hero-cta { display: flex; justify-content: center; flex-wrap: wrap; gap: 12px; margin-bottom: 36px; }
+
+    .stats {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px;
+      margin: 28px 0 56px;
+    }
+    .stat {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+      padding: 18px; text-align: left;
+    }
+    .stat .num { font-size: 1.9rem; font-weight: 800; color: var(--ok); line-height: 1.1; }
+    .stat .lbl { font-size: 0.85rem; color: var(--muted); margin-top: 6px; }
+
+    section { padding: 36px 0; }
+    h2 { font-size: 1.65rem; letter-spacing: -0.02em; margin: 0 0 8px; }
+    .sec-lead { color: var(--muted); margin: 0 0 22px; }
+
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
+    .card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 20px;
+    }
+    .card h3 { margin: 0 0 8px; font-size: 1.05rem; }
+    .layer-tag {
+      display: inline-block; font-size: 0.72rem; font-weight: 700; text-transform: uppercase;
+      letter-spacing: 0.06em; padding: 2px 8px; border-radius: 6px; margin-bottom: 10px;
+      background: rgba(56,189,248,0.12); color: var(--blue); border: 1px solid rgba(56,189,248,0.3);
+    }
+    .card p { margin: 0; color: var(--muted); font-size: 0.92rem; }
+
+    .calc-box {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 22px;
+      background: var(--surface); border: 1px solid var(--border); border-radius: 16px; padding: 24px;
+    }
+    .field { margin-bottom: 16px; }
+    .field label { display: flex; justify-content: space-between; font-size: 0.88rem; margin-bottom: 6px; color: var(--muted); }
+    .field label strong { color: var(--text); }
+    input[type="range"], select {
+      width: 100%; accent-color: var(--accent);
+    }
+    select {
+      background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 8px 10px; font: inherit;
+    }
+    .roi-panel {
+      background: var(--surface-2); border: 1px solid var(--border); border-radius: 12px; padding: 20px;
+      display: flex; flex-direction: column; justify-content: center; gap: 14px;
+    }
+    .roi-big { font-size: 2.3rem; font-weight: 800; color: var(--ok); line-height: 1.05; }
+    .roi-row { display: flex; justify-content: space-between; font-size: 0.9rem; border-top: 1px solid var(--border); padding-top: 10px; }
+
+    .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+    .tab {
+      background: var(--surface); color: var(--muted); border: 1px solid var(--border);
+      border-radius: 8px; padding: 7px 13px; cursor: pointer; font-weight: 600; font-size: 0.85rem;
+    }
+    .tab.active { background: var(--accent); color: #070b16; border-color: var(--accent); }
+    pre {
+      background: #0a1020; border: 1px solid var(--border); border-radius: 12px;
+      padding: 16px; overflow-x: auto; font-size: 0.86rem; color: #dbeafe; margin: 0;
+    }
+    footer {
+      border-top: 1px solid var(--border); padding: 28px 0 42px; margin-top: 48px;
+      color: var(--muted); font-size: 0.88rem; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px;
+    }
+  </style>
+</head>
+<body>
+  <nav>
+    <div class="wrap nav-inner">
+      <a class="logo" href="#top">ctx<span>ir</span></a>
+      <div class="nav-links">
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="#calculator">ROI Calculator</a>
+        <a href="#ecosystem">Ecosystem</a>
+        <a href="#install">Install</a>
+        <a href="https://github.com/arm00pv/ctxir" target="_blank" rel="noopener">GitHub</a>
+      </div>
+    </div>
+  </nav>
+
+  <main id="top" class="wrap">
+    <header class="hero">
+      <div class="badge">v1.15.0 &middot; Apache-2.0 &middot; Zero Runtime Dependencies</div>
+      <h1>Stop Paying Full Price for Repeated LLM Prefill Tokens.</h1>
+      <p class="subtitle">
+        <strong>ctxir</strong> is a Rust-powered Context IR, prefix-cache auto-healing reverse proxy, PR regression gate,
+        multi-agent workflow runtime, and FinOps control plane built for OpenAI, Anthropic, Gemini, DeepSeek, AWS Bedrock, vLLM, and Ollama.
+      </p>
+      <div class="hero-cta">
+        <a class="btn btn-primary" href="#install">Install in 10 Seconds</a>
+        <a class="btn btn-ghost" href="https://github.com/arm00pv/ctxir" target="_blank" rel="noopener">View on GitHub</a>
+        <a class="btn btn-ghost" href="https://github.com/arm00pv/ctxir/releases/latest" target="_blank" rel="noopener">Download Release &amp; .vsix</a>
+      </div>
+    </header>
+
+    <section id="benchmarks">
+      <div class="stats">
+        <div class="stat">
+          <div class="num">0% &rarr; 96.6%</div>
+          <div class="lbl">Real cloud KV-cache hit rate on DeepSeek 763B</div>
+        </div>
+        <div class="stat">
+          <div class="num">-62.6%</div>
+          <div class="lbl">Round-2 tool-loop TTFT reduction on cloud APIs</div>
+        </div>
+        <div class="stat">
+          <div class="num">-59.2%</div>
+          <div class="lbl">Steady-state TTFT reduction on native local Ollama</div>
+        </div>
+        <div class="stat">
+          <div class="num">94.3%</div>
+          <div class="lbl">Cloud KV-cache reuse with zero app code rewrite</div>
+        </div>
+      </div>
+    </section>
+
+    <section id="calculator">
+      <h2>Interactive KV-Cache FinOps ROI Calculator</h2>
+      <p class="sec-lead">Estimate how much monthly &amp; annual LLM input spend your team recovers by eliminating silent prefix-cache busting.</p>
+      <div class="calc-box">
+        <div>
+          <div class="field">
+            <label for="spend">Monthly LLM Input Token Spend <strong id="spend-val">$25,000</strong></label>
+            <input id="spend" type="range" min="1000" max="250000" step="1000" value="25000" />
+          </div>
+          <div class="field">
+            <label for="provider">Primary Provider Cache Discount</label>
+            <select id="provider">
+              <option value="0.90" selected>Anthropic Claude / DeepSeek (90% cached read discount)</option>
+              <option value="0.75">OpenAI GPT-4o / o3 / Gemini (75% cached read discount)</option>
+              <option value="0.50">OpenAI Legacy / Mixed Providers (50% cached read discount)</option>
+              <option value="0.80">Self-Hosted vLLM / SGLang / Ollama (~80% prefill GPU savings)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="cur-hit">Current Unmanaged Cache Hit Ratio <strong id="cur-hit-val">15%</strong></label>
+            <input id="cur-hit" type="range" min="0" max="70" step="5" value="15" />
+          </div>
+          <div class="field">
+            <label for="opt-hit">Target Hit Ratio with ctxir <strong id="opt-hit-val">85%</strong></label>
+            <input id="opt-hit" type="range" min="40" max="95" step="5" value="85" />
+          </div>
+        </div>
+        <div class="roi-panel">
+          <div style="font-size:0.85rem;color:var(--muted);text-transform:uppercase;letter-spacing:0.05em;">Estimated Monthly Savings</div>
+          <div id="monthly-savings" class="roi-big">$15,750 / mo</div>
+          <div class="roi-row"><span>Annualized Savings</span><strong id="annual-savings">$189,000 / yr</strong></div>
+          <div class="roi-row"><span>Effective Bill Reduction</span><strong id="pct-cut">63.0%</strong></div>
+          <div class="roi-row"><span>Zero-PII Metadata Audit</span><strong style="color:var(--ok);">Built-in</strong></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="ecosystem">
+      <h2>The 4-Layer <code>ctxir-*</code> Product Ecosystem</h2>
+      <p class="sec-lead">Every product shares the same deterministic 4-crate Rust engine (<code>ctxir-core</code>) and zero-PII security invariants.</p>
+      <div class="grid">
+        <article class="card">
+          <span class="layer-tag">Layer 0 &amp; 1 &middot; Core + Gateway</span>
+          <h3><code>ctxir-core</code> &amp; <code>ctxir-proxy</code></h3>
+          <p>5-stratum BLAKE3 Merkle Context-IR, pure-Rust BPE tokenizer, auto-healing reverse proxy, multi-tenant token/USD caps, hot-reload policies, and OpenAPI 3.1 + <code>@ctxir/sdk</code>.</p>
+        </article>
+        <article class="card">
+          <span class="layer-tag">Layer 2 &middot; CI Gate</span>
+          <h3><code>ctxir-gate</code></h3>
+          <p>CLI &amp; reusable GitHub Action PR bot that blocks pull requests that silently bust KV-cache prefixes or inflate per-turn USD spend — with automated PR diff reports.</p>
+        </article>
+        <article class="card">
+          <span class="layer-tag">Layer 2 &middot; Multi-Agent Runtime</span>
+          <h3><code>ctxir-flow</code> (Python &amp; TS)</h3>
+          <p>Prefix-native multi-agent orchestrator with conditional branching, deterministic parallel DAG fan-out, tool loops, and 100% shared root-prefix preservation.</p>
+        </article>
+        <article class="card">
+          <span class="layer-tag">Layer 2 &middot; IDE &amp; Desktop</span>
+          <h3><code>ctxir-vscode</code> &amp; <code>ctxir-desk</code></h3>
+          <p>10 KB zero-dep VS Code / Cursor extension (status bar KV gauge, FinOps sidebar, one-click selection auto-heal) plus Tauri v2 + Flatpak desktop workbench.</p>
+        </article>
+        <article class="card">
+          <span class="layer-tag">Layer 3 &middot; Control Plane</span>
+          <h3><code>ctxir-pulse</code></h3>
+          <p>Self-hosted SQLite FinOps collector &amp; policy control plane ingesting OTLP spans, HMAC-SHA256 verified webhooks, and audit JSONL with Prometheus &amp; outbound alert routing.</p>
+        </article>
+        <article class="card">
+          <span class="layer-tag">Layer 3 &middot; Fleet Router</span>
+          <h3><code>ctxir-mesh</code></h3>
+          <p>Multi-region, load-shedding BLAKE3 Rendezvous (HRW) KV-affinity router with hot-prefix TTL tracking and KEDA/HPA GPU autoscaling recommendations.</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="install">
+      <h2>Install &amp; Try in 10 Seconds</h2>
+      <p class="sec-lead">Pick your preferred package manager, container registry, or IDE channel.</p>
+      <div class="tabs" role="tablist">
+        <button class="tab active" data-tab="brew" type="button">Homebrew</button>
+        <button class="tab" data-tab="scoop" type="button">Scoop (Windows)</button>
+        <button class="tab" data-tab="docker" type="button">Docker / Helm</button>
+        <button class="tab" data-tab="showcase" type="button">2-Sec Showcase</button>
+        <button class="tab" data-tab="vscode" type="button">VS Code / Cursor</button>
+      </div>
+      <pre id="install-code">brew tap arm00pv/tap
+brew install ctxir
+ctxir-proxy --upstream http://127.0.0.1:11434 --pricing-profile anthropic</pre>
+    </section>
+
+    <footer>
+      <div><strong>ctxir</strong> &middot; Apache-2.0 Open Source &middot; Zero third-party Python / TS / VS Code runtime dependencies</div>
+      <div>
+        <a href="https://github.com/arm00pv/ctxir" target="_blank" rel="noopener">Repository</a> &middot;
+        <a href="https://github.com/arm00pv/ctxir/blob/main/docs/ECOSYSTEM_ARCHITECTURE.md" target="_blank" rel="noopener">Architecture</a> &middot;
+        <a href="https://github.com/arm00pv/ctxir/blob/main/SECURITY.md" target="_blank" rel="noopener">Security</a>
+      </div>
+    </footer>
+  </main>
+
+  <script>
+    const fmt = (n) => "$" + Math.round(n).toLocaleString("en-US");
+    function recalc() {
+      const spend = Number(document.getElementById("spend").value);
+      const disc = Number(document.getElementById("provider").value);
+      const cur = Number(document.getElementById("cur-hit").value) / 100;
+      const opt = Math.max(cur, Number(document.getElementById("opt-hit").value) / 100);
+      document.getElementById("spend-val").textContent = fmt(spend);
+      document.getElementById("cur-hit-val").textContent = Math.round(cur * 100) + "%";
+      document.getElementById("opt-hit-val").textContent = Math.round(opt * 100) + "%";
+
+      const curCost = spend * (1 - cur * disc);
+      const optCost = spend * (1 - opt * disc);
+      const monthly = Math.max(0, curCost - optCost);
+      const pct = curCost > 0 ? (monthly / curCost) * 100 : 0;
+      document.getElementById("monthly-savings").textContent = fmt(monthly) + " / mo";
+      document.getElementById("annual-savings").textContent = fmt(monthly * 12) + " / yr";
+      document.getElementById("pct-cut").textContent = pct.toFixed(1) + "%";
+    }
+    ["spend", "provider", "cur-hit", "opt-hit"].forEach((id) => {
+      document.getElementById(id).addEventListener("input", recalc);
+    });
+    recalc();
+
+    const snippets = {
+      brew: "brew tap arm00pv/tap\nbrew install ctxir\nctxir-proxy --upstream http://127.0.0.1:11434 --pricing-profile anthropic",
+      scoop: "scoop bucket add arm00pv https://github.com/arm00pv/scoop-bucket\nscoop install ctxir\nctxir-proxy --upstream http://127.0.0.1:11434 --pricing-profile anthropic",
+      docker: "# GHCR zero-bloat Rust sidecar\ndocker run -p 8787:8787 -e CTXIR_UPSTREAM=https://api.openai.com ghcr.io/arm00pv/ctxir:1.15.0\n\n# Kubernetes Helm OCI chart\nhelm install ctxir-proxy oci://ghcr.io/arm00pv/charts/ctxir-proxy --version 1.15.0",
+      showcase: "git clone https://github.com/arm00pv/ctxir.git\ncd ctxir && python examples/phase41_full_stack_showcase.py",
+      vscode: "# Download ctxir-vscode-1.15.0.vsix from GitHub Releases\ngh release download v1.15.0 -R arm00pv/ctxir -p '*.vsix'\ncode --install-extension ctxir-vscode-1.15.0.vsix"
+    };
+    document.querySelectorAll(".tab").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        document.getElementById("install-code").textContent = snippets[btn.dataset.tab] || "";
+      });
+    });
+  </script>
+</body>
+</html>

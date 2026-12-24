@@ -18,6 +18,7 @@
 | **Local Native Ollama** (`lfm3-omni`) | Steady-State TTFT | Baseline | **`-59.2%`** |
 
 > Try the full 4-layer stack offline in 2 seconds (no API key required): `python examples/phase41_full_stack_showcase.py`
+> Interactive FinOps ROI Calculator & Product Site: **https://arm00pv.github.io/ctxir/**
 
 ## Why `ctxir`?
 
