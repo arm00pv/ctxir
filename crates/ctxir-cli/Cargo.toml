@@ -14,5 +14,5 @@ name = "ctxir"
 path = "src/main.rs"
 
 [dependencies]
-ctxir-core = { version = "1.15.0", path = "../ctxir-core" }
+ctxir-core = { version = "1.15.1", path = "../ctxir-core" }
 serde_json.workspace = true

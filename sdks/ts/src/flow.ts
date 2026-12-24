@@ -178,10 +178,11 @@ export class PrefixFlow {
     state: FlowState,
   ): Promise<BranchExecution> {
     const t0 = Date.now();
+    const firstMsg = messages[0];
     const rootPrefixPreserved =
-      messages.length > 0 &&
-      messages[0].role === this.rootSystemMessage.role &&
-      messages[0].content === this.rootSystemMessage.content;
+      firstMsg !== undefined &&
+      firstMsg.role === this.rootSystemMessage.role &&
+      firstMsg.content === this.rootSystemMessage.content;
 
     if (agent.handler) {
       const raw = await agent.handler(messages, state);
@@ -218,7 +219,7 @@ export class PrefixFlow {
       payload.tools = this.tools;
     }
     const res = await client.chatCompletions(payload, {
-      tenantId: this.tenantId,
+      tenant: this.tenantId,
     });
     return {
       agent,
@@ -279,13 +280,16 @@ export class PrefixFlow {
         });
         const branchMessages = branchAgents.map((ag) => this.buildMessages(history, ag, currentTask));
         const results = await Promise.all(
-          branchAgents.map((ag, idx) => this.executeAgent(ag, branchMessages[idx], state)),
+          branchAgents.map((ag, idx) => this.executeAgent(ag, branchMessages[idx] ?? [], state)),
         );
 
         // Deterministic merge strictly in declared parallel.agents order
         const mergedParts: string[] = [];
         for (let i = 0; i < results.length; i += 1) {
           const r = results[i];
+          if (!r) {
+            continue;
+          }
           Object.assign(state.artifacts, r.artifactsUpdate);
           state.stepOutputs[r.agent.name] = r.outputText;
           totalCost += r.estimatedCostUsd;

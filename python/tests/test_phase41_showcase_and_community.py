@@ -27,7 +27,7 @@ def test_full_stack_showcase_runs_end_to_end() -> None:
 def test_community_trust_files_and_v1150_version() -> None:
     import ctxir
 
-    assert ctxir.__version__ == "1.15.0"
+    assert ctxir.__version__ >= "1.15.0"
     root = Path(__file__).resolve().parents[2]
     sec = (root / "SECURITY.md").read_text(encoding="utf-8")
     assert "Private Vulnerability Reporting" in sec

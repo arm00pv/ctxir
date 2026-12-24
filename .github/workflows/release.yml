@@ -149,6 +149,9 @@ jobs:
     needs: [publish_release]
     if: startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_NPM_PUBLISH == 'true'
     runs-on: ubuntu-latest
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/@ctxir/sdk
     permissions:
       id-token: write
       contents: read
@@ -161,9 +164,9 @@ jobs:
       - name: Build, test, and publish @ctxir/sdk to npm
         working-directory: sdks/ts
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN || secrets.NPM }}
         run: |
-          npx -y typescript@5.7 tsc -p tsconfig.json
+          npx -y -p typescript@5.8 tsc -p tsconfig.json
           npm test
           npm publish --access public --provenance
 
@@ -171,12 +174,15 @@ jobs:
     needs: [publish_release]
     if: startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_CRATES_PUBLISH == 'true'
     runs-on: ubuntu-latest
+    environment:
+      name: crates
+      url: https://crates.io/crates/ctxir-core
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - name: Publish ctxir-core, ctxir-cli, and ctxir-proxy to crates.io
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN || secrets.CARGO }}
         run: |
           cargo publish -p ctxir-core
           sleep 30

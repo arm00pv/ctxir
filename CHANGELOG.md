@@ -2,6 +2,10 @@
 
 All notable changes to `ctxir` are documented in this file.
 
+## [1.15.1] - 2026-12-24
+
+Public Registry Publishing Release: first live multi-registry publish to **PyPI (`ctxir`)**, **npm (`@ctxir/sdk`)**, and **crates.io (`ctxir-core`, `ctxir-cli`, `ctxir-proxy`)**, plus GitHub Pages landing site (`https://arm00pv.github.io/ctxir/`), strict TypeScript 5.8 build fixes (`rewriteRelativeImportExtensions` & `tenant` forwarding in `PrefixFlow`), and GitHub Environment support (`pypi`, `npm`, `crates`) in `.github/workflows/release.yml`.
+
 ## [1.15.0] - 2026-12-24
 
 Launch-Ready Full-Stack Platform Release: `ctxir-pulse` Prometheus exposition, rolling time-window FinOps queries, and outbound Slack/PagerDuty alert routing; `ctxir-mesh` distributed region-aware KV-affinity router & KEDA/HPA GPU autoscaling advisor; 1-command full-stack showcase; and enterprise community trust documentation (`SECURITY.md`, `CONTRIBUTING.md`, GitHub issue templates).
