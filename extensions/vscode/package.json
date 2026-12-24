@@ -1,0 +1,156 @@
+{
+  "name": "ctxir-vscode",
+  "displayName": "ctxir — Prefix-Cache AI Proxy & FinOps",
+  "description": "Live KV-cache hit gauge, one-click prompt prefix-heal inspector, multi-tenant FinOps cost/savings view, and policy hot-reload for ctxir in VS Code & Cursor.",
+  "version": "1.12.0",
+  "publisher": "arm00pv",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/arm00pv/ctxir.git",
+    "directory": "extensions/vscode"
+  },
+  "homepage": "https://github.com/arm00pv/ctxir",
+  "bugs": {
+    "url": "https://github.com/arm00pv/ctxir/issues"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "AI",
+    "Debuggers",
+    "Other"
+  ],
+  "keywords": [
+    "ctxir",
+    "llm",
+    "kv-cache",
+    "prompt-caching",
+    "openai",
+    "anthropic",
+    "finops",
+    "ai"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "ctxir.refresh",
+        "title": "ctxir: Refresh Telemetry & Governance"
+      },
+      {
+        "command": "ctxir.inspectSelection",
+        "title": "ctxir: Inspect & Auto-Heal Selection or File"
+      },
+      {
+        "command": "ctxir.openDashboard",
+        "title": "ctxir: Open Live Web Dashboard (/ui)"
+      },
+      {
+        "command": "ctxir.startLocalProxy",
+        "title": "ctxir: Start Local Proxy in Terminal"
+      },
+      {
+        "command": "ctxir.reloadPolicy",
+        "title": "ctxir: Hot-Reload Tenant Policy File"
+      },
+      {
+        "command": "ctxir.setProxyApiKey",
+        "title": "ctxir: Set or Clear Proxy API Key (Keychain)"
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "ctxir-sidebar",
+          "title": "ctxir Proxy",
+          "icon": "$(flame)"
+        }
+      ]
+    },
+    "views": {
+      "ctxir-sidebar": [
+        {
+          "id": "ctxir.overviewView",
+          "name": "Telemetry & FinOps"
+        },
+        {
+          "id": "ctxir.tenantsView",
+          "name": "Tenant Governance"
+        }
+      ]
+    },
+    "menus": {
+      "view/title": [
+        {
+          "command": "ctxir.refresh",
+          "when": "view == ctxir.overviewView || view == ctxir.tenantsView",
+          "group": "navigation"
+        },
+        {
+          "command": "ctxir.reloadPolicy",
+          "when": "view == ctxir.tenantsView",
+          "group": "navigation"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "ctxir.inspectSelection",
+          "group": "navigation"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "ctxir",
+      "properties": {
+        "ctxir.proxyUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:8787",
+          "description": "Base URL of the running ctxir proxy or ctxir-proxy gateway."
+        },
+        "ctxir.pollIntervalSeconds": {
+          "type": "number",
+          "default": 5,
+          "minimum": 1,
+          "description": "Polling interval in seconds for status bar and sidebar telemetry."
+        },
+        "ctxir.defaultUpstream": {
+          "type": "string",
+          "default": "http://127.0.0.1:11434",
+          "description": "Default upstream LLM base URL used by 'ctxir: Start Local Proxy in Terminal'."
+        },
+        "ctxir.pricingProfile": {
+          "type": "string",
+          "enum": [
+            "vllm",
+            "openai",
+            "anthropic"
+          ],
+          "default": "vllm",
+          "description": "Pricing profile passed when launching a local ctxir proxy."
+        },
+        "ctxir.proxyCommand": {
+          "type": "string",
+          "default": "ctxir proxy",
+          "description": "CLI command used to launch a local proxy (e.g. 'ctxir proxy' or 'ctxir-proxy')."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "watch": "tsc -watch -p tsconfig.json",
+    "test": "node --test test/proxyService.test.ts",
+    "package": "vsce package --no-dependencies"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^3.2.0",
+    "typescript": "^5.7.0"
+  }
+}
