@@ -1,6 +1,6 @@
 # Maintainer: arm00pv <https://github.com/arm00pv/ctxir>
 pkgname=ctxir-bin
-pkgver=1.15.0
+pkgver=1.15.1
 pkgrel=1
 pkgdesc="Prefix-cache-safe Context IR CLI and zero-dependency Rust LLM reverse-proxy sidecar"
 arch=('x86_64')
@@ -9,7 +9,7 @@ license=('Apache-2.0')
 provides=('ctxir' 'ctxir-proxy')
 conflicts=('ctxir')
 source=("$pkgname-$pkgver.tar.gz::https://github.com/arm00pv/ctxir/releases/download/v$pkgver/ctxir-bins-linux-x86_64.tar.gz")
-sha256sums=('114140ab1d0fa5b03ac186fdc3a297c94042890dac395ef625b25050c5b40757')
+sha256sums=('8d46eb707b42d44b4cad07f95b838daa7a27cb51672da133c072cbb3fe8b0f41')
 
 package() {
   install -Dm755 "$srcdir/ctxir" "$pkgdir/usr/bin/ctxir"
