@@ -1,0 +1,29 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "ctxir-desk",
+  "version": "1.13.0",
+  "identifier": "io.github.arm00pv.CtxirDesk",
+  "build": {
+    "frontendDist": "../ui"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "ctxir-desk — Prefix-Cache & FinOps Workbench",
+        "width": 1180,
+        "height": 780,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src 'self' http://127.0.0.1:* http://localhost:* https://*; style-src 'self' 'unsafe-inline'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "externalBin": [
+      "binaries/ctxir-proxy"
+    ]
+  }
+}

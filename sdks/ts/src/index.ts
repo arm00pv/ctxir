@@ -4,6 +4,19 @@ export {
   extractCtxirMeta,
   verifyWebhookSignature,
 } from "./client.ts";
+export { PrefixFlow } from "./flow.ts";
+export type {
+  FlowAgent,
+  FlowHandler,
+  FlowHandlerOutput,
+  FlowMessage,
+  FlowParallelGroup,
+  FlowRouter,
+  FlowRunResult,
+  FlowState,
+  FlowStepRecord,
+  PrefixFlowOptions,
+} from "./flow.ts";
 export type {
   AdminPolicyResponse,
   AdminTenantsResponse,

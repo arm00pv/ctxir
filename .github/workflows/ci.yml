@@ -108,7 +108,7 @@ jobs:
           node-version: "24"
       - name: Test zero-dependency TypeScript SDK (@ctxir/sdk) & VS Code extension
         run: |
-          node --test sdks/ts/test/client.test.ts
+          node --test sdks/ts/test/client.test.ts sdks/ts/test/flow.test.ts
           node --test extensions/vscode/test/proxyService.test.ts
           node -e "const p=JSON.parse(require('fs').readFileSync('sdks/ts/package.json','utf8')); if(p.dependencies && Object.keys(p.dependencies).length){ process.exit(1); } console.log('TS SDK runtime dependencies: 0 (verified)');"
           node -e "const p=JSON.parse(require('fs').readFileSync('extensions/vscode/package.json','utf8')); if(p.dependencies && Object.keys(p.dependencies).length){ process.exit(1); } console.log('VS Code extension runtime dependencies: 0 (verified)');"

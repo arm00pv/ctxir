@@ -24,7 +24,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "node --test test/client.test.ts"
+    "test": "node --test test/client.test.ts test/flow.test.ts"
   },
   "keywords": [
     "ctxir",

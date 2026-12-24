@@ -1,0 +1,24 @@
+id: io.github.arm00pv.CtxirDesk
+runtime: org.gnome.Platform
+runtime-version: "47"
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: ctxir-desk
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+modules:
+  - name: ctxir-desk
+    buildsystem: simple
+    build-commands:
+      - install -Dm644 packaging/flatpak/io.github.arm00pv.CtxirDesk.metainfo.xml /app/share/metainfo/io.github.arm00pv.CtxirDesk.metainfo.xml
+      - install -Dm644 packaging/flatpak/io.github.arm00pv.CtxirDesk.desktop /app/share/applications/io.github.arm00pv.CtxirDesk.desktop
+      - install -Dm755 target/release/ctxir-proxy /app/bin/ctxir-proxy
+    sources:
+      - type: git
+        url: https://github.com/arm00pv/ctxir.git
+        tag: v1.13.0
