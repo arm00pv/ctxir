@@ -1,12 +1,12 @@
 {
-  "version": "1.16.0",
+  "version": "1.17.0",
   "description": "Prefix-cache-safe Context IR CLI and zero-dependency Rust LLM reverse-proxy sidecar",
   "homepage": "https://github.com/arm00pv/ctxir",
   "license": "Apache-2.0",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/arm00pv/ctxir/releases/download/v1.16.0/ctxir-bins-windows-x86_64.zip",
-      "hash": "bce91bbe7adea4ddbdb1c1e739a722283793e3320da143eaf0c9b70c80fce039"
+      "url": "https://github.com/arm00pv/ctxir/releases/download/v1.17.0/ctxir-bins-windows-x86_64.zip",
+      "hash": "1fa4b09274637169dcd5395bdccaaab0275e22bb973fcbfca04a4c1bce0f1bb7"
     }
   },
   "bin": [

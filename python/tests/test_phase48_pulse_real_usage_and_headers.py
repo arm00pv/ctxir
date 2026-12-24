@@ -236,11 +236,13 @@ def test_real_upstream_headers_and_full_otlp_finops_propagation_into_pulse(tmp_p
 
 
 def test_packaging_manifests_synced_to_v1160() -> None:
+    from ctxir import __version__ as live_ver
+
     hb = (REPO_ROOT / "packaging" / "homebrew" / "ctxir.rb").read_text(encoding="utf-8")
     sc = json.loads((REPO_ROOT / "packaging" / "scoop" / "ctxir.json").read_text(encoding="utf-8"))
     wg = (REPO_ROOT / "packaging" / "winget" / "arm00pv.ctxir.yaml").read_text(encoding="utf-8")
     aur = (REPO_ROOT / "packaging" / "aur" / "PKGBUILD").read_text(encoding="utf-8")
-    assert 'version "1.16.0"' in hb
-    assert sc["version"] == "1.16.0"
-    assert "PackageVersion: 1.16.0" in wg
-    assert "pkgver=1.16.0" in aur
+    assert f'version "{live_ver}"' in hb
+    assert sc["version"] == live_ver
+    assert f"PackageVersion: {live_ver}" in wg
+    assert f"pkgver={live_ver}" in aur
