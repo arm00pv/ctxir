@@ -174,4 +174,4 @@ def test_ctxir_flow_with_llm_tool_round_and_budget_guard() -> None:
 def test_v1130_version_sync_across_workspace() -> None:
     import ctxir
 
-    assert ctxir.__version__ == "1.13.0"
+    assert ctxir.__version__ >= "1.13.0"

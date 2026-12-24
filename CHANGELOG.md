@@ -2,6 +2,22 @@
 
 All notable changes to `ctxir` are documented in this file.
 
+## [1.14.0] - 2026-12-24
+
+Full Multi-Product Platform Release: parallel DAG & async `ctxir-flow` in Python & TypeScript (`@ctxir/sdk`), `ctxir-desk` desktop workbench scaffold (Tauri v2 + Flatpak), `ctxir-pulse` Layer 3 SQLite FinOps collector & centralized policy control plane, live Homebrew Tap & Scoop Bucket distribution, and automated tap publishing on `v*` tags.
+
+### Added
+- **Phase 37 — Parallel DAG & Async `ctxir-flow` + OS Package Manager Manifests**:
+  - Added `FlowParallelGroup` (`flow.add_parallel(...)`) for concurrent thread-pool / `asyncio.gather` specialist fan-out with strict declared-order deterministic merging, plus `PrefixFlow.run_async(...)`.
+  - Added `scripts/generate_manifests.py` and `packaging/` manifests for Homebrew (`ctxir.rb`), Scoop (`ctxir.json`), Winget (`arm00pv.ctxir.yaml`), Arch AUR (`PKGBUILD`), and Flatpak AppStream (`ctxir-desk`).
+- **Phase 38 — Live Companion Repos, TypeScript `PrefixFlow` & `ctxir-desk` Scaffold**:
+  - Published live `arm00pv/homebrew-tap`, `arm00pv/scoop-bucket`, and private `arm00pv/ctxir-internal`.
+  - Added zero-dependency `PrefixFlow` & `FlowParallelGroup` to `@ctxir/sdk` (`sdks/ts/src/flow.ts`).
+  - Scaffolded Layer 2 Product #3 `ctxir-desk` (`apps/ctxir-desk/`: Tauri v2 bundle config, zero-build in-memory-auth UI shell, and Flatpak builder manifest).
+- **Phase 39 — `ctxir-pulse` Layer 3 Control Plane MVP & Automated Tap Publishing**:
+  - Added zero-dependency SQLite-backed `ctxir-pulse` server (`python/ctxir/pulse.py`, `ctxir pulse` CLI, `CtxirPulseServer`, `PulseConfig`, `PulseStore`) ingesting OTLP traces (`/ingest/otlp`, `/v1/traces`), HMAC-SHA256 verified webhooks (`/ingest/webhook`), and metadata-only audit JSONL (`/ingest/audit`), serving `/api/summary`, `/api/alerts`, centralized `POST /api/policies/push` live reload, and built-in `/ui`.
+  - Added opt-in `publish_taps` CI release job (`ENABLE_TAP_PUBLISH=true`, `TAP_GITHUB_TOKEN`) to `.github/workflows/release.yml`.
+
 ## [1.13.0] - 2026-12-24
 
 Developer Product Suite Launch: VS Code / Cursor extension (`ctxir-vscode`), Layer 2 PR regression gate (`ctxir-gate` CLI + reusable GitHub Action), Layer 2 prefix-native multi-agent orchestrator (`ctxir-flow`), Apache-2.0 licenses, `SHA256SUMS.txt` release manifests, and pre-wired multi-registry publishing automation (PyPI, npm, crates.io, VS Code Marketplace, Open VSX).

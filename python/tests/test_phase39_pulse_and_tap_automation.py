@@ -265,6 +265,9 @@ def test_pulse_closed_loop_with_live_proxy_otlp_hmac_webhooks_audit_and_policy_p
 
 
 def test_release_workflow_includes_automated_tap_publish_job() -> None:
+    import ctxir
+
+    assert ctxir.__version__ == "1.14.0"
     root = Path(__file__).resolve().parents[2]
     wf = (root / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
     assert "publish_taps:" in wf
