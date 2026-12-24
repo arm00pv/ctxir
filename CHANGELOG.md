@@ -2,6 +2,26 @@
 
 All notable changes to `ctxir` are documented in this file.
 
+## [1.16.0] - 2026-12-24
+
+Major Agent Harness, Ollama, `ctxir-mcp`, & Real Upstream Metrics Release — fixes real-world coding harness bugs (`dsh`, Cline, Aider, OpenCode, Goose, Roo, Codex CLI, Claude Code), adds live `ctxir-mcp` stdio/HTTP proxy & native Rust `ctxir-cli mcp`, adds `ctxir doctor`, HTTP/1.1 Keep-Alive, `--debug-requests`, and separates real upstream-reported KV-cache hits & reconciled USD savings from simulated estimates across all proxies, dashboards, SDKs, and VS Code/desktop UIs.
+
+### Fixed
+- **Lossless Multi-Turn Tool Calling & Multimodal Message Healing** (Rust `ctxir-proxy` & Python `ctxir proxy`): stopped destructively overwriting `messages` with text-only compiled turns. Non-leading-system turns now preserve `assistant.tool_calls`, `content: null`, `reasoning_content`, `thinking`, Ollama `images`, OpenAI multimodal `image_url` arrays, and Anthropic `tool_use`/`tool_result` blocks 100% verbatim while surgically healing leading system prompts and deduplicating/sorting `tools` (preserving `function.strict`).
+- **Native Ollama `/api/chat` & `application/x-ndjson` Live Streaming**: added `/api/chat` (`ollama` protocol, never injecting OpenAI-only `prompt_cache_key`) and live line-by-line streaming for `application/x-ndjson` / `application/ndjson` across Rust and Python proxies.
+- **Chunked Inbound POST Bodies & `Expect: 100-continue`**: added inbound `Transfer-Encoding: chunked` decoding in Python `CtxirProxyServer` (matching Rust `ctxir-proxy` for Go `net/http` / Rust `reqwest` / Node `undici` harnesses) and immediate `HTTP/1.1 100 Continue` handshakes in Rust `ctxir-proxy`.
+- **`/openapi.json` Version Sync in Installed PyPI Wheels**: fixed `python/ctxir/openapi.py` wheel fallback (previously hardcoded `"1.6.0"`) to dynamically stamp live `ctxir.__version__` and include `/api/chat` and `/admin/*`; stamped live crate version in Rust `ctxir-proxy` and `telemetry.py`.
+- **Space/Hyphen Volatile Marker Healing**: aligned Rust `ctxir-core` (`lint.rs`) and Python (`adapters.py`) to detect `Request ID:`, `request-id:`, `Session ID:`, `Trace ID:`, and `Current Time:`.
+- **`ctxir-desk` UI Live Metrics & Inspector Contract**: fixed `apps/ctxir-desk/ui/app.js` metric field names (`avg_simulated_cache_hit_ratio`, `requests_total`, real upstream hit/cost) and `POST /ui/inspect` `"body"` payload key.
+
+### Added
+- **Real Upstream-Reported Cache-Hit & Reconciled FinOps USD Telemetry**: both Rust `ctxir-proxy` and Python `CtxirProxyServer` now extract real provider-reported usage from buffered JSON and live SSE/NDJSON streams (`usage.prompt_tokens_details.cached_tokens`, `prompt_cache_hit_tokens`, `cache_read_input_tokens`, `input_tokens_details.cached_tokens`, and Ollama `prompt_eval_count`), exposing `upstream_usage_responses`, `upstream_prompt_tokens_total`, `upstream_cached_tokens_total`, `real_upstream_cache_hit_ratio` (`null` when unreported), `real_upstream_cost_usd_today`, and `real_upstream_savings_usd_today` in `/metrics`, `/metrics/prometheus`, `/ui`, `ctxir-desk`, `ctxir-vscode`, and `@ctxir/sdk`.
+- **`ctxir-mcp` Canonicalizer, Lockfile, Live Stdio/HTTP Proxy Bridge & Native Rust `ctxir-cli mcp`**: deterministic tool/JSON Schema canonicalization, `ctxir-mcp.lock.json` drift detection (`ctxir mcp pin|check`), and transparent live `ctxir mcp proxy` stdio/HTTP JSON-RPC 2.0 bridges with strict lock blocking (`-32001`).
+- **`ctxir doctor` Preflight CLI & Sanitized `--debug-requests`**: 1-command diagnostics for IPv4/IPv6 `localhost`, Ollama/vLLM model catalogs, proxy auto-healing, and harness env vars; metadata-only `--debug-requests` (`CTXIR_DEBUG_REQUESTS=1`) stderr logging with zero PII/secret leakage.
+- **RFC 9112 HTTP/1.1 Keep-Alive Reuse** in native Rust `ctxir-proxy` (up to 128 requests/socket, 5s idle timeout).
+- **`ctxir-gate` v2** (multi-suite `ctxir-gate.json`, directory auto-discovery, custom per-model USD pricing, JUnit XML) & SQLite WAL hardening in `ctxir-pulse`.
+- **Live Ollama Harness Verifier** (`examples/verify_ollama_harness.py`) and cross-language Rust-vs-Python parity, SSE/failover, fuzz/chaos, and 5-harness matrix suites.
+
 ## [1.15.1] - 2026-12-24
 
 Public Registry Publishing Release: first live multi-registry publish to **PyPI (`ctxir`)**, **npm (`@ctxir/sdk`)**, and **crates.io (`ctxir-core`, `ctxir-cli`, `ctxir-proxy`)**, plus GitHub Pages landing site (`https://arm00pv.github.io/ctxir/`), strict TypeScript 5.8 build fixes (`rewriteRelativeImportExtensions` & `tenant` forwarding in `PrefixFlow`), and GitHub Environment support (`pypi`, `npm`, `crates`) in `.github/workflows/release.yml`.

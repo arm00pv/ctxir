@@ -69,6 +69,12 @@ export interface MetricsSnapshot {
   webhook_errors?: number;
   audit_events_written?: number;
   avg_simulated_cache_hit_ratio: number;
+  upstream_usage_responses?: number;
+  upstream_prompt_tokens_total?: number;
+  upstream_cached_tokens_total?: number;
+  real_upstream_cache_hit_ratio?: number | null;
+  real_upstream_cost_usd_today?: number;
+  real_upstream_savings_usd_today?: number;
   unique_stable_prefixes: number;
   requests_by_protocol: Record<string, number>;
   requests_by_replica: Record<string, number>;
@@ -84,6 +90,7 @@ export interface MetricsSnapshot {
 
 export type InspectRoutePath =
   | "/v1/chat/completions"
+  | "/api/chat"
   | "/v1/responses"
   | "/v1/messages";
 

@@ -27,13 +27,17 @@ async function refreshAll() {
     const [health, metrics] = await Promise.all([fetchJson("/health"), fetchJson("/metrics")]);
     pill.textContent = `Online v${health.version || "?"} (${health.pricing_profile || "vllm"})`;
     pill.className = "pill ok";
-    const hitPct = (
-      (metrics.avg_simulated_cache_hit_ratio ?? metrics.overall_hit_ratio ?? metrics.avg_prefix_hit_ratio ?? 0) * 100
-    ).toFixed(1);
-    $("kpi-hit").textContent = `${hitPct}%`;
+    const hasReal = metrics.real_upstream_cache_hit_ratio !== null && metrics.real_upstream_cache_hit_ratio !== undefined;
+    const hitRatio = hasReal
+      ? Number(metrics.real_upstream_cache_hit_ratio)
+      : Number(metrics.avg_simulated_cache_hit_ratio ?? metrics.overall_hit_ratio ?? metrics.avg_prefix_hit_ratio ?? 0);
+    const hitPct = (hitRatio * 100).toFixed(1);
+    $("kpi-hit").textContent = `${hitPct}% (${hasReal ? "real" : "sim"})`;
     $("kpi-reqs").textContent = String(metrics.requests_total ?? metrics.total_requests ?? 0);
-    $("kpi-cost").textContent = `$${Number(metrics.total_estimated_cost_usd_today ?? 0).toFixed(4)}`;
-    $("kpi-saved").textContent = `$${Number(metrics.total_estimated_savings_usd_today ?? 0).toFixed(4)}`;
+    const costVal = Number(metrics.real_upstream_cost_usd_today || metrics.total_estimated_cost_usd_today || 0);
+    const savVal = Number(metrics.real_upstream_savings_usd_today || metrics.total_estimated_savings_usd_today || 0);
+    $("kpi-cost").textContent = `$${costVal.toFixed(4)}`;
+    $("kpi-saved").textContent = `$${savVal.toFixed(4)}`;
 
     try {
       const tenants = await fetchJson("/admin/tenants");

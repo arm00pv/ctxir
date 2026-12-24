@@ -25,6 +25,12 @@ export interface ProxyMetrics {
   healed_requests: number;
   volatile_lines_extracted: number;
   avg_simulated_cache_hit_ratio: number;
+  upstream_usage_responses?: number;
+  upstream_prompt_tokens_total?: number;
+  upstream_cached_tokens_total?: number;
+  real_upstream_cache_hit_ratio?: number | null;
+  real_upstream_cost_usd_today?: number;
+  real_upstream_savings_usd_today?: number;
   unique_stable_prefixes: number;
   failover_events: number;
   error_requests: number;
@@ -213,12 +219,21 @@ export function formatStatusBarText(snap: DashboardSnapshot): string {
   if (!snap.online || !snap.metrics) {
     return "$(debug-disconnect) ctxir offline";
   }
-  const hitPct = (Math.max(0, Math.min(1, snap.metrics.avg_simulated_cache_hit_ratio || 0)) * 100).toFixed(1);
-  const saved = Number(snap.metrics.total_estimated_savings_usd_today ?? 0);
+  const hasReal =
+    snap.metrics.real_upstream_cache_hit_ratio !== null &&
+    snap.metrics.real_upstream_cache_hit_ratio !== undefined;
+  const rawRatio = hasReal
+    ? Number(snap.metrics.real_upstream_cache_hit_ratio)
+    : Number(snap.metrics.avg_simulated_cache_hit_ratio || 0);
+  const hitPct = (Math.max(0, Math.min(1, rawRatio)) * 100).toFixed(1);
+  const hitLabel = hasReal ? `${hitPct}% real` : `${hitPct}%`;
+  const saved = Number(
+    snap.metrics.real_upstream_savings_usd_today || snap.metrics.total_estimated_savings_usd_today || 0,
+  );
   if (saved > 0) {
-    return `$(flame) ctxir ${hitPct}% · $${saved.toFixed(4)} saved`;
+    return `$(flame) ctxir ${hitLabel} · $${saved.toFixed(4)} saved`;
   }
-  return `$(flame) ctxir ${hitPct}% (${snap.metrics.healed_requests} healed)`;
+  return `$(flame) ctxir ${hitLabel} (${snap.metrics.healed_requests} healed)`;
 }
 
 /** Render a clean Markdown report for an `/ui/inspect` auto-heal result. */

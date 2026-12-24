@@ -797,6 +797,8 @@ pub struct ProxyMetrics {
     pub upstream_prompt_tokens_total: u64,
     pub upstream_cached_tokens_total: u64,
     upstream_cache_reported_prompt_tokens: u64,
+    pub real_upstream_cost_usd_today: f64,
+    pub real_upstream_savings_usd_today: f64,
     sim_hit_sum: f64,
     sim_hit_count: u64,
     unique_prefixes: HashSet<String>,
@@ -921,9 +923,15 @@ impl ProxyMetrics {
         prompt_tokens: u64,
         cached_tokens: u64,
         has_explicit_cache: bool,
+        real_cost_usd: f64,
+        real_savings_usd: f64,
     ) {
         self.upstream_usage_responses += 1;
         self.upstream_prompt_tokens_total += prompt_tokens;
+        self.real_upstream_cost_usd_today =
+            round_usd(self.real_upstream_cost_usd_today + real_cost_usd);
+        self.real_upstream_savings_usd_today =
+            round_usd(self.real_upstream_savings_usd_today + real_savings_usd);
         if has_explicit_cache {
             self.upstream_cache_reported_prompt_tokens += prompt_tokens;
             self.upstream_cached_tokens_total += cached_tokens;
@@ -1018,6 +1026,8 @@ impl ProxyMetrics {
             "upstream_prompt_tokens_total": self.upstream_prompt_tokens_total,
             "upstream_cached_tokens_total": self.upstream_cached_tokens_total,
             "real_upstream_cache_hit_ratio": self.real_upstream_cache_hit_ratio(),
+            "real_upstream_cost_usd_today": self.real_upstream_cost_usd_today,
+            "real_upstream_savings_usd_today": self.real_upstream_savings_usd_today,
             "unique_stable_prefixes": self.unique_prefixes.len(),
             "requests_by_protocol": self.protocol_counts,
             "requests_by_replica": self.replica_counts,
@@ -1103,6 +1113,12 @@ impl ProxyMetrics {
             "# HELP ctxir_proxy_real_upstream_cache_hit_ratio Real upstream-reported KV-cache hit ratio (0.0-1.0, 0 when unreported).".to_owned(),
             "# TYPE ctxir_proxy_real_upstream_cache_hit_ratio gauge".to_owned(),
             format!("ctxir_proxy_real_upstream_cache_hit_ratio {}", self.real_upstream_cache_hit_ratio().unwrap_or(0.0)),
+            "# HELP ctxir_proxy_real_upstream_cost_usd_today Reconciled USD input cost computed from real upstream-reported token usage.".to_owned(),
+            "# TYPE ctxir_proxy_real_upstream_cost_usd_today gauge".to_owned(),
+            format!("ctxir_proxy_real_upstream_cost_usd_today {:.6}", self.real_upstream_cost_usd_today),
+            "# HELP ctxir_proxy_real_upstream_savings_usd_today Reconciled USD KV-cache savings computed from real upstream-reported cached tokens.".to_owned(),
+            "# TYPE ctxir_proxy_real_upstream_savings_usd_today gauge".to_owned(),
+            format!("ctxir_proxy_real_upstream_savings_usd_today {:.6}", self.real_upstream_savings_usd_today),
             "# HELP ctxir_proxy_unique_stable_prefixes Distinct stable prefix BLAKE3 hashes observed.".to_owned(),
             "# TYPE ctxir_proxy_unique_stable_prefixes gauge".to_owned(),
             format!("ctxir_proxy_unique_stable_prefixes {}", self.unique_prefixes.len()),
@@ -4427,8 +4443,24 @@ fn handle_single_request(
     }
 
     if let Some((pt, ct, has_cache)) = real_usage {
+        let prefill = pt.saturating_sub(ct) as usize;
+        let cached = ct as usize;
+        let (_, pm) = resolve_pricing_profile(state.pricing_profile)
+            .unwrap_or(("vllm", PricingModel::vllm_cluster()));
+        let base_cost = (prefill as f64 * pm.input_per_million_usd
+            + cached as f64 * pm.cached_input_per_million_usd)
+            / 1_000_000.0;
+        let base_sav = (cached as f64
+            * (pm.input_per_million_usd - pm.cached_input_per_million_usd).max(0.0))
+            / 1_000_000.0;
+        let model_name = healed_meta
+            .as_ref()
+            .map(|h| h.model.as_str())
+            .unwrap_or("default");
+        let (real_cost, real_sav) =
+            state.resolve_model_cost(model_name, cached, prefill, base_cost, base_sav);
         if let Ok(mut m) = state.metrics.lock() {
-            m.record_upstream_usage(pt, ct, has_cache);
+            m.record_upstream_usage(pt, ct, has_cache, real_cost, real_sav);
         }
     }
 

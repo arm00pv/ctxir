@@ -725,6 +725,8 @@ class ProxyMetrics:
     upstream_prompt_tokens_total: int = 0
     upstream_cached_tokens_total: int = 0
     _upstream_cache_reported_prompt_tokens: int = 0
+    real_upstream_cost_usd_today: float = 0.0
+    real_upstream_savings_usd_today: float = 0.0
     _sim_hit_sum: float = 0.0
     _sim_hit_count: int = 0
     _unique_prefixes: set[str] = field(default_factory=set)
@@ -840,11 +842,22 @@ class ProxyMetrics:
             self.audit_events_written += 1
 
     def record_upstream_usage(
-        self, prompt_tokens: int, cached_tokens: int, has_explicit_cache: bool
+        self,
+        prompt_tokens: int,
+        cached_tokens: int,
+        has_explicit_cache: bool,
+        real_cost_usd: float = 0.0,
+        real_savings_usd: float = 0.0,
     ) -> None:
         with self._lock:
             self.upstream_usage_responses += 1
             self.upstream_prompt_tokens_total += int(prompt_tokens)
+            self.real_upstream_cost_usd_today = round(
+                self.real_upstream_cost_usd_today + float(real_cost_usd), 6
+            )
+            self.real_upstream_savings_usd_today = round(
+                self.real_upstream_savings_usd_today + float(real_savings_usd), 6
+            )
             if has_explicit_cache:
                 self._upstream_cache_reported_prompt_tokens += int(prompt_tokens)
                 self.upstream_cached_tokens_total += int(cached_tokens)
@@ -927,6 +940,8 @@ class ProxyMetrics:
                 "upstream_prompt_tokens_total": self.upstream_prompt_tokens_total,
                 "upstream_cached_tokens_total": self.upstream_cached_tokens_total,
                 "real_upstream_cache_hit_ratio": real_hit,
+                "real_upstream_cost_usd_today": self.real_upstream_cost_usd_today,
+                "real_upstream_savings_usd_today": self.real_upstream_savings_usd_today,
                 "unique_stable_prefixes": len(self._unique_prefixes),
                 "requests_by_protocol": dict(sorted(self._protocol_counts.items())),
                 "requests_by_replica": dict(sorted(self._replica_counts.items())),
@@ -1017,6 +1032,12 @@ class ProxyMetrics:
             "# HELP ctxir_proxy_real_upstream_cache_hit_ratio Real upstream-reported KV-cache hit ratio (0.0-1.0, 0 when unreported).",
             "# TYPE ctxir_proxy_real_upstream_cache_hit_ratio gauge",
             f"ctxir_proxy_real_upstream_cache_hit_ratio {snap['real_upstream_cache_hit_ratio'] or 0.0}",
+            "# HELP ctxir_proxy_real_upstream_cost_usd_today Reconciled USD input cost computed from real upstream-reported token usage.",
+            "# TYPE ctxir_proxy_real_upstream_cost_usd_today gauge",
+            f"ctxir_proxy_real_upstream_cost_usd_today {snap['real_upstream_cost_usd_today']:.6f}",
+            "# HELP ctxir_proxy_real_upstream_savings_usd_today Reconciled USD KV-cache savings computed from real upstream-reported cached tokens.",
+            "# TYPE ctxir_proxy_real_upstream_savings_usd_today gauge",
+            f"ctxir_proxy_real_upstream_savings_usd_today {snap['real_upstream_savings_usd_today']:.6f}",
             "# HELP ctxir_proxy_unique_stable_prefixes Distinct stable prefix BLAKE3 hashes observed.",
             "# TYPE ctxir_proxy_unique_stable_prefixes gauge",
             f"ctxir_proxy_unique_stable_prefixes {snap['unique_stable_prefixes']}",
@@ -2468,7 +2489,28 @@ def _build_handler_class(
                             self.end_headers()
                             self.wfile.write(resp_bytes)
                         if real_usage is not None:
-                            metrics.record_upstream_usage(*real_usage)
+                            pt, ct, has_cache = real_usage
+                            prefill = max(0, pt - ct)
+                            _, pm = resolve_pricing_profile(pricing_profile)
+                            base_cost = (
+                                prefill * pm.input_per_million_usd
+                                + ct * pm.cached_input_per_million_usd
+                            ) / 1_000_000.0
+                            base_sav = (
+                                ct
+                                * max(
+                                    0.0,
+                                    pm.input_per_million_usd - pm.cached_input_per_million_usd,
+                                )
+                            ) / 1_000_000.0
+                            model_lbl = audit.compiled.model if audit is not None else "default"
+                            if policy_state is not None:
+                                real_cost, real_sav = policy_state.resolve_model_cost(
+                                    model_lbl, ct, prefill, base_cost, base_sav
+                                )
+                            else:
+                                real_cost, real_sav = base_cost, base_sav
+                            metrics.record_upstream_usage(pt, ct, has_cache, real_cost, real_sav)
                         if config.debug_requests:
                             elapsed_ms = max(0, int((time.time_ns() - req_start_ns) // 1_000_000))
                             proto_lbl = _detect_route_protocol(self.path) or "passthrough"

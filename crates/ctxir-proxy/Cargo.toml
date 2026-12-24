@@ -18,7 +18,7 @@ name = "ctxir-proxy"
 path = "src/main.rs"
 
 [dependencies]
-ctxir-core = { version = "1.15.1", path = "../ctxir-core" }
+ctxir-core = { version = "1.16.0", path = "../ctxir-core" }
 serde_json.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 webpki-roots = { version = "1", optional = true }

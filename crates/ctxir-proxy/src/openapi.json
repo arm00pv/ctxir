@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "ctxir Prefix-Cache Reverse Proxy API",
-    "version": "1.15.1",
+    "version": "1.16.0",
     "summary": "Prefix-cache-safe LLM reverse proxy, multi-replica HRW affinity router, and multi-tenant gateway",
     "description": "Language-agnostic HTTP/HTTPS reverse proxy that automatically heals cache-busting volatile metadata out of system prompts, canonicalizes tool/MCP schemas, routes multi-turn sessions via BLAKE3 Rendezvous (HRW) hashing, enforces per-tenant policy tiers (RPM, token quotas, model allowlists), and emits HMAC-SHA256 signed governance webhooks.",
     "license": {
@@ -173,6 +173,8 @@
           "upstream_prompt_tokens_total": { "type": "integer" },
           "upstream_cached_tokens_total": { "type": "integer" },
           "real_upstream_cache_hit_ratio": { "type": ["number", "null"] },
+          "real_upstream_cost_usd_today": { "type": "number" },
+          "real_upstream_savings_usd_today": { "type": "number" },
           "unique_stable_prefixes": { "type": "integer" },
           "requests_by_protocol": { "type": "object", "additionalProperties": { "type": "integer" } },
           "requests_by_replica": { "type": "object", "additionalProperties": { "type": "integer" } },

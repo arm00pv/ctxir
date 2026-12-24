@@ -89,12 +89,13 @@ _EMBEDDED_DASHBOARD_HTML = r"""<!doctype html>
     <div id="update-banner" class="update-banner"></div>
     <section class="grid-top">
       <div class="card gauge-wrap">
-        <h2>Avg Sim KV-Cache Hit</h2>
+        <h2 id="gauge-title">KV-Cache Hit (Simulated)</h2>
         <svg viewBox="0 0 140 140" width="140" height="140" aria-label="Cache Hit Gauge">
           <circle cx="70" cy="70" r="56" fill="none" stroke="#1d2845" stroke-width="12"/>
           <circle id="gauge-arc" cx="70" cy="70" r="56" fill="none" stroke="#34d399" stroke-width="12" stroke-linecap="round" stroke-dasharray="351.86" stroke-dashoffset="351.86" transform="rotate(-90 70 70)"/>
         </svg>
         <div id="hit-pct" class="gauge-val">0.0%</div>
+        <div id="hit-sub" class="muted" style="font-family:var(--mono);margin-top:2px;">real: — · sim: 0.0%</div>
         <div id="prefix-hash" class="muted" style="font-family:var(--mono);margin-top:4px;">prefix: —</div>
       </div>
       <div class="card">
@@ -177,9 +178,13 @@ _EMBEDDED_DASHBOARD_HTML = r"""<!doctype html>
       if (!polling) return;
       try {
         const m = await (await fetch("/metrics")).json();
-        const pct = Math.max(0, Math.min(1, Number(m.avg_simulated_cache_hit_ratio || 0)));
+        const hasReal = m.real_upstream_cache_hit_ratio !== null && m.real_upstream_cache_hit_ratio !== undefined;
+        const simPct = Math.max(0, Math.min(1, Number(m.avg_simulated_cache_hit_ratio || 0)));
+        const pct = hasReal ? Math.max(0, Math.min(1, Number(m.real_upstream_cache_hit_ratio))) : simPct;
+        document.getElementById("gauge-title").textContent = hasReal ? "Real Upstream KV-Cache Hit" : "Simulated KV-Cache Hit";
         document.getElementById("gauge-arc").setAttribute("stroke-dashoffset", String(CIRC * (1 - pct)));
         document.getElementById("hit-pct").textContent = (pct * 100).toFixed(1) + "%";
+        document.getElementById("hit-sub").textContent = `real: ${hasReal ? (pct * 100).toFixed(1) + "%" : "—"} · sim: ${(simPct * 100).toFixed(1)}%`;
         document.getElementById("prefix-hash").textContent = "prefix: " + (m.last_stable_prefix_hash ? m.last_stable_prefix_hash.slice(0, 12) : "—");
         document.getElementById("k-total").textContent = m.requests_total ?? 0;
         document.getElementById("k-healed").textContent = m.healed_requests ?? 0;
