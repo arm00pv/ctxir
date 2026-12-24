@@ -2,6 +2,17 @@
 
 All notable changes to `ctxir` are documented in this file.
 
+## [1.17.0] - 2026-12-24
+
+Active Prefix Intelligence Release — turns `ctxir-proxy` from passive regex healing into an active local + cloud KV-cache optimizer with zero-regex dynamic system-prompt healing, sticky `num_ctx` watermark epoch compaction for verbose tool outputs, single-slot prefix-affinity request coalescing for multi-agent local runners, SSE `stream_options.include_usage` injection + measured `avg_ttft_ms`, and end-to-end real upstream FinOps propagation & alerting into `ctxir-pulse`.
+
+### Added
+- **Zero-Regex Stateful `PrefixDiffHealer`** (enabled by default; opt-out via `--no-auto-diff-heal` / `CTXIR_NO_AUTO_DIFF_HEAL=1` across Rust `ctxir-proxy` and Python `ctxir proxy`): tracks up to 64 LRU system-prompt templates (`>= 70%` line overlap), discovers *any* mutating harness metadata lines (`Harness step 3 of 10`, `Dirty workspace files: ...`, `Remaining tool budget: ...`) with zero regex rules, and relocates them to `Stratum::Ephemeral` (`X-Ctxir-Diff-Healed-Lines`, `diff_healed_lines_total`). Verified live on Ollama (`lfm3:latest`: **2.29x faster prefill** on warm turns; `deepseek-v4.1-flash:1214-cloud`: **-17.7% cloud wall latency**).
+- **Epoch-Pinned Prefix-Safe Tool-Output Compaction & Sticky `num_ctx` Watermark Guard** (`--compact-tool-chars <N>`, `--compact-above-tokens <N>`): deterministically compacts oversized stale `role: "tool"` outputs ONLY at 4-message epoch checkpoints (`[ctxir:compacted ... sha=...]`) once raw incoming prompt tokens exceed `--compact-above-tokens` (monotonic activation on raw input guarantees zero mid-session un-compaction / KV thrashing). Verified live on Ollama (`lfm3:latest`: **-87.5% prompt tokens, 3.58x faster prefill**; `deepseek-v4.1-flash:1214-cloud`: **-88.0% billed cloud prompt tokens**).
+- **Prefix-Affinity Request Queue Scheduler** (`--prefix-affinity-queue` / `CTXIR_PREFIX_AFFINITY_QUEUE=1`): coalesces concurrent local LLM requests sharing the same BLAKE3 `X-Ctxir-Affinity-Key` ahead of different-prefix waiters (with anti-starvation `max_streak=4`, `X-Ctxir-Queue-Reordered: true`, `prefix_queue_reordered_total`). Verified live on `lfm3:latest` interleaved multi-agent fleet (`A1, B1, A2, B2` -> `A1, A2, B1, B2`, cutting total prefill compute by **-32.3%** and Agent-Alpha completion time by **-38.5%**).
+- **Opt-In `--inject-stream-usage` & Measured Upstream TTFT (`avg_ttft_ms`)**: injects `stream_options.include_usage=true` on streaming OpenAI requests when absent and tracks measured upstream Time-To-First-Token (`avg_ttft_ms` / `ctxir_proxy_avg_ttft_ms`).
+- **Real Upstream Response Headers & Full `ctxir-pulse` FinOps Propagation + Alerting**: emits CORS-exposed `X-Ctxir-Upstream-Prompt-Tokens` / `X-Ctxir-Upstream-Cached-Tokens` (parsed in `@ctxir/sdk`), forwards full tenant/token/cost/real-usage OTLP attributes into `ctxir-pulse` SQLite + `/ui` `(real)` vs `(sim)` display, and triggers `--alert-min-hit-ratio` webhooks on degraded `real_upstream_hit_ratio`.
+
 ## [1.16.0] - 2026-12-24
 
 Major Agent Harness, Ollama, `ctxir-mcp`, & Real Upstream Metrics Release — fixes real-world coding harness bugs (`dsh`, Cline, Aider, OpenCode, Goose, Roo, Codex CLI, Claude Code), adds live `ctxir-mcp` stdio/HTTP proxy & native Rust `ctxir-cli mcp`, adds `ctxir doctor`, HTTP/1.1 Keep-Alive, `--debug-requests`, and separates real upstream-reported KV-cache hits & reconciled USD savings from simulated estimates across all proxies, dashboards, SDKs, and VS Code/desktop UIs.

@@ -8,7 +8,7 @@
 //! decodes HTTP/1.1 chunked JSON & SSE responses incrementally, and exposes `/ui`,
 //! `/health`, `/metrics`, and `/metrics/prometheus`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
@@ -16,7 +16,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -37,7 +37,7 @@ const OPENAPI_JSON: &str = include_str!("openapi.json");
 const DASHBOARD_CSP: &str = "default-src 'self' 'unsafe-inline'; connect-src 'self' https://api.github.com; frame-ancestors 'none'";
 const CORS_ALLOW_METHODS: &str = "GET, POST, PUT, DELETE, OPTIONS";
 const CORS_ALLOW_HEADERS: &str = "Authorization, Content-Type, X-Ctxir-Api-Key, X-Ctxir-Tenant, X-Tenant-Id, x-api-key, anthropic-version, anthropic-beta";
-const CORS_EXPOSE_HEADERS: &str = "X-Ctxir-Auto-Healed, X-Ctxir-Extracted-Count, X-Ctxir-Stable-Prefix-Hash, X-Ctxir-Affinity-Key, X-Ctxir-Target-Replica, X-Ctxir-Sim-Cache-Hit, X-Ctxir-Est-Cost-Usd, X-Ctxir-Est-Savings-Usd, X-Ctxir-Upstream-Prompt-Tokens, X-Ctxir-Upstream-Cached-Tokens, X-Ctxir-Compacted-Tools, X-Ctxir-Diff-Healed-Lines, X-RateLimit-Limit, X-RateLimit-Remaining, X-Ctxir-Tenant-Tokens-Used, X-Ctxir-Tenant-Tokens-Remaining, X-Ctxir-Tenant-Tokens-Limit, X-Ctxir-Tenant-Budget-Used-Usd, X-Ctxir-Tenant-Budget-Remaining-Usd, X-Ctxir-Tenant-Budget-Limit-Usd, Retry-After";
+const CORS_EXPOSE_HEADERS: &str = "X-Ctxir-Auto-Healed, X-Ctxir-Extracted-Count, X-Ctxir-Stable-Prefix-Hash, X-Ctxir-Affinity-Key, X-Ctxir-Target-Replica, X-Ctxir-Sim-Cache-Hit, X-Ctxir-Est-Cost-Usd, X-Ctxir-Est-Savings-Usd, X-Ctxir-Upstream-Prompt-Tokens, X-Ctxir-Upstream-Cached-Tokens, X-Ctxir-Compacted-Tools, X-Ctxir-Diff-Healed-Lines, X-Ctxir-Queue-Reordered, X-RateLimit-Limit, X-RateLimit-Remaining, X-Ctxir-Tenant-Tokens-Used, X-Ctxir-Tenant-Tokens-Remaining, X-Ctxir-Tenant-Tokens-Limit, X-Ctxir-Tenant-Budget-Used-Usd, X-Ctxir-Tenant-Budget-Remaining-Usd, X-Ctxir-Tenant-Budget-Limit-Usd, Retry-After";
 
 #[derive(Debug, Clone)]
 pub struct ProxyConfig {
@@ -98,6 +98,10 @@ pub struct ProxyConfig {
     pub auto_diff_heal: bool,
     /// When > 0, enable epoch-pinned prefix-safe compaction for stale `role: "tool"` outputs exceeding this char threshold.
     pub compact_tool_chars: usize,
+    /// When > 0, only activate epoch tool compaction once raw estimated prompt tokens exceed this watermark (sticky `num_ctx` guard).
+    pub compact_above_tokens: usize,
+    /// When true, coalesce concurrent local LLM requests sharing the same KV prefix ahead of different-prefix waiters.
+    pub prefix_affinity_queue: bool,
     /// Auto-inject `stream_options: {"include_usage": true}` on streaming OpenAI `/v1/chat/completions` requests.
     pub inject_stream_usage: bool,
 }
@@ -138,6 +142,8 @@ impl Default for ProxyConfig {
             debug_requests: false,
             auto_diff_heal: true,
             compact_tool_chars: 0,
+            compact_above_tokens: 0,
+            prefix_affinity_queue: false,
             inject_stream_usage: false,
         }
     }
@@ -799,6 +805,16 @@ impl ProxyConfig {
                 cfg.compact_tool_chars = n;
             }
         }
+        if let Ok(v) = std::env::var("CTXIR_COMPACT_ABOVE_TOKENS") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                cfg.compact_above_tokens = n;
+            }
+        }
+        if let Ok(v) = std::env::var("CTXIR_PREFIX_AFFINITY_QUEUE") {
+            if matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes") {
+                cfg.prefix_affinity_queue = true;
+            }
+        }
         if let Ok(v) = std::env::var("CTXIR_INJECT_STREAM_USAGE") {
             if matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes") {
                 cfg.inject_stream_usage = true;
@@ -837,6 +853,7 @@ pub struct ProxyMetrics {
     pub diff_healed_lines_total: u64,
     pub compacted_tool_outputs_total: u64,
     pub compacted_chars_saved_total: u64,
+    pub prefix_queue_reordered_total: u64,
     ttft_sum_ms: f64,
     ttft_count: u64,
     sim_hit_sum: f64,
@@ -967,6 +984,10 @@ impl ProxyMetrics {
         self.compacted_chars_saved_total += chars_saved as u64;
     }
 
+    pub fn record_queue_reordered(&mut self) {
+        self.prefix_queue_reordered_total += 1;
+    }
+
     pub fn record_ttft(&mut self, ttft_ms: f64) {
         self.ttft_sum_ms += ttft_ms;
         self.ttft_count += 1;
@@ -1093,6 +1114,7 @@ impl ProxyMetrics {
             "diff_healed_lines_total": self.diff_healed_lines_total,
             "compacted_tool_outputs_total": self.compacted_tool_outputs_total,
             "compacted_chars_saved_total": self.compacted_chars_saved_total,
+            "prefix_queue_reordered_total": self.prefix_queue_reordered_total,
             "avg_ttft_ms": self.avg_ttft_ms(),
             "unique_stable_prefixes": self.unique_prefixes.len(),
             "requests_by_protocol": self.protocol_counts,
@@ -1194,6 +1216,9 @@ impl ProxyMetrics {
             "# HELP ctxir_proxy_compacted_chars_saved_total Characters eliminated by checkpoint-batched tool output compaction.".to_owned(),
             "# TYPE ctxir_proxy_compacted_chars_saved_total counter".to_owned(),
             format!("ctxir_proxy_compacted_chars_saved_total {}", self.compacted_chars_saved_total),
+            "# HELP ctxir_proxy_prefix_queue_reordered_total Concurrent requests reordered to coalesce identical KV prefixes.".to_owned(),
+            "# TYPE ctxir_proxy_prefix_queue_reordered_total counter".to_owned(),
+            format!("ctxir_proxy_prefix_queue_reordered_total {}", self.prefix_queue_reordered_total),
             "# HELP ctxir_proxy_avg_ttft_ms Rolling average measured upstream Time-To-First-Token / first-byte latency in milliseconds.".to_owned(),
             "# TYPE ctxir_proxy_avg_ttft_ms gauge".to_owned(),
             format!("ctxir_proxy_avg_ttft_ms {:.2}", self.avg_ttft_ms()),
@@ -1567,12 +1592,155 @@ fn compact_tool_outputs_checkpoint(
     (out, compacted_count, chars_saved)
 }
 
+fn estimate_messages_tokens(messages: &[Value]) -> usize {
+    let mut total_chars = 0usize;
+    for msg in messages {
+        if let Some(obj) = msg.as_object() {
+            if let Some(c) = obj.get("content") {
+                match c {
+                    Value::String(s) => total_chars += s.chars().count(),
+                    Value::Array(parts) => {
+                        for p in parts {
+                            if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
+                                total_chars += t.chars().count();
+                            } else {
+                                total_chars += p.to_string().chars().count();
+                            }
+                        }
+                    }
+                    Value::Null => {}
+                    other => total_chars += other.to_string().chars().count(),
+                }
+            }
+            if let Some(tc) = obj.get("tool_calls") {
+                if !tc.is_null() {
+                    total_chars += tc.to_string().chars().count();
+                }
+            }
+        } else {
+            total_chars += msg.to_string().chars().count();
+        }
+    }
+    if total_chars == 0 {
+        0
+    } else {
+        total_chars.div_ceil(4).max(1)
+    }
+}
+
+struct PrefixQueueState {
+    in_flight: bool,
+    last_key: Option<String>,
+    streak: usize,
+    next_id: u64,
+    waiters: VecDeque<(u64, String)>,
+    granted: Option<(u64, bool)>,
+}
+
+struct PrefixAffinityScheduler {
+    max_streak: usize,
+    state: Mutex<PrefixQueueState>,
+    cond: Condvar,
+}
+
+struct PrefixQueueGuard<'a> {
+    scheduler: &'a PrefixAffinityScheduler,
+}
+
+impl Drop for PrefixQueueGuard<'_> {
+    fn drop(&mut self) {
+        self.scheduler.release();
+    }
+}
+
+impl PrefixAffinityScheduler {
+    fn new(max_streak: usize) -> Self {
+        Self {
+            max_streak: max_streak.max(1),
+            state: Mutex::new(PrefixQueueState {
+                in_flight: false,
+                last_key: None,
+                streak: 0,
+                next_id: 1,
+                waiters: VecDeque::new(),
+                granted: None,
+            }),
+            cond: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self, affinity_key: &str) -> (PrefixQueueGuard<'_>, bool) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.in_flight && st.waiters.is_empty() {
+            st.in_flight = true;
+            if st.last_key.as_deref() == Some(affinity_key) {
+                st.streak += 1;
+            } else {
+                st.last_key = Some(affinity_key.to_owned());
+                st.streak = 1;
+            }
+            return (PrefixQueueGuard { scheduler: self }, false);
+        }
+
+        let ticket = st.next_id;
+        st.next_id += 1;
+        st.waiters.push_back((ticket, affinity_key.to_owned()));
+        while st.granted.map(|(t, _)| t) != Some(ticket) {
+            st = self.cond.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        let (_, reordered) = st.granted.take().unwrap_or((ticket, false));
+        (PrefixQueueGuard { scheduler: self }, reordered)
+    }
+
+    fn release(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.waiters.is_empty() {
+            st.in_flight = false;
+            st.granted = None;
+            return;
+        }
+        let mut chosen_idx = 0usize;
+        let mut reordered = false;
+        if let Some(ref last) = st.last_key {
+            if st.streak < self.max_streak {
+                if let Some(idx) = st.waiters.iter().position(|(_, k)| k == last) {
+                    chosen_idx = idx;
+                    reordered = idx > 0;
+                }
+            }
+        }
+        let (ticket, key) = st.waiters.remove(chosen_idx).expect("non-empty waiters");
+        if st.last_key.as_deref() == Some(key.as_str()) {
+            st.streak += 1;
+        } else {
+            st.last_key = Some(key);
+            st.streak = 1;
+        }
+        st.granted = Some((ticket, reordered));
+        self.cond.notify_all();
+    }
+}
+
 fn heal_chat_messages_losslessly(
     raw_msgs: &[Value],
     extract_volatile: bool,
     mut diff_healer: Option<&mut PrefixDiffHealer>,
     compact_tool_chars: usize,
+    compact_above_tokens: usize,
 ) -> (Vec<Value>, Vec<Value>, Vec<String>, usize, usize, usize) {
+    let eff_compact_chars = if compact_above_tokens > 0 {
+        if estimate_messages_tokens(raw_msgs) > compact_above_tokens {
+            if compact_tool_chars > 0 {
+                compact_tool_chars
+            } else {
+                600
+            }
+        } else {
+            0
+        }
+    } else {
+        compact_tool_chars
+    };
     let mut healed: Vec<Value> = Vec::with_capacity(raw_msgs.len() + 1);
     let mut extracted: Vec<String> = Vec::new();
     let mut diff_extracted = 0usize;
@@ -1623,7 +1791,7 @@ fn heal_chat_messages_losslessly(
     }
 
     let (healed_no_ephemeral, comp_tools, comp_chars) =
-        compact_tool_outputs_checkpoint(healed, compact_tool_chars);
+        compact_tool_outputs_checkpoint(healed, eff_compact_chars);
 
     let mut healed_wire = healed_no_ephemeral.clone();
     if !extracted.is_empty() {
@@ -1858,6 +2026,7 @@ fn heal_proxy_payload_with_state(
                 config.extract_volatile_ephemerals,
                 active_diff,
                 config.compact_tool_chars,
+                config.compact_above_tokens,
             );
             norm_msgs = no_eph;
             precomputed_wire_msgs = Some(wire_msgs);
@@ -1882,6 +2051,7 @@ fn heal_proxy_payload_with_state(
                 config.extract_volatile_ephemerals,
                 active_diff,
                 config.compact_tool_chars,
+                config.compact_above_tokens,
             );
             norm_msgs = no_eph;
             precomputed_wire_msgs = Some(wire_msgs);
@@ -3120,6 +3290,7 @@ struct SharedState {
     tls_config: Arc<ClientConfig>,
     simulator: Mutex<PrefixCacheSimulator>,
     diff_healer: Mutex<PrefixDiffHealer>,
+    prefix_scheduler: PrefixAffinityScheduler,
     metrics: Mutex<ProxyMetrics>,
 }
 
@@ -4619,6 +4790,23 @@ fn handle_single_request(
         m.record_passthrough();
     }
 
+    let _prefix_queue_guard = if state.config.prefix_affinity_queue
+        && method == "POST"
+        && detect_route_protocol(&path).is_some()
+    {
+        let q_key = affinity_key.as_deref().unwrap_or(clean_path);
+        let (guard, reordered) = state.prefix_scheduler.acquire(q_key);
+        if reordered {
+            if let Ok(mut m) = state.metrics.lock() {
+                m.record_queue_reordered();
+            }
+            ctxir_resp_headers.push(("X-Ctxir-Queue-Reordered".to_owned(), "true".to_owned()));
+        }
+        Some(guard)
+    } else {
+        None
+    };
+
     // Rank upstream replicas via BLAKE3 Rendezvous Hashing (HRW), placing proactively-healthy
     // replicas first and demoting known-unhealthy replicas to last-resort failover.
     let candidate_order: Vec<&ParsedUpstream> = if state.upstreams.len() > 1 {
@@ -5150,6 +5338,7 @@ impl ProxyServer {
             tls_config,
             simulator: Mutex::new(simulator),
             diff_healer: Mutex::new(PrefixDiffHealer::default()),
+            prefix_scheduler: PrefixAffinityScheduler::new(4),
             metrics: Mutex::new(metrics),
         });
         let stop_flag = Arc::new(AtomicBool::new(false));

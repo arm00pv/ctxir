@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import hashlib
 import threading
+from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Iterator
 
 
 @dataclass
@@ -196,3 +198,115 @@ def compact_tool_outputs_checkpoint(
         out.append(msg)
 
     return out, compacted_count, chars_saved
+
+
+def estimate_messages_tokens(messages: list[Any]) -> int:
+    """Fast deterministic token estimate (~4 chars/token) over raw incoming chat messages.
+
+    Used by `--compact-above-tokens` against the UNCOMPACTED incoming message list so
+    watermark activation is strictly monotonic across a growing session (never un-compacting
+    earlier turns and thrashing the KV cache!).
+    """
+    total_chars = 0
+    for msg in messages:
+        if not isinstance(msg, dict):
+            total_chars += len(str(msg))
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            total_chars += len(content)
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    total_chars += len(part["text"])
+                else:
+                    total_chars += len(str(part))
+        elif content is not None:
+            total_chars += len(str(content))
+        tc = msg.get("tool_calls")
+        if tc:
+            total_chars += len(str(tc))
+    return max(1, (total_chars + 3) // 4) if total_chars > 0 else 0
+
+
+class PrefixAffinityScheduler:
+    """Single-slot prefix-coalescing request queue for local runners (Ollama / single-GPU vLLM).
+
+    When multiple agents concurrently hit a single-slot local LLM server in interleaved order
+    (e.g. `A1, B1, A2, B2`), FIFO dispatch thrashes the KV cache on every turn (0% hit rate).
+    This scheduler dispatches queued waiters matching `last_affinity_key` first (subject to an
+    anti-starvation cap `max_streak`), turning `A1, B1, A2, B2` into `A1 -> A2 -> B1 -> B2`!
+    """
+
+    def __init__(self, *, max_streak: int = 4) -> None:
+        self.max_streak = max(1, int(max_streak))
+        self._cond = threading.Condition()
+        self._in_flight = False
+        self._last_key: str | None = None
+        self._streak = 0
+        self._next_id = 1
+        self._waiters: deque[tuple[int, str]] = deque()
+        self._granted: tuple[int, bool] | None = None
+
+    def acquire(self, affinity_key: str) -> bool:
+        """Acquire the upstream dispatch slot. Returns `True` if reordered for KV affinity."""
+        with self._cond:
+            if not self._in_flight and not self._waiters:
+                self._in_flight = True
+                if self._last_key == affinity_key:
+                    self._streak += 1
+                else:
+                    self._last_key = affinity_key
+                    self._streak = 1
+                return False
+
+            ticket = self._next_id
+            self._next_id += 1
+            self._waiters.append((ticket, affinity_key))
+            while self._granted is None or self._granted[0] != ticket:
+                self._cond.wait()
+            _, reordered = self._granted
+            self._granted = None
+            return reordered
+
+    def release(self) -> None:
+        """Release the active slot and wake the best prefix-matching waiter."""
+        with self._cond:
+            if not self._waiters:
+                self._in_flight = False
+                self._granted = None
+                return
+
+            chosen_idx = 0
+            reordered = False
+            if self._last_key is not None and self._streak < self.max_streak:
+                for idx, (_, key) in enumerate(self._waiters):
+                    if key == self._last_key:
+                        chosen_idx = idx
+                        reordered = idx > 0
+                        break
+
+            # Pop the chosen waiter from deque
+            if chosen_idx == 0:
+                ticket, key = self._waiters.popleft()
+            else:
+                items = list(self._waiters)
+                ticket, key = items.pop(chosen_idx)
+                self._waiters = deque(items)
+
+            if self._last_key == key:
+                self._streak += 1
+            else:
+                self._last_key = key
+                self._streak = 1
+
+            self._granted = (ticket, reordered)
+            self._cond.notify_all()
+
+    @contextmanager
+    def slot(self, affinity_key: str) -> Iterator[bool]:
+        reordered = self.acquire(affinity_key)
+        try:
+            yield reordered
+        finally:
+            self.release()

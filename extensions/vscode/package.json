@@ -2,7 +2,7 @@
   "name": "ctxir-vscode",
   "displayName": "ctxir — Prefix-Cache AI Proxy & FinOps",
   "description": "Live KV-cache hit gauge, one-click prompt prefix-heal inspector, multi-tenant FinOps cost/savings view, and policy hot-reload for ctxir in VS Code & Cursor.",
-  "version": "1.16.0",
+  "version": "1.17.0",
   "publisher": "arm00pv",
   "license": "Apache-2.0",
   "repository": {

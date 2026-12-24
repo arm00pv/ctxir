@@ -103,7 +103,12 @@ from ctxir.orchestrator import (
     async_fan_out_subagents,
     fan_out_subagents,
 )
-from ctxir.prefix_healer import PrefixDiffHealer, compact_tool_outputs_checkpoint
+from ctxir.prefix_healer import (
+    PrefixAffinityScheduler,
+    PrefixDiffHealer,
+    compact_tool_outputs_checkpoint,
+    estimate_messages_tokens,
+)
 from ctxir.proxy import (
     CtxirProxyServer,
     ModelPricingOverride,
@@ -286,4 +291,4 @@ __all__ = [
     "wrap_openai_client",
 ]
 
-__version__ = "1.16.0"
+__version__ = "1.17.0"

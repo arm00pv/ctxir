@@ -48,7 +48,7 @@ _CORS_EXPOSE_HEADERS = (
     "X-Ctxir-Affinity-Key, X-Ctxir-Target-Replica, X-Ctxir-Sim-Cache-Hit, "
     "X-Ctxir-Est-Cost-Usd, X-Ctxir-Est-Savings-Usd, "
     "X-Ctxir-Upstream-Prompt-Tokens, X-Ctxir-Upstream-Cached-Tokens, "
-    "X-Ctxir-Compacted-Tools, X-Ctxir-Diff-Healed-Lines, "
+    "X-Ctxir-Compacted-Tools, X-Ctxir-Diff-Healed-Lines, X-Ctxir-Queue-Reordered, "
     "X-RateLimit-Limit, X-RateLimit-Remaining, X-Ctxir-Tenant-Tokens-Used, "
     "X-Ctxir-Tenant-Tokens-Remaining, X-Ctxir-Tenant-Tokens-Limit, "
     "X-Ctxir-Tenant-Budget-Used-Usd, X-Ctxir-Tenant-Budget-Remaining-Usd, "
@@ -626,6 +626,8 @@ class ProxyConfig:
     debug_requests: bool = False
     auto_diff_heal: bool = True
     compact_tool_chars: int = 0
+    compact_above_tokens: int = 0
+    prefix_affinity_queue: bool = False
     inject_stream_usage: bool = False
     trace_recorder: TraceRecorder | None = None
 
@@ -647,6 +649,12 @@ class ProxyConfig:
             "yes",
         )
         env_compact_tools = int(os.environ.get("CTXIR_COMPACT_TOOL_CHARS") or "0")
+        env_compact_above = int(os.environ.get("CTXIR_COMPACT_ABOVE_TOKENS") or "0")
+        env_prefix_queue = os.environ.get("CTXIR_PREFIX_AFFINITY_QUEUE", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
         env_inject_usage = os.environ.get("CTXIR_INJECT_STREAM_USAGE", "").strip().lower() in (
             "1",
             "true",
@@ -707,6 +715,8 @@ class ProxyConfig:
             "debug_requests": env_debug,
             "auto_diff_heal": not env_no_diff,
             "compact_tool_chars": env_compact_tools,
+            "compact_above_tokens": env_compact_above,
+            "prefix_affinity_queue": env_prefix_queue,
             "inject_stream_usage": env_inject_usage,
             "trace_recorder": recorder,
         }
@@ -749,6 +759,7 @@ class ProxyMetrics:
     diff_healed_lines_total: int = 0
     compacted_tool_outputs_total: int = 0
     compacted_chars_saved_total: int = 0
+    prefix_queue_reordered_total: int = 0
     _ttft_sum_ms: float = 0.0
     _ttft_count: int = 0
     _sim_hit_sum: float = 0.0
@@ -944,6 +955,10 @@ class ProxyMetrics:
             self.requests_total += 1
             self.error_requests += 1
 
+    def record_queue_reordered(self) -> None:
+        with self._lock:
+            self.prefix_queue_reordered_total += 1
+
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
             avg_hit = (
@@ -987,6 +1002,7 @@ class ProxyMetrics:
                 "diff_healed_lines_total": self.diff_healed_lines_total,
                 "compacted_tool_outputs_total": self.compacted_tool_outputs_total,
                 "compacted_chars_saved_total": self.compacted_chars_saved_total,
+                "prefix_queue_reordered_total": self.prefix_queue_reordered_total,
                 "avg_ttft_ms": (
                     round(self._ttft_sum_ms / self._ttft_count, 2)
                     if self._ttft_count > 0
@@ -1097,6 +1113,9 @@ class ProxyMetrics:
             "# HELP ctxir_proxy_compacted_chars_saved_total Characters eliminated by checkpoint-batched tool output compaction.",
             "# TYPE ctxir_proxy_compacted_chars_saved_total counter",
             f"ctxir_proxy_compacted_chars_saved_total {snap['compacted_chars_saved_total']}",
+            "# HELP ctxir_proxy_prefix_queue_reordered_total Concurrent requests reordered to coalesce identical KV prefixes.",
+            "# TYPE ctxir_proxy_prefix_queue_reordered_total counter",
+            f"ctxir_proxy_prefix_queue_reordered_total {snap['prefix_queue_reordered_total']}",
             "# HELP ctxir_proxy_avg_ttft_ms Rolling average measured upstream Time-To-First-Token / first-byte latency in milliseconds.",
             "# TYPE ctxir_proxy_avg_ttft_ms gauge",
             f"ctxir_proxy_avg_ttft_ms {snap['avg_ttft_ms']:.2f}",
@@ -1222,9 +1241,20 @@ def _heal_chat_messages_losslessly(
     *,
     diff_healer: Any = None,
     compact_tool_chars: int = 0,
-) -> tuple[list[Any], int, int, int]:
+    compact_above_tokens: int = 0,
+) -> tuple[list[Any], list[Any], list[str], int, int, int]:
     from ctxir.adapters import _split_volatile_lines
-    from ctxir.prefix_healer import compact_tool_outputs_checkpoint
+    from ctxir.prefix_healer import compact_tool_outputs_checkpoint, estimate_messages_tokens
+
+    raw_est_tokens = estimate_messages_tokens(raw_msgs) if compact_above_tokens > 0 else 0
+    if compact_above_tokens > 0:
+        eff_compact_chars = (
+            (compact_tool_chars if compact_tool_chars > 0 else 600)
+            if raw_est_tokens > compact_above_tokens
+            else 0
+        )
+    else:
+        eff_compact_chars = compact_tool_chars
 
     healed: list[Any] = []
     extracted: list[str] = []
@@ -1260,9 +1290,9 @@ def _heal_chat_messages_losslessly(
 
     compacted_tools = 0
     chars_saved = 0
-    if compact_tool_chars > 0:
+    if eff_compact_chars > 0:
         healed, compacted_tools, chars_saved = compact_tool_outputs_checkpoint(
-            healed, max_tool_chars=compact_tool_chars
+            healed, max_tool_chars=eff_compact_chars
         )
 
     healed_no_ephemeral = list(healed)
@@ -1399,6 +1429,7 @@ def heal_proxy_payload(
             config.extract_volatile_ephemerals,
             diff_healer=active_diff,
             compact_tool_chars=config.compact_tool_chars,
+            compact_above_tokens=config.compact_above_tokens,
         )
         norm_msgs = [_coerce_message_dict(m) for m in (healed_no_ephemeral if (diff_lines or comp_tools) else raw_msgs)]
         max_tokens = body.get("max_tokens")
@@ -1768,9 +1799,10 @@ def _build_handler_class(
     pricing_profile: str = "vllm",
     audit_logger: _AuditLogger | None = None,
 ) -> type[BaseHTTPRequestHandler]:
-    from ctxir.prefix_healer import PrefixDiffHealer
+    from ctxir.prefix_healer import PrefixAffinityScheduler, PrefixDiffHealer
 
     diff_healer = PrefixDiffHealer() if config.auto_diff_heal else None
+    prefix_scheduler = PrefixAffinityScheduler() if config.prefix_affinity_queue else None
 
     def _resolve_policy(tenant: str) -> ResolvedTenantPolicy:
         if policy_state is not None:
@@ -1838,6 +1870,15 @@ def _build_handler_class(
             self.wfile.write(raw)
 
         def _forward_request(self, method: str) -> None:
+            self._queue_acquired = False
+            try:
+                self._forward_request_inner(method)
+            finally:
+                if self._queue_acquired and prefix_scheduler is not None:
+                    self._queue_acquired = False
+                    prefix_scheduler.release()
+
+        def _forward_request_inner(self, method: str) -> None:
             req_start_ns = time.time_ns()
             clean_path = self.path.split("?", 1)[0]
             if method == "OPTIONS" and config.cors_allow_origin:
@@ -2535,6 +2576,17 @@ def _build_handler_class(
                 ctxir_resp_headers["X-Ctxir-Sim-Cache-Hit"] = (
                     f"{audit.simulated_cache_hit_ratio:.4f}"
                 )
+
+            if (
+                prefix_scheduler is not None
+                and method == "POST"
+                and _detect_route_protocol(self.path) is not None
+            ):
+                queue_reordered = prefix_scheduler.acquire(affinity_key or clean_path)
+                self._queue_acquired = True
+                if queue_reordered:
+                    metrics.record_queue_reordered()
+                    ctxir_resp_headers["X-Ctxir-Queue-Reordered"] = "true"
 
             last_connect_exc: Exception | None = None
             for attempt, replica_base in enumerate(candidate_replicas):

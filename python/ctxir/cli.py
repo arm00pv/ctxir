@@ -292,6 +292,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Enable epoch-pinned prefix-safe compaction for stale tool outputs larger than N chars (env: CTXIR_COMPACT_TOOL_CHARS)",
     )
     p_proxy.add_argument(
+        "--compact-above-tokens",
+        type=int,
+        default=None,
+        help="Only activate epoch tool compaction once raw prompt exceeds N tokens (sticky num_ctx guard, env: CTXIR_COMPACT_ABOVE_TOKENS)",
+    )
+    p_proxy.add_argument(
+        "--prefix-affinity-queue",
+        action="store_true",
+        default=None,
+        help="Coalesce concurrent local LLM requests sharing the same KV prefix before different-prefix waiters (env: CTXIR_PREFIX_AFFINITY_QUEUE)",
+    )
+    p_proxy.add_argument(
         "--inject-stream-usage",
         action="store_true",
         default=None,
@@ -657,6 +669,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             debug_requests=True if args.debug_requests else None,
             auto_diff_heal=False if args.no_auto_diff_heal else None,
             compact_tool_chars=args.compact_tool_chars,
+            compact_above_tokens=args.compact_above_tokens,
+            prefix_affinity_queue=True if args.prefix_affinity_queue else None,
             inject_stream_usage=True if args.inject_stream_usage else None,
             trace_recorder=recorder,
         )
