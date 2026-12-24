@@ -94,6 +94,7 @@ from ctxir.proxy import (
     parse_otlp_headers,
     resolve_pricing_profile,
 )
+from ctxir.pulse import CtxirPulseServer, PulseConfig, PulseStore
 from ctxir.runtime import (
     AdaptiveSession,
     AsyncAdaptiveSession,
@@ -146,6 +147,7 @@ __all__ = [
     "CtxirLangChainRunnable",
     "CtxirOpenAIClient",
     "CtxirProxyServer",
+    "CtxirPulseServer",
     "Divergence",
     "EscalationPolicy",
     "EscalationRouter",
@@ -180,6 +182,8 @@ __all__ = [
     "ProviderResponse",
     "ProxyConfig",
     "ProxyMetrics",
+    "PulseConfig",
+    "PulseStore",
     "RequestSimResult",
     "ResolvedTenantPolicy",
     "RoutingDecision",

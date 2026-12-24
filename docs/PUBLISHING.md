@@ -13,6 +13,7 @@ This guide covers the exact registration steps to publish `ctxir` across every m
 | **crates.io** (`ctxir-core`, `ctxir-cli`, `ctxir-proxy`) | `ENABLE_CRATES_PUBLISH=true` | `CARGO_REGISTRY_TOKEN` | `.github/workflows/release.yml` |
 | **VS Code Marketplace** (`ctxir-vscode`) | `ENABLE_VSCE_PUBLISH=true` | `VSCE_PAT` | `.github/workflows/release.yml` |
 | **Open VSX** (Cursor / Windsurf / VSCodium) | `ENABLE_OVSX_PUBLISH=true` | `OVSX_PAT` | `.github/workflows/release.yml` |
+| **Homebrew Tap & Scoop Bucket** (`arm00pv/homebrew-tap`, `arm00pv/scoop-bucket`) | `ENABLE_TAP_PUBLISH=true` | `TAP_GITHUB_TOKEN` (PAT with `contents: write` on tap/bucket repos) | `.github/workflows/release.yml` |
 
 ---
 

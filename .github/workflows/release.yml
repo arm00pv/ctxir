@@ -206,3 +206,48 @@ jobs:
         env:
           OVSX_PAT: ${{ secrets.OVSX_PAT }}
         run: npx -y ovsx publish dist/*.vsix
+
+  publish_taps:
+    needs: [build_binaries, publish_release]
+    if: startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_TAP_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Download SHA256SUMS.txt from GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p dist
+          gh release download "${GITHUB_REF_NAME}" -p SHA256SUMS.txt -D dist
+      - name: Generate Homebrew & Scoop manifests and push to companion repos
+        env:
+          TAP_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          python scripts/generate_manifests.py \
+            --version "${VERSION}" \
+            --checksums-file dist/SHA256SUMS.txt \
+            --out-dir generated
+          git config --global user.name "ctxir-release-bot"
+          git config --global user.email "release-bot@users.noreply.github.com"
+
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/arm00pv/homebrew-tap.git" /tmp/homebrew-tap
+          cp generated/homebrew/ctxir.rb /tmp/homebrew-tap/Formula/ctxir.rb
+          cd /tmp/homebrew-tap
+          if ! git diff --quiet; then
+            git add Formula/ctxir.rb
+            git commit -m "chore: bump ctxir formula to v${VERSION}"
+            git push origin main
+          fi
+
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/arm00pv/scoop-bucket.git" /tmp/scoop-bucket
+          cp "${GITHUB_WORKSPACE}/generated/scoop/ctxir.json" /tmp/scoop-bucket/bucket/ctxir.json
+          cd /tmp/scoop-bucket
+          if ! git diff --quiet; then
+            git add bucket/ctxir.json
+            git commit -m "chore: bump ctxir scoop manifest to v${VERSION}"
+            git push origin main
+          fi

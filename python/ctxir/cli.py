@@ -13,10 +13,12 @@ from ctxir import (
     CompileOptions,
     ContextFrame,
     CtxirProxyServer,
+    CtxirPulseServer,
     GateThresholds,
     PrefixCacheSimulator,
     PricingModel,
     ProxyConfig,
+    PulseConfig,
     TraceRecorder,
     check_for_update,
     compare_workloads,
@@ -52,7 +54,7 @@ def _pricing_by_name(name: str) -> PricingModel:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="ctxir",
-        description="Prefix-cache-safe Context IR CLI (lint, diff, sim, gate, compile, tokens, proxy, update)",
+        description="Prefix-cache-safe Context IR CLI (lint, diff, sim, gate, compile, tokens, proxy, pulse, update)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -337,6 +339,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Optional path to write a Pull Request Markdown report (e.g. report.md)",
     )
     p_gate.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+
+    p_pulse = sub.add_parser(
+        "pulse",
+        help="Run the ctxir-pulse self-hosted FinOps collector & policy control plane server",
+    )
+    p_pulse.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    p_pulse.add_argument("--port", type=int, default=8790, help="Bind port (default: 8790)")
+    p_pulse.add_argument("--db", default="ctxir-pulse.sqlite3", help="SQLite database path (default: ctxir-pulse.sqlite3)")
+    p_pulse.add_argument("--webhook-secret", default=None, help="Optional HMAC-SHA256 secret to verify /ingest/webhook")
+    p_pulse.add_argument("--admin-api-key", default=None, help="Optional X-Ctxir-Api-Key protecting /api/* and /ingest/audit")
+    p_pulse.add_argument("--cors-origin", default=None, help="Optional CORS Access-Control-Allow-Origin")
 
     args = parser.parse_args(argv)
 
@@ -643,6 +656,29 @@ def main(argv: Sequence[str] | None = None) -> int:
             for v in report.violations:
                 print(f"  - {v}")
         return 0 if report.passed else 1
+
+    if args.command == "pulse":
+        pulse_cfg = PulseConfig(
+            host=args.host,
+            port=args.port,
+            db_path=args.db,
+            webhook_secret=args.webhook_secret,
+            admin_api_key=args.admin_api_key,
+            cors_allow_origin=args.cors_origin,
+        )
+        server = CtxirPulseServer(pulse_cfg)
+        print(
+            f"ctxir-pulse listening on http://{pulse_cfg.host}:{pulse_cfg.port} "
+            f"(db={pulse_cfg.db_path}, ui=/ui)",
+            flush=True,
+        )
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.shutdown()
+        return 0
 
     return 1
 
