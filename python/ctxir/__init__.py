@@ -52,6 +52,7 @@ from ctxir._core import (
 from ctxir.adapters import ContextMiddleware, MiddlewareAudit, messages_to_frame
 from ctxir.flow import (
     FlowAgent,
+    FlowParallelGroup,
     FlowRunResult,
     FlowState,
     FlowStepRecord,
@@ -153,6 +154,7 @@ __all__ = [
     "ExecutionTracker",
     "FanOutReport",
     "FlowAgent",
+    "FlowParallelGroup",
     "FlowRunResult",
     "FlowState",
     "FlowStepRecord",

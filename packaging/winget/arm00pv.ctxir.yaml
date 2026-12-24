@@ -1,0 +1,30 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
+PackageIdentifier: arm00pv.ctxir
+PackageVersion: 1.13.0
+PackageLocale: en-US
+Publisher: arm00pv
+PublisherUrl: https://github.com/arm00pv/ctxir
+PackageName: ctxir
+PackageUrl: https://github.com/arm00pv/ctxir
+License: Apache-2.0
+LicenseUrl: https://github.com/arm00pv/ctxir/blob/main/LICENSE
+ShortDescription: Prefix-cache-safe Context IR CLI and zero-dependency Rust LLM reverse-proxy sidecar
+Tags:
+  - ai
+  - llm
+  - kv-cache
+  - proxy
+  - finops
+Installers:
+  - Architecture: x64
+    InstallerType: zip
+    NestedInstallerType: portable
+    NestedInstallerFiles:
+      - RelativeFilePath: ctxir.exe
+        PortableCommandAlias: ctxir
+      - RelativeFilePath: ctxir-proxy.exe
+        PortableCommandAlias: ctxir-proxy
+    InstallerUrl: https://github.com/arm00pv/ctxir/releases/download/v1.13.0/ctxir-bins-windows-x86_64.zip
+    InstallerSha256: EBE2C8AEE5777956C924F5EF5A6BA7F971DCA025185776E19498DA1863594A64
+ManifestType: singleton
+ManifestVersion: 1.6.0

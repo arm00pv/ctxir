@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.arm00pv.CtxirDesk</id>
+  <name>ctxir-desk</name>
+  <summary>Prefix-cache AI proxy workbench, prompt flamegraphs, and local FinOps monitor</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+  <description>
+    <p>
+      ctxir-desk is the native desktop workbench for ctxir — bundling the zero-dependency
+      Rust ctxir-proxy reverse proxy and live Web UI dashboard for real-time KV-cache hit
+      telemetry, prompt prefix auto-healing inspection, and multi-tenant USD FinOps governance.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.arm00pv.CtxirDesk.desktop</launchable>
+  <url type="homepage">https://github.com/arm00pv/ctxir</url>
+  <url type="bugtracker">https://github.com/arm00pv/ctxir/issues</url>
+  <developer id="io.github.arm00pv">
+    <name>arm00pv</name>
+  </developer>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="1.13.0" date="2026-12-24" />
+  </releases>
+</component>

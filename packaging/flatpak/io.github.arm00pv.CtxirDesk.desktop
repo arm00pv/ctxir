@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=ctxir-desk
+Comment=Prefix-cache AI proxy workbench and local FinOps monitor
+Exec=ctxir-desk
+Icon=io.github.arm00pv.CtxirDesk
+Terminal=false
+Categories=Development;Utility;
+Keywords=AI;LLM;KV-Cache;Proxy;FinOps;ctxir;
