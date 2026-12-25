@@ -1,0 +1,32 @@
+{
+  "schema": "ctxir-flow.trace.v1",
+  "flow_name": "pr-reviewer",
+  "task": "Verify rate-limiting PR",
+  "root_prefix_hash": "6bf50877198a734f0123456789abcdef",
+  "tools_fingerprint": "890d80fec80e26cf0123456789abcdef",
+  "root_prefix_preserved": true,
+  "total_cost_usd": 0.0018,
+  "total_savings_usd": 0.0074,
+  "total_prompt_tokens": 4120,
+  "total_cached_tokens": 3740,
+  "avg_sim_cache_hit_ratio": 0.62,
+  "avg_warm_sim_cache_hit_ratio": 0.928,
+  "steps": [
+    {
+      "agent": "security_auditor",
+      "model": "deepseek-v4.1-flash:1214-cloud",
+      "prompt_tokens": 2050,
+      "sim_cache_hit_ratio": 0.0,
+      "latency_ms": 476.0,
+      "ttft_ms": 351.0
+    },
+    {
+      "agent": "release_summarizer",
+      "model": "deepseek-v4.1-flash:1214-cloud",
+      "prompt_tokens": 2070,
+      "sim_cache_hit_ratio": 0.928,
+      "latency_ms": 432.0,
+      "ttft_ms": 308.0
+    }
+  ]
+}

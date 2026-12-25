@@ -1,43 +1,48 @@
 name: "ctxir-gate — KV-Cache & FinOps PR Gate"
-description: "Prevent prompt changes from silently busting LLM KV-cache prefixes or inflating inference costs on every Pull Request."
+description: "Block Pull Requests that silently bust LLM KV-cache prefixes or inflate inference costs across ctxir & ctxir-flow traces."
+author: "ctxir contributors"
 branding:
   icon: "shield"
   color: "orange"
 
 inputs:
   candidate:
-    description: "Path to candidate prompt/frame trace (JSON or JSONL)"
+    description: "Path to candidate trace (ctxir JSON/JSONL frame trace OR ctxir-flow.trace.v1 JSON)"
     required: true
   baseline:
-    description: "Optional path to baseline trace (JSON or JSONL) for cost and prefix diff"
+    description: "Optional path to baseline trace for cost and prefix regression diff"
     required: false
     default: ""
   pricing:
-    description: "Pricing profile (vllm, openai, or anthropic)"
+    description: "Pricing profile for frame traces (vllm, openai, or anthropic)"
     required: false
     default: "anthropic"
   min-hit-ratio:
     description: "Minimum required KV-cache hit ratio between 0.0 and 1.0"
     required: false
-    default: "0.5"
+    default: "0.70"
+  max-cost-usd:
+    description: "Optional hard maximum run cost in USD (for ctxir-flow traces)"
+    required: false
+    default: ""
   max-cost-increase-pct:
     description: "Optional max allowed USD cost increase percentage vs baseline (e.g. 10)"
     required: false
     default: ""
   max-lint-errors:
-    description: "Maximum allowed cache-busting lint errors (-1 disables lint gating)"
+    description: "Maximum allowed cache-busting lint errors for frame traces (-1 disables)"
     required: false
     default: "0"
   compare-healed:
-    description: "Compare candidate against ctxir auto-healed potential ('true' or 'false')"
+    description: "Compare frame candidate against ctxir auto-healed potential ('true' or 'false')"
     required: false
     default: "true"
   ctxir-install-spec:
-    description: "Pip package specification for ctxir (default: ctxir)"
+    description: "Pip package specification for ctxir (default: ctxir>=1.18.0)"
     required: false
-    default: "ctxir"
+    default: "ctxir>=1.18.0"
   comment-pr:
-    description: "Post Markdown summary as a Pull Request comment when running on pull_request ('true' or 'false')"
+    description: "Post/update Markdown summary as a Pull Request comment on pull_request ('true' or 'false')"
     required: false
     default: "true"
 
@@ -53,7 +58,7 @@ runs:
   using: "composite"
   steps:
     - name: Ensure Python is available
-      uses: actions/setup-python@v7
+      uses: actions/setup-python@v6
       with:
         python-version: "3.12"
 
@@ -79,6 +84,9 @@ runs:
         if [ -n "${{ inputs.baseline }}" ]; then
           ARGS+=(--baseline "${{ inputs.baseline }}")
         fi
+        if [ -n "${{ inputs.max-cost-usd }}" ]; then
+          ARGS+=(--max-cost-usd "${{ inputs.max-cost-usd }}")
+        fi
         if [ -n "${{ inputs.max-cost-increase-pct }}" ]; then
           ARGS+=(--max-cost-increase-pct "${{ inputs.max-cost-increase-pct }}")
         fi
@@ -87,7 +95,7 @@ runs:
         fi
 
         set +e
-        python -m ctxir gate "${ARGS[@]}"
+        python "${{ github.action_path }}/gate_runner.py" "${ARGS[@]}"
         CODE=$?
         set -e
 
@@ -102,7 +110,7 @@ runs:
         fi
         exit "$CODE"
 
-    - name: Post Pull Request comment
+    - name: Post or update Pull Request comment
       if: always() && inputs.comment-pr == 'true' && github.event_name == 'pull_request'
       shell: bash
       env:
@@ -110,5 +118,7 @@ runs:
       run: |
         REPORT_PATH="${{ steps.run_gate.outputs.report_path }}"
         if [ -f "${REPORT_PATH}" ]; then
-          gh pr comment "${{ github.event.pull_request.number }}" --body-file "${REPORT_PATH}" || true
+          gh pr comment "${{ github.event.pull_request.number }}" --edit-last --body-file "${REPORT_PATH}" 2>/dev/null \
+            || gh pr comment "${{ github.event.pull_request.number }}" --body-file "${REPORT_PATH}" \
+            || true
         fi

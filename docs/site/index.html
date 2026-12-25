@@ -148,16 +148,18 @@
 
   <main id="top" class="wrap">
     <header class="hero">
-      <div class="badge">v1.15.1 &middot; Live on PyPI, npm &amp; crates.io &middot; Apache-2.0</div>
+      <div class="badge">v1.18.0 &middot; 4-Product Open-Source Ecosystem &middot; PyPI, npm, crates.io, GHCR &amp; GitHub Actions</div>
       <h1>Stop Paying Full Price for Repeated LLM Prefill Tokens.</h1>
       <p class="subtitle">
-        <strong>ctxir</strong> is a Rust-powered Context IR, prefix-cache auto-healing reverse proxy, PR regression gate,
-        multi-agent workflow runtime, and FinOps control plane built for OpenAI, Anthropic, Gemini, DeepSeek, AWS Bedrock, vLLM, and Ollama.
+        <strong>ctxir</strong> is a Rust-powered Context IR, active prefix-cache auto-healing proxy, multi-agent workflow framework (<code>ctxir-flow</code>),
+        PR regression gate (<code>ctxir-gate</code>), and FinOps fleet control plane (<code>ctxir-pulse</code>) built for OpenAI, Anthropic, Gemini, DeepSeek, AWS Bedrock, vLLM, and Ollama.
       </p>
       <div class="hero-cta">
         <a class="btn btn-primary" href="#install">Install in 10 Seconds</a>
-        <a class="btn btn-ghost" href="https://github.com/arm00pv/ctxir" target="_blank" rel="noopener">View on GitHub</a>
-        <a class="btn btn-ghost" href="https://github.com/arm00pv/ctxir/releases/latest" target="_blank" rel="noopener">Download Release &amp; .vsix</a>
+        <a class="btn btn-ghost" href="https://github.com/arm00pv/ctxir" target="_blank" rel="noopener">Core: ctxir</a>
+        <a class="btn btn-ghost" href="https://github.com/arm00pv/ctxir-flow" target="_blank" rel="noopener">Agents: ctxir-flow</a>
+        <a class="btn btn-ghost" href="https://github.com/arm00pv/ctxir-pulse" target="_blank" rel="noopener">FinOps: ctxir-pulse</a>
+        <a class="btn btn-ghost" href="https://github.com/arm00pv/ctxir-gate" target="_blank" rel="noopener">CI: ctxir-gate</a>
       </div>
     </header>
 
@@ -168,16 +170,16 @@
           <div class="lbl">Real cloud KV-cache hit rate on DeepSeek 763B</div>
         </div>
         <div class="stat">
-          <div class="num">-62.6%</div>
-          <div class="lbl">Round-2 tool-loop TTFT reduction on cloud APIs</div>
+          <div class="num">3.58x / -88%</div>
+          <div class="lbl">Faster prefill &amp; fewer prompt tokens via epoch tool compaction</div>
         </div>
         <div class="stat">
-          <div class="num">-59.2%</div>
-          <div class="lbl">Steady-state TTFT reduction on native local Ollama</div>
+          <div class="num">2.29x</div>
+          <div class="lbl">Faster local Ollama prefill via zero-regex <code>PrefixDiffHealer</code></div>
         </div>
         <div class="stat">
-          <div class="num">94.3%</div>
-          <div class="lbl">Cloud KV-cache reuse with zero app code rewrite</div>
+          <div class="num">1.39x / 95%+</div>
+          <div class="lbl">Multi-agent speedup &amp; warm hit rate via <code>ctxir-flow</code></div>
         </div>
       </div>
     </section>
@@ -225,33 +227,33 @@
       <div class="grid">
         <article class="card">
           <span class="layer-tag">Layer 0 &amp; 1 &middot; Core + Gateway</span>
-          <h3><code>ctxir-core</code> &amp; <code>ctxir-proxy</code></h3>
-          <p>5-stratum BLAKE3 Merkle Context-IR, pure-Rust BPE tokenizer, auto-healing reverse proxy, multi-tenant token/USD caps, hot-reload policies, and OpenAPI 3.1 + <code>@ctxir/sdk</code>.</p>
+          <h3><a href="https://github.com/arm00pv/ctxir" target="_blank" rel="noopener"><code>ctxir</code> &amp; <code>ctxir-proxy</code></a></h3>
+          <p>5-stratum BLAKE3 Merkle Context-IR, pure-Rust BPE tokenizer, zero-regex <code>PrefixDiffHealer</code>, epoch tool compaction, local-to-cloud spillover, multi-tenant USD caps, and <code>@ctxir/sdk</code>.</p>
         </article>
         <article class="card">
-          <span class="layer-tag">Layer 2 &middot; CI Gate</span>
-          <h3><code>ctxir-gate</code></h3>
-          <p>CLI &amp; reusable GitHub Action PR bot that blocks pull requests that silently bust KV-cache prefixes or inflate per-turn USD spend — with automated PR diff reports.</p>
+          <span class="layer-tag">Layer 2 &middot; Multi-Agent Framework</span>
+          <h3><a href="https://github.com/arm00pv/ctxir-flow" target="_blank" rel="noopener"><code>ctxir-flow</code> (Python &amp; <code>@ctxir/flow</code> TS)</a></h3>
+          <p>15-line prefix-native multi-agent framework with typed outputs, live stdio/HTTP MCP tool pinning, real-time TTFT streaming, <code>HybridModel</code> local-to-cloud spillover, and built-in <code>ctxir-flow review</code>.</p>
         </article>
         <article class="card">
-          <span class="layer-tag">Layer 2 &middot; Multi-Agent Runtime</span>
-          <h3><code>ctxir-flow</code> (Python &amp; TS)</h3>
-          <p>Prefix-native multi-agent orchestrator with conditional branching, deterministic parallel DAG fan-out, tool loops, and 100% shared root-prefix preservation.</p>
+          <span class="layer-tag">Layer 2 &middot; PR Regression Gate</span>
+          <h3><a href="https://github.com/arm00pv/ctxir-gate" target="_blank" rel="noopener"><code>arm00pv/ctxir-gate@v1</code></a></h3>
+          <p>Standalone GitHub Action that blocks PRs busting KV-cache prefixes or inflating USD spend across both <code>ctxir</code> frame traces and <code>ctxir-flow.trace.v1</code> runs with live PR summary comments.</p>
+        </article>
+        <article class="card">
+          <span class="layer-tag">Layer 3 &middot; FinOps Control Plane</span>
+          <h3><a href="https://github.com/arm00pv/ctxir-pulse" target="_blank" rel="noopener"><code>ctxir-pulse</code></a></h3>
+          <p>Self-hostable SQLite AI FinOps collector, multi-cluster fleet registry, executive ROI &amp; CSV reporting, anomaly alerting, fleet policy broadcast, and zero-build dark <code>/dashboard</code>.</p>
         </article>
         <article class="card">
           <span class="layer-tag">Layer 2 &middot; IDE &amp; Desktop</span>
-          <h3><code>ctxir-vscode</code> &amp; <code>ctxir-desk</code></h3>
-          <p>10 KB zero-dep VS Code / Cursor extension (status bar KV gauge, FinOps sidebar, one-click selection auto-heal) plus Tauri v2 + Flatpak desktop workbench.</p>
-        </article>
-        <article class="card">
-          <span class="layer-tag">Layer 3 &middot; Control Plane</span>
-          <h3><code>ctxir-pulse</code></h3>
-          <p>Self-hosted SQLite FinOps collector &amp; policy control plane ingesting OTLP spans, HMAC-SHA256 verified webhooks, and audit JSONL with Prometheus &amp; outbound alert routing.</p>
+          <h3><a href="https://github.com/arm00pv/ctxir/tree/main/extensions/vscode" target="_blank" rel="noopener"><code>ctxir-vscode</code> &amp; <code>ctxir-desk</code></a></h3>
+          <p>10 KB zero-dep VS Code / Cursor extension (status bar KV + TTFT gauge, FinOps sidebar, one-click selection auto-heal) plus Tauri v2 + Flatpak desktop workbench.</p>
         </article>
         <article class="card">
           <span class="layer-tag">Layer 3 &middot; Fleet Router</span>
-          <h3><code>ctxir-mesh</code></h3>
-          <p>Multi-region, load-shedding BLAKE3 Rendezvous (HRW) KV-affinity router with hot-prefix TTL tracking and KEDA/HPA GPU autoscaling recommendations.</p>
+          <h3><a href="https://github.com/arm00pv/ctxir" target="_blank" rel="noopener"><code>ctxir-mesh</code></a></h3>
+          <p>Multi-region, load-shedding BLAKE3 Rendezvous (HRW) KV-affinity router with hot-prefix TTL tracking, prefix-affinity queuing, and KEDA/HPA GPU autoscaling advice.</p>
         </article>
       </div>
     </section>
@@ -260,16 +262,17 @@
       <h2>Install &amp; Try in 10 Seconds</h2>
       <p class="sec-lead">Pick your preferred package manager, container registry, or IDE channel.</p>
       <div class="tabs" role="tablist">
-        <button class="tab active" data-tab="pypi" type="button">Python (PyPI)</button>
+        <button class="tab active" data-tab="pypi" type="button">Python (ctxir)</button>
+        <button class="tab" data-tab="flow" type="button">Agents (ctxir-flow)</button>
+        <button class="tab" data-tab="pulse" type="button">FinOps (ctxir-pulse)</button>
+        <button class="tab" data-tab="gate" type="button">GitHub Action</button>
         <button class="tab" data-tab="npm" type="button">TypeScript (npm)</button>
         <button class="tab" data-tab="cargo" type="button">Rust (crates.io)</button>
-        <button class="tab" data-tab="brew" type="button">Homebrew</button>
-        <button class="tab" data-tab="scoop" type="button">Scoop (Windows)</button>
+        <button class="tab" data-tab="brew" type="button">Homebrew / Scoop</button>
         <button class="tab" data-tab="docker" type="button">Docker / Helm</button>
-        <button class="tab" data-tab="vscode" type="button">VS Code / Cursor</button>
       </div>
       <pre id="install-code">pip install ctxir
-ctxir proxy --upstream http://127.0.0.1:11434 --pricing-profile anthropic</pre>
+ctxir proxy --upstream http://127.0.0.1:11434 --compact-tool-chars 600 --pricing-profile anthropic</pre>
     </section>
 
     <footer>
@@ -307,13 +310,14 @@ ctxir proxy --upstream http://127.0.0.1:11434 --pricing-profile anthropic</pre>
     recalc();
 
     const snippets = {
-      pypi: "pip install ctxir\nctxir proxy --upstream http://127.0.0.1:11434 --pricing-profile anthropic",
+      pypi: "pip install ctxir\nctxir proxy --upstream http://127.0.0.1:11434 --compact-tool-chars 600 --pricing-profile anthropic",
+      flow: "pip install \"git+https://github.com/arm00pv/ctxir-flow.git\"\nctxir-flow review --repo . --rev HEAD~1..HEAD --stream\nctxir-flow bench --model deepseek-v4.1-flash:1214-cloud --compare-naive",
+      pulse: "pip install \"git+https://github.com/arm00pv/ctxir-pulse.git\"\nctxir-pulse demo\nctxir-pulse serve --port 8790 --db ctxir-pulse.db",
+      gate: "# .github/workflows/ctxir-gate.yml\n- uses: arm00pv/ctxir-gate@v1\n  with:\n    candidate: traces/run.ctxir-trace.json\n    min-hit-ratio: \"0.75\"\n    max-cost-increase-pct: \"10\"",
       npm: "npm install @ctxir/sdk\n# Zero runtime dependencies — works in Node >=18, Bun, Deno, and browsers",
       cargo: "cargo install ctxir-proxy ctxir-cli\n# Or add the Rust core crate:\ncargo add ctxir-core",
-      brew: "brew tap arm00pv/tap\nbrew install ctxir\nctxir-proxy --upstream http://127.0.0.1:11434 --pricing-profile anthropic",
-      scoop: "scoop bucket add arm00pv https://github.com/arm00pv/scoop-bucket\nscoop install ctxir\nctxir-proxy --upstream http://127.0.0.1:11434 --pricing-profile anthropic",
-      docker: "# GHCR zero-bloat Rust sidecar\ndocker run -p 8787:8787 -e CTXIR_UPSTREAM=https://api.openai.com ghcr.io/arm00pv/ctxir:1.15.1\n\n# Kubernetes Helm OCI chart\nhelm install ctxir-proxy oci://ghcr.io/arm00pv/charts/ctxir-proxy --version 1.15.1",
-      vscode: "# Download ctxir-vscode-1.15.1.vsix from GitHub Releases\ngh release download v1.15.1 -R arm00pv/ctxir -p '*.vsix'\ncode --install-extension ctxir-vscode-1.15.1.vsix"
+      brew: "# macOS / Linux (Homebrew)\nbrew tap arm00pv/tap && brew install ctxir\n\n# Windows (Scoop)\nscoop bucket add arm00pv https://github.com/arm00pv/scoop-bucket && scoop install ctxir",
+      docker: "# GHCR zero-bloat Rust sidecar\ndocker run -p 8787:8787 -e CTXIR_UPSTREAM=https://api.openai.com ghcr.io/arm00pv/ctxir:1.18.0\n\n# Kubernetes Helm OCI chart\nhelm install ctxir-proxy oci://ghcr.io/arm00pv/charts/ctxir-proxy --version 1.18.0"
     };
     document.querySelectorAll(".tab").forEach((btn) => {
       btn.addEventListener("click", () => {
