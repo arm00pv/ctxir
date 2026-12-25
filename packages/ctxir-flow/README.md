@@ -108,9 +108,20 @@ for event in flow.stream("Audit PR #142 for rate-limiting regressions"):
 
 ```bash
 ctxir-flow init my-agents
-ctxir-flow inspect run.ctxir-trace.json
-ctxir-flow gate run.ctxir-trace.json --min-hit 0.75 --max-cost-usd 0.05
+ctxir-flow review --repo . --rev HEAD~1..HEAD --stream --save-trace review.ctxir-trace.json
+ctxir-flow inspect review.ctxir-trace.json
+ctxir-flow gate review.ctxir-trace.json --min-hit 0.75 --max-cost-usd 0.05
 ctxir-flow bench --model deepseek-v4.1-flash:1214-cloud --compare-naive
+```
+
+### Flagship Reference App: Built-In Git PR Reviewer (`ctxir-flow review`)
+
+Run a live 3-agent (`security_auditor` + `architecture_reviewer` + streamed `release_summarizer`) Git diff review backed by the bundled read-only MCP stdio repository server (`ctxir_flow.repo_mcp_server`) with deterministic BLAKE3 tool pinning and >90% shared KV-cache reuse:
+
+```bash
+ctxir-flow review --repo . --rev HEAD~1..HEAD --stream
+# Or hybrid local Ollama -> cloud spillover:
+ctxir-flow review --repo . --hybrid-local lfm3:latest --model deepseek-v4.1-flash:1214-cloud
 ```
 
 ## Ecosystem

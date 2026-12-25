@@ -118,6 +118,51 @@ def _parse_openai_response(data: dict[str, Any], default_model: str, provider: s
     )
 
 
+def _normalize_ollama_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Normalize OpenAI-format tool-call messages for Ollama's native `/api/chat` schema.
+
+    Ollama `/api/chat` requires `assistant.tool_calls[].function.arguments` to be a JSON
+    object (`dict`), not a JSON-encoded string, and `content` to be a string (not `null`).
+    """
+    out: list[dict[str, Any]] = []
+    for m in messages:
+        nm: dict[str, Any] = {
+            "role": str(m.get("role") or "user"),
+            "content": str(m.get("content") or ""),
+        }
+        if m.get("tool_calls"):
+            fixed_tcs: list[dict[str, Any]] = []
+            for tc in m["tool_calls"]:
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") or {}
+                raw_args = fn.get("arguments", {})
+                if isinstance(raw_args, str):
+                    try:
+                        parsed_args = json.loads(raw_args) if raw_args.strip() else {}
+                    except json.JSONDecodeError:
+                        parsed_args = {"raw": raw_args}
+                elif isinstance(raw_args, dict):
+                    parsed_args = raw_args
+                else:
+                    parsed_args = {}
+                fixed_tcs.append(
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": str(fn.get("name") or ""),
+                            "arguments": parsed_args,
+                        },
+                    }
+                )
+            if fixed_tcs:
+                nm["tool_calls"] = fixed_tcs
+        if m.get("tool_name"):
+            nm["tool_name"] = str(m["tool_name"])
+        out.append(nm)
+    return out
+
+
 def _parse_ollama_chat_response(data: dict[str, Any], default_model: str, ms: float) -> ModelResponse:
     msg = data.get("message") or {}
     text = str(msg.get("content") or "")
@@ -274,7 +319,7 @@ class Model(BaseModel):
                 opts["num_ctx"] = int(self.num_ctx)
             payload: dict[str, Any] = {
                 "model": self.model_name,
-                "messages": messages,
+                "messages": _normalize_ollama_messages(messages),
                 "stream": False,
                 "options": opts,
             }
@@ -388,7 +433,7 @@ class Model(BaseModel):
                 opts["num_ctx"] = int(self.num_ctx)
             payload: dict[str, Any] = {
                 "model": self.model_name,
-                "messages": messages,
+                "messages": _normalize_ollama_messages(messages),
                 "stream": True,
                 "options": opts,
             }

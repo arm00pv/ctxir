@@ -12,16 +12,18 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Install ctxir from PyPI and ctxir-flow in editable mode
         run: |
           python -m pip install --upgrade pip
-          python -m pip install "ctxir>=1.18.0" pytest
+          python -m pip install "ctxir>=1.18.0" pytest build
           python -m pip install --no-deps -e .
       - name: Run pytest suite
         run: pytest -v
-      - name: Verify CLI entrypoint
-        run: ctxir-flow --version
+      - name: Verify CLI entrypoint and wheel build
+        run: |
+          ctxir-flow --version
+          python -m build --outdir dist

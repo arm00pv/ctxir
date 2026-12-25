@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ctxir-flow"
-version = "0.2.0"
+version = "0.3.0"
 description = "Prefix-native multi-agent workflow framework built on ctxir — typed agents, shared KV-cache prefixes, epoch tool compaction, local-to-cloud spillover, and CI cost gates."
 readme = "README.md"
 license = { text = "MIT" }

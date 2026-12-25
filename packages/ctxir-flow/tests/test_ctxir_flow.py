@@ -458,3 +458,65 @@ def test_flow_stream_real_sse_ttft_and_cached_tokens() -> None:
         srv.shutdown()
         srv.server_close()
         th.join(timeout=3.0)
+
+
+def test_repo_mcp_server_sandbox_blocks_path_traversal_and_reads_files(tmp_path: Path) -> None:
+    from ctxir_flow.repo_mcp_server import dispatch_tool
+
+    (tmp_path / "hello.py").write_text("line1\nline2\nline3\n", encoding="utf-8")
+    out = dispatch_tool(tmp_path, "read_repo_file", {"path": "hello.py", "start_line": 2, "max_lines": 2})
+    assert "2: line2" in out and "3: line3" in out
+
+    with pytest.raises(ValueError, match="escapes repository root"):
+        dispatch_tool(tmp_path, "read_repo_file", {"path": "../outside.txt"})
+
+    with pytest.raises(ValueError, match="must not start with '-'"):
+        dispatch_tool(tmp_path, "git_diff_stat", {"rev_range": "--exec=evil"})
+
+
+def test_git_pr_review_cli_end_to_end_with_live_mcp_stdio_and_trace_gate(tmp_path: Path) -> None:
+    trace_file = tmp_path / "review.ctxir-trace.json"
+    rc = cli_main(
+        [
+            "review",
+            "--repo",
+            str(tmp_path),
+            "--rev",
+            "HEAD~1..HEAD",
+            "--mock",
+            "--stream",
+            "--save-trace",
+            str(trace_file),
+            "--min-hit",
+            "0.75",
+        ]
+    )
+    assert rc == 0
+    assert trace_file.is_file()
+    data = json.loads(trace_file.read_text(encoding="utf-8"))
+    assert data["root_prefix_preserved"] is True
+    assert len(data["tools_fingerprint"]) == 64
+    assert len(data["steps"]) == 3
+    assert data["steps"][0]["output"]["approved"] is True
+    assert data["steps"][1]["output"]["maintainability_score"] == 92
+    assert cli_main(["gate", str(trace_file), "--min-hit", "0.75"]) == 0
+
+
+def test_ollama_message_normalizer_decodes_tool_call_argument_strings() -> None:
+    from ctxir_flow.models import _normalize_ollama_messages
+
+    msgs = [
+        {"role": "system", "content": "sys"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "read_repo_file", "arguments": '{"path": "a.py"}'}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "1: print(1)"},
+    ]
+    norm = _normalize_ollama_messages(msgs)
+    assert norm[1]["content"] == ""
+    assert norm[1]["tool_calls"][0]["function"]["arguments"] == {"path": "a.py"}
+    assert norm[2] == {"role": "tool", "content": "1: print(1)"}

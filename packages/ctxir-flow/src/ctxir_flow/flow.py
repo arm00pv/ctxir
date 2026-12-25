@@ -9,7 +9,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Generic, Iterator, Sequence, TypeVar
+from typing import Any, Callable, Generic, Iterator, Literal, Sequence, TypeVar
 
 import ctxir
 from ctxir_flow.mcp import (
@@ -138,11 +138,14 @@ class FlowRunResult:
             raise CacheGateError("ctxir-flow gate failed: " + "; ".join(violations))
 
 
+StreamEventKind = Literal["agent_start", "token", "tool_call", "tool_result", "agent_done", "flow_done"]
+
+
 @dataclass(frozen=True)
 class StreamEvent:
     """Real-time event emitted by `Flow.stream(...)`."""
 
-    kind: str  # "agent_start" | "token" | "tool_call" | "tool_result" | "agent_done" | "flow_done"
+    kind: StreamEventKind
     agent: str
     text: str = ""
     ttft_ms: float | None = None
@@ -465,26 +468,29 @@ class Flow:
             sim_res = self._simulator.eval_request(fork)
 
         total_tool_calls = 0
+        tool_rounds_used = 0
         retries = 0
         resp: ModelResponse | None = None
         parsed_output: Any = None
         turn_seq = 0
 
-        for _round in range(max(1, agent.max_tool_rounds + agent.max_retries + 1)):
+        for _round in range(max(1, agent.max_tool_rounds + agent.max_retries + 2)):
             dispatch_msgs = wire_messages
             if self.compact_tool_chars > 0:
                 dispatch_msgs, _, _ = ctxir.compact_tool_outputs_checkpoint(
                     wire_messages, max_tool_chars=self.compact_tool_chars
                 )
+            allow_tools = wire_tools if (wire_tools and tool_rounds_used < agent.max_tool_rounds) else None
             resp = active_model.complete(
                 dispatch_msgs,
-                tools=wire_tools,
+                tools=allow_tools,
                 temperature=agent.temperature,
                 max_tokens=agent.max_tokens,
                 extra_headers={"X-Ctxir-Affinity-Key": root_hash} if root_hash else None,
             )
 
-            if resp.tool_calls and total_tool_calls < agent.max_tool_rounds * 4:
+            if resp.tool_calls and allow_tools is not None:
+                tool_rounds_used += 1
                 wire_messages.append(
                     {
                         "role": "assistant",
@@ -514,6 +520,13 @@ class Flow:
                     )
                     turn_seq += 1
                     fork = fork.with_turn(f"{agent.name}-tool-{turn_seq}", "tool", t_out, tc.id, tc.name)
+                if tool_rounds_used >= agent.max_tool_rounds:
+                    wire_messages.append(
+                        {
+                            "role": "user",
+                            "content": "Tool lookup complete. Now produce your final answer without calling any more tools.",
+                        }
+                    )
                 continue
 
             if agent.output_type is not None:
@@ -610,23 +623,25 @@ class Flow:
         yield StreamEvent(kind="agent_start", agent=agent.name)
 
         total_tool_calls = 0
+        tool_rounds_used = 0
         retries = 0
         resp: ModelResponse | None = None
         parsed_output: Any = None
         turn_seq = 0
         first_ttft: float | None = None
 
-        for _round in range(max(1, agent.max_tool_rounds + agent.max_retries + 1)):
+        for _round in range(max(1, agent.max_tool_rounds + agent.max_retries + 2)):
             dispatch_msgs = wire_messages
             if self.compact_tool_chars > 0:
                 dispatch_msgs, _, _ = ctxir.compact_tool_outputs_checkpoint(
                     wire_messages, max_tool_chars=self.compact_tool_chars
                 )
+            allow_tools = wire_tools if (wire_tools and tool_rounds_used < agent.max_tool_rounds) else None
             round_t0 = time.perf_counter()
             round_resp: ModelResponse | None = None
             for delta, final in active_model.stream_complete(
                 dispatch_msgs,
-                tools=wire_tools,
+                tools=allow_tools,
                 temperature=agent.temperature,
                 max_tokens=agent.max_tokens,
                 extra_headers={"X-Ctxir-Affinity-Key": root_hash} if root_hash else None,
@@ -642,7 +657,8 @@ class Flow:
             if first_ttft is None and resp.ttft_ms is not None:
                 first_ttft = resp.ttft_ms
 
-            if resp.tool_calls and total_tool_calls < agent.max_tool_rounds * 4:
+            if resp.tool_calls and allow_tools is not None:
+                tool_rounds_used += 1
                 wire_messages.append(
                     {
                         "role": "assistant",
@@ -672,6 +688,13 @@ class Flow:
                     wire_messages.append({"role": "tool", "tool_call_id": tc.id, "content": t_out})
                     turn_seq += 1
                     fork = fork.with_turn(f"{agent.name}-tool-{turn_seq}", "tool", t_out, tc.id, tc.name)
+                if tool_rounds_used >= agent.max_tool_rounds:
+                    wire_messages.append(
+                        {
+                            "role": "user",
+                            "content": "Tool lookup complete. Now produce your final answer without calling any more tools.",
+                        }
+                    )
                 continue
 
             if agent.output_type is not None:

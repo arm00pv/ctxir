@@ -11,6 +11,7 @@ from typing import Sequence
 from ctxir_flow import __version__
 from ctxir_flow.flow import Flow
 from ctxir_flow.models import Model
+from ctxir_flow.review import review_git_diff
 
 _STARTER_APP = '''"""Starter 15-line prefix-native multi-agent workflow built on ctxir-flow."""
 
@@ -212,6 +213,54 @@ def _cmd_bench(model_name: str, base_url: str, *, compare_naive: bool = False) -
     return 0
 
 
+def _cmd_review(
+    repo: str,
+    rev: str,
+    model_name: str,
+    base_url: str,
+    *,
+    hybrid_local: str | None = None,
+    stream: bool = False,
+    save_trace: str | None = None,
+    min_hit: float | None = None,
+    mock: bool = False,
+) -> int:
+    def _on_evt(evt):  # type: ignore[no-untyped-def]
+        if evt.kind == "agent_start":
+            print(f"\n[{evt.agent}]", flush=True)
+        elif evt.kind == "tool_call":
+            print(f"  [mcp tool -> {evt.tool_name}({evt.text})]", flush=True)
+        elif evt.kind == "token":
+            print(evt.text, end="", flush=True)
+        elif evt.kind == "agent_done":
+            print("", flush=True)
+
+    res = review_git_diff(
+        repo_path=repo,
+        rev_range=rev,
+        model_name=model_name,
+        base_url=base_url,
+        hybrid_local_model=hybrid_local,
+        stream=stream,
+        on_event=_on_evt if stream else None,
+        mock=mock,
+    )
+    if save_trace:
+        res.save_trace(save_trace)
+    print(
+        f"ctxir-flow review ({rev}): root_preserved={res.root_prefix_preserved}, "
+        f"warm_hit={res.avg_warm_sim_cache_hit_ratio * 100:.1f}%, "
+        f"mcp_tools_blake3={res.tools_fingerprint[:16]}, savings=${res.total_savings_usd:.6f}"
+    )
+    print("  Security    :", res.output_of("security_auditor"))
+    print("  Architecture:", res.output_of("architecture_reviewer"))
+    if not stream:
+        print("  Summary     :\n" + str(res.output_of("release_summarizer")))
+    if min_hit is not None:
+        res.assert_cache_budget(min_warm_hit_ratio=min_hit)
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="ctxir-flow",
@@ -236,6 +285,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_bench.add_argument("--base-url", default="http://127.0.0.1:11434")
     p_bench.add_argument("--compare-naive", action="store_true", help="Also run a naive baseline for head-to-head comparison")
 
+    p_rev = sub.add_parser("review", help="Run a prefix-native 3-agent Git diff review with live MCP repo tools")
+    p_rev.add_argument("--repo", default=".", help="Path to Git repository")
+    p_rev.add_argument("--rev", default="HEAD~1..HEAD", help="Git revision range to review")
+    p_rev.add_argument("--model", default="deepseek-v4.1-flash:1214-cloud")
+    p_rev.add_argument("--base-url", default="http://127.0.0.1:11434")
+    p_rev.add_argument("--hybrid-local", default=None, help="Optional local Ollama model with cloud spillover")
+    p_rev.add_argument("--stream", action="store_true", help="Stream tokens live with TTFT")
+    p_rev.add_argument("--save-trace", default=None, help="Optional path to save .ctxir-trace.json")
+    p_rev.add_argument("--min-hit", type=float, default=None, help="Optional CI warm KV-cache hit gate")
+    p_rev.add_argument("--mock", action="store_true", help="Run offline using deterministic MockModel")
+
     args = parser.parse_args(argv)
     if args.command == "init":
         return _cmd_init(args.directory)
@@ -245,6 +305,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_gate(args.trace_file, min_hit=args.min_hit, max_cost=args.max_cost_usd)
     if args.command == "bench":
         return _cmd_bench(args.model, args.base_url, compare_naive=args.compare_naive)
+    if args.command == "review":
+        return _cmd_review(
+            args.repo,
+            args.rev,
+            args.model,
+            args.base_url,
+            hybrid_local=args.hybrid_local,
+            stream=args.stream,
+            save_trace=args.save_trace,
+            min_hit=args.min_hit,
+            mock=args.mock,
+        )
     return 1
 
 

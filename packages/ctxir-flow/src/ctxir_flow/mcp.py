@@ -55,8 +55,8 @@ def _extract_mcp_call_text(result: Any) -> str:
                     parts.append(str(item))
             if parts:
                 return "\n".join(parts)
-        return json.dumps(result, ensure_ascii=False, sort_keys=True)
-    return json.dumps(result, ensure_ascii=False, sort_keys=True)
+        return json.dumps(result, ensure_ascii=False, sort_keys=True, default=str)
+    return json.dumps(result, ensure_ascii=False, sort_keys=True, default=str)
 
 
 class McpHttpClient:
@@ -97,10 +97,14 @@ class McpHttpClient:
         with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
             raw = resp.read().decode("utf-8")
         data = json.loads(raw)
-        if isinstance(data, dict) and data.get("error"):
-            err = data["error"]
-            raise RuntimeError(f"MCP HTTP error ({method}): {err}")
-        return data.get("result") if isinstance(data, dict) else data
+        if isinstance(data, dict):
+            if data.get("id") is not None and data.get("id") != req_id:
+                raise RuntimeError(f"MCP HTTP response id mismatch: expected {req_id}, got {data.get('id')}")
+            if data.get("error"):
+                err = data["error"]
+                raise RuntimeError(f"MCP HTTP error ({method}): {err}")
+            return data.get("result")
+        return data
 
     def initialize(self) -> None:
         if self._initialized:
@@ -183,7 +187,7 @@ class McpStdioClient:
                 stderr_txt = ""
                 if self._proc.stderr is not None:
                     try:
-                        stderr_txt = self._proc.stderr.read().decode("utf-8", errors="replace").strip()
+                        stderr_txt = self._proc.stderr.read(400).decode("utf-8", errors="replace").strip()
                     except Exception:
                         pass
                 raise RuntimeError(f"MCP stdio subprocess exited unexpectedly. {stderr_txt}".strip())
