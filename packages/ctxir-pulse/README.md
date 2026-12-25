@@ -55,10 +55,14 @@ flow = Flow(
 )
 ```
 
-## Kubernetes Deployment (Helm v3)
+## Container & Kubernetes Deployment (GHCR + Helm OCI)
 
 ```bash
-helm upgrade --install ctxir-pulse ./charts/ctxir-pulse \
+# Run prebuilt non-root container directly from GHCR:
+docker run --rm -p 8790:8790 -v pulse-data:/data ghcr.io/arm00pv/ctxir-pulse:latest
+
+# Or deploy on Kubernetes with Helm OCI (zero git clone required):
+helm upgrade --install ctxir-pulse oci://ghcr.io/arm00pv/charts/ctxir-pulse \
   --namespace ai-infra --create-namespace \
   --set persistence.enabled=true \
   --set serviceMonitor.enabled=true

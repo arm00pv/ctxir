@@ -50,6 +50,7 @@ from ctxir._core import (
     slice_for_subagent,
 )
 from ctxir.adapters import ContextMiddleware, MiddlewareAudit, messages_to_frame
+from ctxir.attach import AttachPlan, SUPPORTED_FORMATS, SUPPORTED_TARGETS, build_attach_plan, render_attach_output
 from ctxir.doctor import DoctorCheck, DoctorReport, run_doctor
 from ctxir.flow import (
     FlowAgent,

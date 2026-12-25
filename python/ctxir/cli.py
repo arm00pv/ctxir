@@ -22,7 +22,10 @@ from ctxir import (
     PricingModel,
     ProxyConfig,
     PulseConfig,
+    SUPPORTED_FORMATS,
+    SUPPORTED_TARGETS,
     TraceRecorder,
+    build_attach_plan,
     canonicalize_mcp_tools,
     check_for_update,
     compare_workloads,
@@ -34,6 +37,7 @@ from ctxir import (
     load_gate_suite_config,
     parse_otlp_headers,
     perform_update,
+    render_attach_output,
     run_doctor,
     run_mcp_stdio_proxy,
 )
@@ -470,6 +474,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_doc.add_argument("--model", default=None, help="Optional model name to verify against upstream catalog")
     p_doc.add_argument("--timeout", type=float, default=5.0, help="HTTP probe timeout in seconds (default: 5.0)")
     p_doc.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON diagnostic report")
+
+    p_att = sub.add_parser(
+        "attach",
+        help="Generate ready-to-run ctxir-proxy commands and env vars for Claude Code, Cursor, Aider, OpenAI, Ollama & ctxir-flow",
+    )
+    p_att.add_argument("target", choices=list(SUPPORTED_TARGETS), help="Target coding harness or SDK")
+    p_att.add_argument("--proxy-url", default="http://127.0.0.1:8787", help="Local ctxir-proxy URL")
+    p_att.add_argument("--upstream", default=None, help="Optional upstream LLM URL override")
+    p_att.add_argument("--pulse-url", default=None, help="Optional ctxir-pulse OTLP endpoint")
+    p_att.add_argument("--compact-tool-chars", type=int, default=600, help="Recommended tool compaction threshold (default: 600)")
+    p_att.add_argument("--format", dest="output_format", choices=list(SUPPORTED_FORMATS), default="text", help="Output format")
+    p_att.add_argument("--no-probe", action="store_true", help="Skip probing local Ollama /api/tags")
 
     args = parser.parse_args(argv)
 
@@ -944,6 +960,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             for k, v in rep.harness_env.items():
                 print(f"    {k}={v}")
         return 0 if rep.healthy else 1
+
+    if args.command == "attach":
+        plan = build_attach_plan(
+            args.target,
+            proxy_url=args.proxy_url,
+            upstream_url=args.upstream,
+            pulse_url=args.pulse_url,
+            compact_tool_chars=args.compact_tool_chars,
+            probe_ollama=not args.no_probe,
+        )
+        print(render_attach_output(plan, fmt=args.output_format))
+        return 0
 
     return 1
 

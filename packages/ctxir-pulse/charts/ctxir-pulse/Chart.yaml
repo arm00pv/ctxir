@@ -2,8 +2,8 @@ apiVersion: v2
 name: ctxir-pulse
 description: Self-hostable AI FinOps collector, multi-cluster KV-cache telemetry hub, and centralized policy control plane built on ctxir.
 type: application
-version: 0.1.0
-appVersion: "0.1.0"
+version: 0.1.1
+appVersion: "0.1.1"
 home: https://github.com/arm00pv/ctxir-pulse
 sources:
   - https://github.com/arm00pv/ctxir-pulse

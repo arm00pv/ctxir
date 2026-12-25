@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ctxir-pulse"
-version = "0.1.0"
+version = "0.1.1"
 description = "AI FinOps, multi-cluster KV-cache telemetry collector, executive ROI dashboard, and centralized policy control plane built on ctxir."
 readme = "README.md"
 license = { text = "MIT" }

@@ -3,7 +3,7 @@
 from ctxir_pulse.reporting import build_finops_report, render_report_csv
 from ctxir_pulse.server import ClusterRecord, PulseControlPlane
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 __all__ = [
     "ClusterRecord",
