@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 import urllib.request
@@ -44,8 +45,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         host=args.host,
         port=args.port,
         db_path=args.db,
-        webhook_secret=args.webhook_secret,
-        admin_api_key=args.api_key,
+        webhook_secret=args.webhook_secret or os.environ.get("CTXIR_PULSE_WEBHOOK_SECRET"),
+        admin_api_key=args.api_key or os.environ.get("CTXIR_PULSE_API_KEY"),
         cors_allow_origin=args.cors_origin,
         alert_webhook_url=args.alert_webhook_url,
         alert_min_hit_ratio=args.alert_min_hit_ratio,

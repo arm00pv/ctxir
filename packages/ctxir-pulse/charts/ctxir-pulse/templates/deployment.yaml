@@ -1,0 +1,98 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "ctxir-pulse.fullname" . }}
+  labels:
+    {{- include "ctxir-pulse.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "ctxir-pulse.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "ctxir-pulse.selectorLabels" . | nindent 8 }}
+    spec:
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: ctxir-pulse
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - "serve"
+            - "--host"
+            - "0.0.0.0"
+            - "--port"
+            - "{{ .Values.service.port }}"
+            - "--db"
+            - "{{ .Values.pulse.dbPath }}"
+            {{- if .Values.pulse.corsOrigin }}
+            - "--cors-origin"
+            - "{{ .Values.pulse.corsOrigin }}"
+            {{- end }}
+            {{- if .Values.pulse.alertWebhookUrl }}
+            - "--alert-webhook-url"
+            - "{{ .Values.pulse.alertWebhookUrl }}"
+            {{- end }}
+            {{- if .Values.pulse.alertMinHitRatio }}
+            - "--alert-min-hit-ratio"
+            - "{{ .Values.pulse.alertMinHitRatio }}"
+            {{- end }}
+            {{- if .Values.pulse.alertMaxTenantCostUsd }}
+            - "--alert-max-tenant-cost-usd"
+            - "{{ .Values.pulse.alertMaxTenantCostUsd }}"
+            {{- end }}
+            {{- if .Values.pulse.alertMaxLatencyMs }}
+            - "--alert-max-latency-ms"
+            - "{{ .Values.pulse.alertMaxLatencyMs }}"
+            {{- end }}
+          {{- if .Values.pulse.existingSecret }}
+          env:
+            - name: CTXIR_PULSE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.pulse.existingSecret }}
+                  key: {{ .Values.pulse.adminApiKeySecretKey }}
+                  optional: true
+            - name: CTXIR_PULSE_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.pulse.existingSecret }}
+                  key: {{ .Values.pulse.webhookSecretKey }}
+                  optional: true
+          {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.service.port }}
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          {{- if .Values.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ include "ctxir-pulse.fullname" . }}-data
+          {{- else }}
+          emptyDir: {}
+          {{- end }}

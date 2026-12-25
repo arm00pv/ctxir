@@ -1,0 +1,55 @@
+name: Desktop Bundle (Tauri v2)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ctxir_version:
+        description: "ctxir-proxy release version to bundle as sidecar (e.g. v1.18.0)"
+        required: true
+        default: "v1.18.0"
+
+jobs:
+  bundle:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            triple: x86_64-unknown-linux-gnu
+            asset: ctxir-linux-x86_64.tar.gz
+            bin_name: ctxir-proxy
+          - os: windows-latest
+            triple: x86_64-pc-windows-msvc
+            asset: ctxir-windows-x86_64.zip
+            bin_name: ctxir-proxy.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux WebKit2GTK dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - name: Fetch ctxir-proxy sidecar binary from arm00pv/ctxir release
+        shell: bash
+        run: |
+          mkdir -p src-tauri/binaries
+          curl -fsSL "https://github.com/arm00pv/ctxir/releases/download/${{ inputs.ctxir_version }}/${{ matrix.asset }}" -o sidecar_archive
+          if [[ "${{ matrix.asset }}" == *.tar.gz ]]; then
+            tar -xzf sidecar_archive
+            mv "${{ matrix.bin_name }}" "src-tauri/binaries/ctxir-proxy-${{ matrix.triple }}"
+            chmod +x "src-tauri/binaries/ctxir-proxy-${{ matrix.triple }}"
+          else
+            unzip -o sidecar_archive
+            mv "${{ matrix.bin_name }}" "src-tauri/binaries/ctxir-proxy-${{ matrix.triple }}.exe"
+          fi
+      - name: Build Tauri v2 desktop bundle
+        uses: tauri-apps/tauri-action@v0
+        with:
+          projectPath: .
+          args: --no-sign
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ctxir-desk-${{ matrix.triple }}
+          path: src-tauri/target/release/bundle/**/*

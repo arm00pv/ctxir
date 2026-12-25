@@ -28,3 +28,12 @@ jobs:
           ctxir-pulse --version
           ctxir-pulse demo
           python -m build --outdir dist
+
+  helm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Lint & render ctxir-pulse Helm chart
+        run: |
+          helm lint charts/ctxir-pulse
+          helm template pulse charts/ctxir-pulse --set serviceMonitor.enabled=true --set pulse.existingSecret=pulse-secrets > /dev/null

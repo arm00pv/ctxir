@@ -1,0 +1,50 @@
+replicaCount: 1
+
+image:
+  repository: ghcr.io/arm00pv/ctxir-pulse
+  pullPolicy: IfNotPresent
+  tag: "0.1.0"
+
+service:
+  type: ClusterIP
+  port: 8790
+
+pulse:
+  dbPath: /data/ctxir-pulse.db
+  corsOrigin: ""
+  alertWebhookUrl: ""
+  alertMinHitRatio: ""
+  alertMaxTenantCostUsd: ""
+  alertMaxLatencyMs: ""
+  existingSecret: ""
+  adminApiKeySecretKey: admin-api-key
+  webhookSecretKey: webhook-secret
+
+persistence:
+  enabled: true
+  size: 5Gi
+  storageClassName: ""
+
+serviceMonitor:
+  enabled: false
+  interval: 30s
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  fsGroup: 10001
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: false
+  capabilities:
+    drop:
+      - ALL

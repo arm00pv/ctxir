@@ -55,6 +55,15 @@ flow = Flow(
 )
 ```
 
+## Kubernetes Deployment (Helm v3)
+
+```bash
+helm upgrade --install ctxir-pulse ./charts/ctxir-pulse \
+  --namespace ai-infra --create-namespace \
+  --set persistence.enabled=true \
+  --set serviceMonitor.enabled=true
+```
+
 ## Ecosystem
 
 - **Layer 1 Core Engine & Proxy**: [`arm00pv/ctxir`](https://github.com/arm00pv/ctxir) (`pip install ctxir`, `npm install @ctxir/sdk`)
