@@ -128,6 +128,9 @@ export function extractCtxirMeta(headers: Headers): CtxirResponseMeta {
     estimatedSavingsUsd: parseOptionalFloat(headers.get("x-ctxir-est-savings-usd")),
     upstreamPromptTokens: parseOptionalInt(headers.get("x-ctxir-upstream-prompt-tokens")),
     upstreamCachedTokens: parseOptionalInt(headers.get("x-ctxir-upstream-cached-tokens")),
+    diffHealedLines: parseOptionalInt(headers.get("x-ctxir-diff-healed-lines")) ?? 0,
+    compactedTools: parseOptionalInt(headers.get("x-ctxir-compacted-tools")) ?? 0,
+    queueReordered: headers.get("x-ctxir-queue-reordered") === "true",
     rateLimit:
       rlLimit !== null && rlRem !== null ? { limit: rlLimit, remaining: rlRem } : null,
     tenantQuota:

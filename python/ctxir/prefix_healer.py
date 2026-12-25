@@ -141,6 +141,23 @@ class PrefixDiffHealer:
             return "\n".join(stable_out).strip(), dynamic_out
 
 
+def _compact_text_block(orig: str, max_tool_chars: int) -> tuple[str, int]:
+    """Deterministically compact a single oversized tool output string using head/tail + SHA-256."""
+    if len(orig) <= max_tool_chars:
+        return orig, 0
+    head_len = max(64, int(max_tool_chars * 0.65))
+    tail_len = max(32, max_tool_chars - head_len)
+    digest = hashlib.sha256(orig.encode("utf-8", errors="ignore")).hexdigest()[:8]
+    compacted_text = (
+        f"{orig[:head_len]}\n"
+        f"... [ctxir:compacted {len(orig)} chars -> {head_len + tail_len} chars; sha={digest}] ...\n"
+        f"{orig[-tail_len:]}"
+    )
+    if len(compacted_text) < len(orig):
+        return compacted_text, len(orig) - len(compacted_text)
+    return orig, 0
+
+
 def compact_tool_outputs_checkpoint(
     messages: list[Any],
     *,
@@ -148,11 +165,16 @@ def compact_tool_outputs_checkpoint(
     keep_recent_messages: int = 4,
     epoch_step: int = 4,
 ) -> tuple[list[Any], int, int]:
-    """Epoch-pinned prefix-safe compaction of oversized stale `role: "tool"` messages.
+    """Epoch-pinned prefix-safe compaction of oversized stale tool outputs.
+
+    Supports all three wire tool-output shapes losslessly:
+      1. OpenAI / Ollama Chat: `{"role": "tool", "content": "<str>"}`
+      2. OpenAI Responses:     `{"type": "function_call_output", "output": "<str>"}`
+      3. Anthropic Messages:   `{"role": "user", "content": [{"type": "tool_result", "content": ...}]}`
 
     Only advances the compaction frontier at multiples of `epoch_step` messages so the
     prefix remains 100% immutable (full KV-cache hit!) between checkpoints, while preventing
-    long coding-agent sessions from overflowing `num_ctx` and triggering Ollama KV eviction.
+    long coding-agent sessions from overflowing `num_ctx` and triggering KV eviction.
 
     Returns `(compacted_messages, compacted_tool_count, chars_saved)`.
     """
@@ -166,35 +188,85 @@ def compact_tool_outputs_checkpoint(
     if frontier <= 0:
         return messages, 0, 0
 
-    head_len = max(64, int(max_tool_chars * 0.65))
-    tail_len = max(32, max_tool_chars - head_len)
-
     out: list[Any] = []
     compacted_count = 0
     chars_saved = 0
 
     for idx, msg in enumerate(messages):
-        if (
-            idx < frontier
-            and isinstance(msg, dict)
-            and str(msg.get("role", "")).lower() == "tool"
-            and isinstance(msg.get("content"), str)
-            and len(msg["content"]) > max_tool_chars
-        ):
-            orig = msg["content"]
-            digest = hashlib.sha256(orig.encode("utf-8", errors="ignore")).hexdigest()[:8]
-            compacted_text = (
-                f"{orig[:head_len]}\n"
-                f"... [ctxir:compacted {len(orig)} chars -> {head_len + tail_len} chars; sha={digest}] ...\n"
-                f"{orig[-tail_len:]}"
-            )
-            if len(compacted_text) < len(orig):
-                cloned = dict(msg)
-                cloned["content"] = compacted_text
-                out.append(cloned)
-                compacted_count += 1
-                chars_saved += len(orig) - len(compacted_text)
-                continue
+        if idx < frontier and isinstance(msg, dict):
+            # 1. OpenAI / Ollama Chat `role: "tool"`
+            if str(msg.get("role", "")).lower() == "tool" and isinstance(msg.get("content"), str):
+                compacted_text, saved = _compact_text_block(msg["content"], max_tool_chars)
+                if saved > 0:
+                    cloned = dict(msg)
+                    cloned["content"] = compacted_text
+                    out.append(cloned)
+                    compacted_count += 1
+                    chars_saved += saved
+                    continue
+
+            # 2. OpenAI Responses `type: "function_call_output"`
+            if msg.get("type") == "function_call_output" and isinstance(msg.get("output"), str):
+                compacted_text, saved = _compact_text_block(msg["output"], max_tool_chars)
+                if saved > 0:
+                    cloned = dict(msg)
+                    cloned["output"] = compacted_text
+                    out.append(cloned)
+                    compacted_count += 1
+                    chars_saved += saved
+                    continue
+
+            # 3. Anthropic Messages `tool_result` content blocks
+            content_blocks = msg.get("content")
+            if isinstance(content_blocks, list):
+                new_blocks: list[Any] = []
+                msg_modified = False
+                for blk in content_blocks:
+                    if isinstance(blk, dict) and blk.get("type") == "tool_result":
+                        tr_content = blk.get("content")
+                        if isinstance(tr_content, str):
+                            compacted_text, saved = _compact_text_block(tr_content, max_tool_chars)
+                            if saved > 0:
+                                blk_clone = dict(blk)
+                                blk_clone["content"] = compacted_text
+                                new_blocks.append(blk_clone)
+                                compacted_count += 1
+                                chars_saved += saved
+                                msg_modified = True
+                                continue
+                        elif isinstance(tr_content, list):
+                            new_sub: list[Any] = []
+                            blk_modified = False
+                            for sub in tr_content:
+                                if (
+                                    isinstance(sub, dict)
+                                    and sub.get("type") == "text"
+                                    and isinstance(sub.get("text"), str)
+                                ):
+                                    compacted_text, saved = _compact_text_block(
+                                        sub["text"], max_tool_chars
+                                    )
+                                    if saved > 0:
+                                        sub_clone = dict(sub)
+                                        sub_clone["text"] = compacted_text
+                                        new_sub.append(sub_clone)
+                                        compacted_count += 1
+                                        chars_saved += saved
+                                        blk_modified = True
+                                        continue
+                                new_sub.append(sub)
+                            if blk_modified:
+                                blk_clone = dict(blk)
+                                blk_clone["content"] = new_sub
+                                new_blocks.append(blk_clone)
+                                msg_modified = True
+                                continue
+                    new_blocks.append(blk)
+                if msg_modified:
+                    cloned = dict(msg)
+                    cloned["content"] = new_blocks
+                    out.append(cloned)
+                    continue
         out.append(msg)
 
     return out, compacted_count, chars_saved
@@ -203,9 +275,10 @@ def compact_tool_outputs_checkpoint(
 def estimate_messages_tokens(messages: list[Any]) -> int:
     """Fast deterministic token estimate (~4 chars/token) over raw incoming chat messages.
 
-    Used by `--compact-above-tokens` against the UNCOMPACTED incoming message list so
-    watermark activation is strictly monotonic across a growing session (never un-compacting
-    earlier turns and thrashing the KV cache!).
+    Supports OpenAI/Ollama chat messages, OpenAI Responses items (`output`), and Anthropic
+    structured blocks (`tool_result.content`). Used by `--compact-above-tokens` against the
+    UNCOMPACTED incoming message list so watermark activation is strictly monotonic across a
+    growing session (never un-compacting earlier turns and thrashing the KV cache!).
     """
     total_chars = 0
     for msg in messages:
@@ -217,12 +290,19 @@ def estimate_messages_tokens(messages: list[Any]) -> int:
             total_chars += len(content)
         elif isinstance(content, list):
             for part in content:
-                if isinstance(part, dict) and isinstance(part.get("text"), str):
-                    total_chars += len(part["text"])
+                if isinstance(part, dict):
+                    if isinstance(part.get("text"), str):
+                        total_chars += len(part["text"])
+                    elif isinstance(part.get("content"), str):
+                        total_chars += len(part["content"])
+                    else:
+                        total_chars += len(str(part))
                 else:
                     total_chars += len(str(part))
         elif content is not None:
             total_chars += len(str(content))
+        if isinstance(msg.get("output"), str):
+            total_chars += len(msg["output"])
         tc = msg.get("tool_calls")
         if tc:
             total_chars += len(str(tc))

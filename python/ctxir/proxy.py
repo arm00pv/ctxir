@@ -1476,7 +1476,48 @@ def heal_proxy_payload(
     if protocol == "openai_responses":
         if "input" not in body and "instructions" not in body:
             return body, {}, None
-        norm_msgs = _normalize_responses_input(body.get("instructions"), body.get("input"))
+        from ctxir.adapters import _split_volatile_lines
+        from ctxir.prefix_healer import compact_tool_outputs_checkpoint, estimate_messages_tokens
+
+        active_diff = diff_healer if (config.extract_volatile_ephemerals and config.auto_diff_heal) else None
+        raw_inst = body.get("instructions")
+        raw_input = body.get("input")
+        extracted_all: list[str] = []
+        diff_lines = 0
+        clean_inst = raw_inst
+        if config.extract_volatile_ephemerals and isinstance(raw_inst, str) and raw_inst:
+            c_inst, vol = _split_volatile_lines(raw_inst)
+            if active_diff is not None and c_inst:
+                c_inst2, dyn = active_diff.heal_system_text(c_inst)
+                if dyn:
+                    vol = list(vol) + list(dyn)
+                    diff_lines += len(dyn)
+                    c_inst = c_inst2
+            if vol:
+                extracted_all.extend(vol)
+                clean_inst = c_inst
+
+        comp_tools = 0
+        comp_chars = 0
+        healed_input = raw_input
+        if isinstance(raw_input, list):
+            raw_for_est: list[Any] = (
+                [{"role": "system", "content": raw_inst}] if isinstance(raw_inst, str) and raw_inst else []
+            ) + list(raw_input)
+            if config.compact_above_tokens > 0:
+                eff_compact = (
+                    (config.compact_tool_chars if config.compact_tool_chars > 0 else 600)
+                    if estimate_messages_tokens(raw_for_est) > config.compact_above_tokens
+                    else 0
+                )
+            else:
+                eff_compact = config.compact_tool_chars
+            if eff_compact > 0:
+                healed_input, comp_tools, comp_chars = compact_tool_outputs_checkpoint(
+                    raw_input, max_tool_chars=eff_compact
+                )
+
+        norm_msgs = _normalize_responses_input(clean_inst, healed_input)
         max_out = body.get("max_output_tokens")
         audit = middleware.prepare(
             norm_msgs,
@@ -1486,11 +1527,42 @@ def heal_proxy_payload(
             max_tokens=max_out if isinstance(max_out, int) else None,
             temperature=temperature if isinstance(temperature, (int, float)) else None,
         )
+        if extracted_all and len(extracted_all) > len(audit.extracted_volatile_lines):
+            audit = dataclass_replace(audit, extracted_volatile_lines=tuple(extracted_all))
         compiled_payload = audit.compiled.payload
         out = dict(body)
-        out["input"] = compiled_payload["input"]
-        if "instructions" in compiled_payload:
-            out["instructions"] = compiled_payload["instructions"]
+        has_structured_items = isinstance(healed_input, list) and any(
+            isinstance(item, dict) and item.get("type") in ("function_call", "function_call_output")
+            for item in healed_input
+        )
+        if has_structured_items and isinstance(healed_input, list):
+            wire_in = list(healed_input)
+            if audit.extracted_volatile_lines:
+                wire_in.append(
+                    {
+                        "role": "user",
+                        "content": "[ephemeral id=auto-extracted-ephemeral]\n"
+                        + "\n".join(audit.extracted_volatile_lines),
+                    }
+                )
+            out["input"] = wire_in
+            if isinstance(clean_inst, str):
+                out["instructions"] = clean_inst
+        else:
+            compiled_in = list(compiled_payload["input"])
+            if extracted_all and not any(
+                "[ephemeral id=auto-extracted-ephemeral]" in str(x) for x in compiled_in
+            ):
+                compiled_in.append(
+                    {
+                        "role": "user",
+                        "content": "[ephemeral id=auto-extracted-ephemeral]\n"
+                        + "\n".join(extracted_all),
+                    }
+                )
+            out["input"] = compiled_in
+            if "instructions" in compiled_payload:
+                out["instructions"] = compiled_payload["instructions"]
         if "tools" in compiled_payload:
             out["tools"] = compiled_payload["tools"]
         if (
@@ -1499,13 +1571,80 @@ def heal_proxy_payload(
             and "prompt_cache_key" not in out
         ):
             out["prompt_cache_key"] = compiled_payload["prompt_cache_key"]
-        return out, dict(audit.compiled.headers), audit
+        extra_out_hdrs = dict(audit.compiled.headers)
+        if diff_lines > 0:
+            extra_out_hdrs["X-Ctxir-Diff-Healed-Lines"] = str(diff_lines)
+            if metrics is not None:
+                metrics.record_diff_heal(diff_lines)
+        if comp_tools > 0:
+            extra_out_hdrs["X-Ctxir-Compacted-Tools"] = str(comp_tools)
+            if metrics is not None:
+                metrics.record_compaction(comp_tools, comp_chars)
+        return out, extra_out_hdrs, audit
 
     # Anthropic Messages API (/v1/messages)
     raw_msgs = body.get("messages")
     if not isinstance(raw_msgs, list):
         return body, {}, None
-    norm_msgs = _normalize_anthropic_messages(body.get("system"), raw_msgs)
+    from ctxir.adapters import _split_volatile_lines
+    from ctxir.prefix_healer import compact_tool_outputs_checkpoint, estimate_messages_tokens
+
+    active_diff = diff_healer if (config.extract_volatile_ephemerals and config.auto_diff_heal) else None
+    raw_sys = body.get("system")
+    extracted_all = []
+    diff_lines = 0
+    clean_sys = raw_sys
+    if config.extract_volatile_ephemerals and raw_sys is not None:
+        if isinstance(raw_sys, str) and raw_sys:
+            c_sys, vol = _split_volatile_lines(raw_sys)
+            if active_diff is not None and c_sys:
+                c_sys2, dyn = active_diff.heal_system_text(c_sys)
+                if dyn:
+                    vol = list(vol) + list(dyn)
+                    diff_lines += len(dyn)
+                    c_sys = c_sys2
+            if vol:
+                extracted_all.extend(vol)
+                clean_sys = c_sys
+        elif isinstance(raw_sys, list):
+            sys_parts = [
+                str(b.get("text") or "")
+                for b in raw_sys
+                if isinstance(b, dict) and isinstance(b.get("text"), str)
+            ]
+            joined_sys = "\n".join(p for p in sys_parts if p)
+            if joined_sys:
+                c_sys, vol = _split_volatile_lines(joined_sys)
+                if active_diff is not None and c_sys:
+                    c_sys2, dyn = active_diff.heal_system_text(c_sys)
+                    if dyn:
+                        vol = list(vol) + list(dyn)
+                        diff_lines += len(dyn)
+                        c_sys = c_sys2
+                if vol:
+                    extracted_all.extend(vol)
+                    clean_sys = c_sys
+
+    raw_for_est = (
+        [{"role": "system", "content": raw_sys}] if raw_sys is not None else []
+    ) + list(raw_msgs)
+    if config.compact_above_tokens > 0:
+        eff_compact = (
+            (config.compact_tool_chars if config.compact_tool_chars > 0 else 600)
+            if estimate_messages_tokens(raw_for_est) > config.compact_above_tokens
+            else 0
+        )
+    else:
+        eff_compact = config.compact_tool_chars
+    comp_tools = 0
+    comp_chars = 0
+    healed_raw_msgs = raw_msgs
+    if eff_compact > 0:
+        healed_raw_msgs, comp_tools, comp_chars = compact_tool_outputs_checkpoint(
+            raw_msgs, max_tool_chars=eff_compact
+        )
+
+    norm_msgs = _normalize_anthropic_messages(clean_sys, healed_raw_msgs)
     max_tokens = body.get("max_tokens")
     audit = middleware.prepare(
         norm_msgs,
@@ -1516,26 +1655,51 @@ def heal_proxy_payload(
         temperature=temperature if isinstance(temperature, (int, float)) else None,
         anthropic_cache_ttl=config.anthropic_cache_ttl,
     )
+    if extracted_all and len(extracted_all) > len(audit.extracted_volatile_lines):
+        audit = dataclass_replace(audit, extracted_volatile_lines=tuple(extracted_all))
     compiled_payload = audit.compiled.payload
     out = dict(body)
     has_structured_blocks = any(
-        isinstance(m, dict) and isinstance(m.get("content"), list) for m in raw_msgs
+        isinstance(m, dict) and isinstance(m.get("content"), list) for m in healed_raw_msgs
     )
     if not has_structured_blocks:
-        out["messages"] = compiled_payload["messages"]
-    elif audit.extracted_volatile_lines:
-        out["messages"] = list(raw_msgs) + [
-            {
-                "role": "user",
-                "content": "[ephemeral id=auto-extracted-ephemeral]\n"
-                + "\n".join(audit.extracted_volatile_lines),
-            }
-        ]
+        compiled_msgs = list(compiled_payload["messages"])
+        if extracted_all and not any(
+            "[ephemeral id=auto-extracted-ephemeral]" in str(m) for m in compiled_msgs
+        ):
+            compiled_msgs.append(
+                {
+                    "role": "user",
+                    "content": "[ephemeral id=auto-extracted-ephemeral]\n"
+                    + "\n".join(extracted_all),
+                }
+            )
+        out["messages"] = compiled_msgs
+    else:
+        wire_msgs = list(healed_raw_msgs)
+        if audit.extracted_volatile_lines:
+            wire_msgs.append(
+                {
+                    "role": "user",
+                    "content": "[ephemeral id=auto-extracted-ephemeral]\n"
+                    + "\n".join(audit.extracted_volatile_lines),
+                }
+            )
+        out["messages"] = wire_msgs
     if "system" in compiled_payload:
         out["system"] = compiled_payload["system"]
     if isinstance(tools, list) and tools:
         out["tools"] = _canonicalize_raw_tools_preserving_fields(tools)
-    return out, dict(audit.compiled.headers), audit
+    extra_out_hdrs = dict(audit.compiled.headers)
+    if diff_lines > 0:
+        extra_out_hdrs["X-Ctxir-Diff-Healed-Lines"] = str(diff_lines)
+        if metrics is not None:
+            metrics.record_diff_heal(diff_lines)
+    if comp_tools > 0:
+        extra_out_hdrs["X-Ctxir-Compacted-Tools"] = str(comp_tools)
+        if metrics is not None:
+            metrics.record_compaction(comp_tools, comp_chars)
+    return out, extra_out_hdrs, audit
 
 
 def _join_upstream_url(base_url: str, request_path: str) -> str:

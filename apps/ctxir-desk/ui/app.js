@@ -38,6 +38,10 @@ async function refreshAll() {
     const savVal = Number(metrics.real_upstream_savings_usd_today || metrics.total_estimated_savings_usd_today || 0);
     $("kpi-cost").textContent = `$${costVal.toFixed(4)}`;
     $("kpi-saved").textContent = `$${savVal.toFixed(4)}`;
+    if ($("kpi-diff")) $("kpi-diff").textContent = String(metrics.diff_healed_lines_total ?? 0);
+    if ($("kpi-compact")) $("kpi-compact").textContent = String(metrics.compacted_tool_outputs_total ?? 0);
+    if ($("kpi-ttft")) $("kpi-ttft").textContent = Number(metrics.avg_ttft_ms || 0).toFixed(1);
+    if ($("kpi-queue")) $("kpi-queue").textContent = String(metrics.prefix_queue_reordered_total ?? 0);
 
     try {
       const tenants = await fetchJson("/admin/tenants");

@@ -75,6 +75,11 @@ export interface MetricsSnapshot {
   real_upstream_cache_hit_ratio?: number | null;
   real_upstream_cost_usd_today?: number;
   real_upstream_savings_usd_today?: number;
+  diff_healed_lines_total?: number;
+  compacted_tool_outputs_total?: number;
+  compacted_chars_saved_total?: number;
+  prefix_queue_reordered_total?: number;
+  avg_ttft_ms?: number;
   unique_stable_prefixes: number;
   requests_by_protocol: Record<string, number>;
   requests_by_replica: Record<string, number>;
@@ -132,6 +137,9 @@ export interface CtxirResponseMeta {
   estimatedSavingsUsd: number | null;
   upstreamPromptTokens?: number | null;
   upstreamCachedTokens?: number | null;
+  diffHealedLines?: number;
+  compactedTools?: number;
+  queueReordered?: boolean;
   rateLimit: RateLimitMeta | null;
   tenantQuota: TenantQuotaMeta | null;
   tenantBudget: TenantBudgetMeta | null;

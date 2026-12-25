@@ -1532,6 +1532,28 @@ impl PrefixDiffHealer {
     }
 }
 
+fn compact_text_block(orig: &str, max_tool_chars: usize) -> Option<(String, usize)> {
+    let char_count = orig.chars().count();
+    if char_count <= max_tool_chars {
+        return None;
+    }
+    let head_len = ((max_tool_chars as f64) * 0.65).round().max(64.0) as usize;
+    let tail_len = max_tool_chars.saturating_sub(head_len).max(32);
+    let head: String = orig.chars().take(head_len).collect();
+    let tail_vec: Vec<char> = orig.chars().rev().take(tail_len).collect();
+    let tail: String = tail_vec.into_iter().rev().collect();
+    let digest = &sha256_hex(orig.as_bytes())[..8];
+    let compacted = format!(
+        "{head}\n... [ctxir:compacted {char_count} chars -> {} chars; sha={digest}] ...\n{tail}",
+        head_len + tail_len
+    );
+    if compacted.len() < orig.len() {
+        Some((compacted.clone(), orig.len() - compacted.len()))
+    } else {
+        None
+    }
+}
+
 fn compact_tool_outputs_checkpoint(
     messages: Vec<Value>,
     max_tool_chars: usize,
@@ -1546,8 +1568,6 @@ fn compact_tool_outputs_checkpoint(
     if frontier == 0 {
         return (messages, 0, 0);
     }
-    let head_len = ((max_tool_chars as f64) * 0.65).round().max(64.0) as usize;
-    let tail_len = max_tool_chars.saturating_sub(head_len).max(32);
 
     let mut out = Vec::with_capacity(messages.len());
     let mut compacted_count = 0usize;
@@ -1556,30 +1576,113 @@ fn compact_tool_outputs_checkpoint(
         let mut did_compact = false;
         if idx < frontier {
             if let Some(obj) = msg.as_object() {
+                // 1. OpenAI / Ollama Chat `role: "tool"`
                 let is_tool = obj
                     .get("role")
                     .and_then(|v| v.as_str())
                     .is_some_and(|r| r.eq_ignore_ascii_case("tool"));
                 if is_tool {
                     if let Some(orig) = obj.get("content").and_then(|v| v.as_str()) {
-                        let char_count = orig.chars().count();
-                        if char_count > max_tool_chars {
-                            let head: String = orig.chars().take(head_len).collect();
-                            let tail_vec: Vec<char> = orig.chars().rev().take(tail_len).collect();
-                            let tail: String = tail_vec.into_iter().rev().collect();
-                            let digest = &sha256_hex(orig.as_bytes())[..8];
-                            let compacted = format!(
-                                "{head}\n... [ctxir:compacted {char_count} chars -> {} chars; sha={digest}] ...\n{tail}",
-                                head_len + tail_len
-                            );
-                            if compacted.len() < orig.len() {
-                                let mut cloned = obj.clone();
-                                chars_saved += orig.len() - compacted.len();
-                                compacted_count += 1;
-                                cloned.insert("content".to_owned(), Value::String(compacted));
-                                out.push(Value::Object(cloned));
-                                did_compact = true;
+                        if let Some((compacted, saved)) = compact_text_block(orig, max_tool_chars) {
+                            let mut cloned = obj.clone();
+                            chars_saved += saved;
+                            compacted_count += 1;
+                            cloned.insert("content".to_owned(), Value::String(compacted));
+                            out.push(Value::Object(cloned));
+                            did_compact = true;
+                        }
+                    }
+                }
+                // 2. OpenAI Responses `type: "function_call_output"`
+                if !did_compact
+                    && obj.get("type").and_then(|v| v.as_str()) == Some("function_call_output")
+                {
+                    if let Some(orig) = obj.get("output").and_then(|v| v.as_str()) {
+                        if let Some((compacted, saved)) = compact_text_block(orig, max_tool_chars) {
+                            let mut cloned = obj.clone();
+                            chars_saved += saved;
+                            compacted_count += 1;
+                            cloned.insert("output".to_owned(), Value::String(compacted));
+                            out.push(Value::Object(cloned));
+                            did_compact = true;
+                        }
+                    }
+                }
+                // 3. Anthropic Messages `content: [{"type": "tool_result", ...}]`
+                if !did_compact {
+                    if let Some(blocks) = obj.get("content").and_then(|v| v.as_array()) {
+                        let mut new_blocks = Vec::with_capacity(blocks.len());
+                        let mut msg_modified = false;
+                        for blk in blocks {
+                            if let Some(bobj) = blk.as_object() {
+                                if bobj.get("type").and_then(|v| v.as_str()) == Some("tool_result") {
+                                    if let Some(orig) = bobj.get("content").and_then(|v| v.as_str()) {
+                                        if let Some((compacted, saved)) =
+                                            compact_text_block(orig, max_tool_chars)
+                                        {
+                                            let mut bclone = bobj.clone();
+                                            bclone.insert(
+                                                "content".to_owned(),
+                                                Value::String(compacted),
+                                            );
+                                            new_blocks.push(Value::Object(bclone));
+                                            chars_saved += saved;
+                                            compacted_count += 1;
+                                            msg_modified = true;
+                                            continue;
+                                        }
+                                    } else if let Some(subs) =
+                                        bobj.get("content").and_then(|v| v.as_array())
+                                    {
+                                        let mut new_subs = Vec::with_capacity(subs.len());
+                                        let mut blk_modified = false;
+                                        for sub in subs {
+                                            if let Some(sobj) = sub.as_object() {
+                                                if sobj.get("type").and_then(|v| v.as_str())
+                                                    == Some("text")
+                                                {
+                                                    if let Some(orig) =
+                                                        sobj.get("text").and_then(|v| v.as_str())
+                                                    {
+                                                        if let Some((compacted, saved)) =
+                                                            compact_text_block(orig, max_tool_chars)
+                                                        {
+                                                            let mut sclone = sobj.clone();
+                                                            sclone.insert(
+                                                                "text".to_owned(),
+                                                                Value::String(compacted),
+                                                            );
+                                                            new_subs.push(Value::Object(sclone));
+                                                            chars_saved += saved;
+                                                            compacted_count += 1;
+                                                            blk_modified = true;
+                                                            continue;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            new_subs.push(sub.clone());
+                                        }
+                                        if blk_modified {
+                                            let mut bclone = bobj.clone();
+                                            bclone.insert(
+                                                "content".to_owned(),
+                                                Value::Array(new_subs),
+                                            );
+                                            new_blocks.push(Value::Object(bclone));
+                                            msg_modified = true;
+                                            continue;
+                                        }
+                                    }
+                                }
                             }
+                            new_blocks.push(blk.clone());
+                        }
+                        if msg_modified {
+                            let mut cloned = obj.clone();
+                            cloned.insert("content".to_owned(), Value::Array(new_blocks));
+                            out.push(Value::Object(cloned));
+                            did_compact = true;
                         }
                     }
                 }
@@ -1603,6 +1706,8 @@ fn estimate_messages_tokens(messages: &[Value]) -> usize {
                         for p in parts {
                             if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
                                 total_chars += t.chars().count();
+                            } else if let Some(inner) = p.get("content").and_then(|v| v.as_str()) {
+                                total_chars += inner.chars().count();
                             } else {
                                 total_chars += p.to_string().chars().count();
                             }
@@ -1611,6 +1716,9 @@ fn estimate_messages_tokens(messages: &[Value]) -> usize {
                     Value::Null => {}
                     other => total_chars += other.to_string().chars().count(),
                 }
+            }
+            if let Some(out_s) = obj.get("output").and_then(|v| v.as_str()) {
+                total_chars += out_s.chars().count();
             }
             if let Some(tc) = obj.get("tool_calls") {
                 if !tc.is_null() {
@@ -2006,7 +2114,7 @@ fn heal_proxy_payload_with_state(
 
     let mut norm_msgs: Vec<Value> = Vec::new();
     let mut precomputed_wire_msgs: Option<Vec<Value>> = None;
-    let mut precomputed_extracted: Option<Vec<String>> = None;
+    let precomputed_extracted: Option<Vec<String>>;
     let mut diff_healed_count = 0usize;
     let mut compacted_tools_count = 0usize;
     let mut compacted_chars_saved = 0usize;
@@ -2065,16 +2173,81 @@ fn heal_proxy_payload_with_state(
             if !obj.contains_key("input") && !obj.contains_key("instructions") {
                 return Ok(None);
             }
+            let mut active_diff = if config.extract_volatile_ephemerals && config.auto_diff_heal {
+                diff_healer
+            } else {
+                None
+            };
+            let mut ext_lines: Vec<String> = Vec::new();
+            let mut clean_inst_opt: Option<String> = None;
             if let Some(inst) = obj.get("instructions").and_then(|v| v.as_str()) {
                 if !inst.is_empty() {
-                    norm_msgs.push(json!({"role": "system", "content": inst}));
+                    let clean_inst = if config.extract_volatile_ephemerals {
+                        let (mut c, mut vol) = split_volatile_lines(inst);
+                        if let Some(ref mut dh) = active_diff {
+                            if !c.is_empty() {
+                                let (c2, dyn_lines) = dh.heal_system_text(&c);
+                                if !dyn_lines.is_empty() {
+                                    diff_healed_count += dyn_lines.len();
+                                    vol.extend(dyn_lines);
+                                    c = c2;
+                                }
+                            }
+                        }
+                        ext_lines.extend(vol);
+                        c
+                    } else {
+                        inst.to_owned()
+                    };
+                    if !clean_inst.is_empty() {
+                        norm_msgs.push(json!({"role": "system", "content": clean_inst}));
+                    }
+                    clean_inst_opt = Some(clean_inst);
                 }
             }
             if let Some(inp) = obj.get("input") {
                 match inp {
                     Value::String(s) => norm_msgs.push(json!({"role": "user", "content": s})),
                     Value::Array(items) => {
-                        for item in items {
+                        let mut est_buf: Vec<Value> = Vec::with_capacity(items.len() + 1);
+                        if let Some(inst) = obj.get("instructions").and_then(|v| v.as_str()) {
+                            est_buf.push(json!({"role": "system", "content": inst}));
+                        }
+                        est_buf.extend(items.iter().cloned());
+                        let eff_compact = if config.compact_above_tokens > 0 {
+                            if estimate_messages_tokens(&est_buf) > config.compact_above_tokens {
+                                if config.compact_tool_chars > 0 {
+                                    config.compact_tool_chars
+                                } else {
+                                    600
+                                }
+                            } else {
+                                0
+                            }
+                        } else {
+                            config.compact_tool_chars
+                        };
+                        let (comp_items, ct, cs) =
+                            compact_tool_outputs_checkpoint(items.clone(), eff_compact);
+                        compacted_tools_count = ct;
+                        compacted_chars_saved = cs;
+                        let has_structured = comp_items.iter().any(|item| {
+                            matches!(
+                                item.get("type").and_then(|v| v.as_str()),
+                                Some("function_call" | "function_call_output")
+                            )
+                        });
+                        if has_structured {
+                            let mut wire_in = comp_items.clone();
+                            if !ext_lines.is_empty() {
+                                wire_in.push(json!({
+                                    "role": "user",
+                                    "content": format!("[ephemeral id=auto-extracted-ephemeral]\n{}", ext_lines.join("\n")),
+                                }));
+                            }
+                            precomputed_wire_msgs = Some(wire_in);
+                        }
+                        for item in &comp_items {
                             if let Some(s) = item.as_str() {
                                 norm_msgs.push(json!({"role": "user", "content": s}));
                             } else if item.get("type").and_then(|v| v.as_str())
@@ -2093,6 +2266,8 @@ fn heal_proxy_payload_with_state(
                     other => norm_msgs.push(json!({"role": "user", "content": other.to_string()})),
                 }
             }
+            let _ = clean_inst_opt;
+            precomputed_extracted = Some(ext_lines);
             let mt = obj
                 .get("max_output_tokens")
                 .and_then(|v| v.as_u64())
@@ -2103,13 +2278,59 @@ fn heal_proxy_payload_with_state(
             let Some(arr) = obj.get("messages").and_then(|v| v.as_array()) else {
                 return Ok(None);
             };
+            let mut active_diff = if config.extract_volatile_ephemerals && config.auto_diff_heal {
+                diff_healer
+            } else {
+                None
+            };
+            let mut ext_lines: Vec<String> = Vec::new();
+            let mut est_buf: Vec<Value> = Vec::with_capacity(arr.len() + 1);
             if let Some(sys) = obj.get("system") {
                 let sys_text = extract_content_text(sys);
                 if !sys_text.is_empty() {
-                    norm_msgs.push(json!({"role": "system", "content": sys_text}));
+                    est_buf.push(json!({"role": "system", "content": sys_text}));
+                    let clean_sys = if config.extract_volatile_ephemerals {
+                        let (mut c, mut vol) = split_volatile_lines(&sys_text);
+                        if let Some(ref mut dh) = active_diff {
+                            if !c.is_empty() {
+                                let (c2, dyn_lines) = dh.heal_system_text(&c);
+                                if !dyn_lines.is_empty() {
+                                    diff_healed_count += dyn_lines.len();
+                                    vol.extend(dyn_lines);
+                                    c = c2;
+                                }
+                            }
+                        }
+                        ext_lines.extend(vol);
+                        c
+                    } else {
+                        sys_text
+                    };
+                    if !clean_sys.is_empty() {
+                        norm_msgs.push(json!({"role": "system", "content": clean_sys}));
+                    }
                 }
             }
-            norm_msgs.extend(arr.iter().cloned());
+            est_buf.extend(arr.iter().cloned());
+            let eff_compact = if config.compact_above_tokens > 0 {
+                if estimate_messages_tokens(&est_buf) > config.compact_above_tokens {
+                    if config.compact_tool_chars > 0 {
+                        config.compact_tool_chars
+                    } else {
+                        600
+                    }
+                } else {
+                    0
+                }
+            } else {
+                config.compact_tool_chars
+            };
+            let (comp_arr, ct, cs) = compact_tool_outputs_checkpoint(arr.clone(), eff_compact);
+            compacted_tools_count = ct;
+            compacted_chars_saved = cs;
+            norm_msgs.extend(comp_arr.iter().cloned());
+            precomputed_wire_msgs = Some(comp_arr);
+            precomputed_extracted = Some(ext_lines);
             let mt = obj.get("max_tokens").and_then(|v| v.as_u64()).map(|n| n as usize);
             (Provider::Anthropic, mt)
         }
@@ -2192,7 +2413,9 @@ fn heal_proxy_payload_with_state(
             }
         }
         "openai_responses" => {
-            if let Some(i) = compiled.payload.get("input") {
+            if let Some(wire_in) = precomputed_wire_msgs {
+                out.insert("input".to_owned(), Value::Array(wire_in));
+            } else if let Some(i) = compiled.payload.get("input") {
                 out.insert("input".to_owned(), i.clone());
             }
             if let Some(inst) = compiled.payload.get("instructions") {
@@ -2208,26 +2431,25 @@ fn heal_proxy_payload_with_state(
             }
         }
         "anthropic" => {
-            let has_structured_blocks = obj
-                .get("messages")
-                .and_then(|v| v.as_array())
-                .is_some_and(|arr| {
-                    arr.iter()
-                        .any(|m| m.get("content").is_some_and(|c| c.is_array()))
-                });
+            let base_arr = precomputed_wire_msgs
+                .or_else(|| obj.get("messages").and_then(|v| v.as_array()).cloned())
+                .unwrap_or_default();
+            let has_structured_blocks = base_arr
+                .iter()
+                .any(|m| m.get("content").is_some_and(|c| c.is_array()));
             if !has_structured_blocks {
                 if let Some(m) = compiled.payload.get("messages") {
                     out.insert("messages".to_owned(), m.clone());
                 }
-            } else if !extracted.is_empty() {
-                if let Some(arr) = obj.get("messages").and_then(|v| v.as_array()) {
-                    let mut preserved = arr.clone();
+            } else {
+                let mut preserved = base_arr;
+                if !extracted.is_empty() {
                     preserved.push(json!({
                         "role": "user",
                         "content": format!("[ephemeral id=auto-extracted-ephemeral]\n{}", extracted.join("\n")),
                     }));
-                    out.insert("messages".to_owned(), Value::Array(preserved));
                 }
+                out.insert("messages".to_owned(), Value::Array(preserved));
             }
             if let Some(s) = compiled.payload.get("system") {
                 out.insert("system".to_owned(), s.clone());
