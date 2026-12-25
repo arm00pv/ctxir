@@ -153,7 +153,8 @@ uv pip install maturin pytest
 
 ## Built on `ctxir` (Ecosystem)
 
-- **[`arm00pv/ctxir-flow`](https://github.com/arm00pv/ctxir-flow)** (`packages/ctxir-flow/`) — Standalone prefix-native multi-agent workflow framework in Python (`Flow`, `@flow.agent`, `@flow.tool`, typed `@dataclass`/Pydantic outputs, `HybridModel` local-to-cloud spillover, `ctxir-flow init|inspect|gate|bench` CLI) built directly on `ctxir>=1.18.0`.
+- **[`arm00pv/ctxir-flow`](https://github.com/arm00pv/ctxir-flow)** (`packages/ctxir-flow/`) — Standalone prefix-native multi-agent workflow framework in Python + TypeScript (`@ctxir/flow`) with live MCP mounting, real-time TTFT streaming, `HybridModel` local-to-cloud spillover, and built-in `ctxir-flow review` Git PR reviewer built on `ctxir>=1.18.0`.
+- **[`arm00pv/ctxir-pulse`](https://github.com/arm00pv/ctxir-pulse)** (`packages/ctxir-pulse/`) — Standalone AI FinOps collector, multi-cluster fleet registry, executive ROI/CSV reporting API, centralized policy broadcast control plane, and dark glassmorphic `/dashboard` built on `ctxir>=1.18.0`.
 - **[`arm00pv/homebrew-tap`](https://github.com/arm00pv/homebrew-tap)** & **[`arm00pv/scoop-bucket`](https://github.com/arm00pv/scoop-bucket)** — Native macOS/Linux Homebrew and Windows Scoop distribution taps synced automatically on every release.
 
 See [docs/RESEARCH_NOTES.md](docs/RESEARCH_NOTES.md) for architecture internals, live benchmark traces, and local build/troubleshooting notes.

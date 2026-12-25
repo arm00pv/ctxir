@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install ctxir from PyPI and ctxir-pulse in editable mode
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "ctxir>=1.18.0" pytest build
+          python -m pip install --no-deps -e .
+      - name: Run pytest suite
+        run: pytest -v
+      - name: Verify CLI entrypoint, demo & wheel build
+        run: |
+          ctxir-pulse --version
+          ctxir-pulse demo
+          python -m build --outdir dist

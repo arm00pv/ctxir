@@ -1,0 +1,21 @@
+services:
+  ctxir-pulse:
+    build: ..
+    ports:
+      - "8790:8790"
+    volumes:
+      - pulse-data:/data
+    restart: unless-stopped
+
+  ctxir-proxy:
+    image: ghcr.io/arm00pv/ctxir:latest
+    ports:
+      - "8787:8787"
+    environment:
+      CTXIR_UPSTREAM: "http://host.docker.internal:11434"
+      CTXIR_OTLP_ENDPOINT: "http://ctxir-pulse:8790/ingest/otlp"
+    depends_on:
+      - ctxir-pulse
+
+volumes:
+  pulse-data:
