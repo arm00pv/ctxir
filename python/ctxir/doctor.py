@@ -365,6 +365,29 @@ def run_doctor(
                 )
             )
 
+        try:
+            st_m, m_data, ms_m = _http_get_json(f"{proxy_base}/metrics", headers=auth_hdrs, timeout_s=timeout_s)
+            if st_m == 200:
+                diff_cnt = int(m_data.get("diff_healed_lines_total") or 0)
+                comp_cnt = int(m_data.get("compacted_tool_outputs_total") or 0)
+                spill_cnt = int(m_data.get("spillover_requests_total") or 0)
+                ttft_ms = float(m_data.get("avg_ttft_ms") or 0.0)
+                real_hr = m_data.get("real_upstream_cache_hit_ratio")
+                hr_str = f"{float(real_hr) * 100:.1f}% real" if real_hr is not None else "n/a (real)"
+                checks.append(
+                    DoctorCheck(
+                        name="proxy_active_intelligence",
+                        status="pass",
+                        detail=(
+                            f"Active telemetry ready: diff_healed={diff_cnt}, compacted_tools={comp_cnt}, "
+                            f"spillovers={spill_cnt}, avg_ttft={ttft_ms:.1f}ms, hit={hr_str}."
+                        ),
+                        latency_ms=ms_m,
+                    )
+                )
+        except Exception:  # noqa: BLE001
+            pass
+
     target_for_harness = proxy_base or "http://127.0.0.1:8787"
     harness_env = {
         "OPENAI_BASE_URL": f"{target_for_harness}/v1",

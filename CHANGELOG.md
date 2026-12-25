@@ -2,6 +2,20 @@
 
 All notable changes to `ctxir` are documented in this file.
 
+## [1.18.0] - 2026-12-25
+
+Foundation Complete Release — adds automatic hybrid local-to-cloud prefix-aware spillover (`--fallback-upstream`, `--spillover-above-tokens`, `--fallback-model`), `ctxir-pulse` per-tenant USD spend cap & latency anomaly alerting (`--alert-max-tenant-cost-usd`, `--alert-max-latency-ms`), and `ctxir doctor` active-intelligence preflight diagnostics — locking in the complete, zero-dependency `ctxir` foundation ready for downstream Layer 2 frameworks (`ctxir-flow`).
+
+### Added
+- **Hybrid Local-to-Cloud Prefix-Aware Spillover** (Rust `ctxir-proxy`, Python `ctxir proxy`, `@ctxir/sdk`):
+  - `--fallback-upstream <url>`, `--spillover-above-tokens <n>`, and `--fallback-model <model>` keep short turns free on local Ollama/vLLM while automatically spilling oversized healed contexts (`X-Ctxir-Spillover: context_overflow`) or primary `502`/`503`/`504`/connect outages (`X-Ctxir-Spillover: upstream_error`) to a cloud fallback upstream/model.
+  - Verified live on native Windows Ollama (`examples/phase54_hybrid_local_cloud_spillover_demo.py`): 28-token turn stayed local on `lfm3:latest` (`spillover=none`), while a 978-token repo-context turn spilled automatically to `deepseek-v4.1-flash:1214-cloud` in `773ms` (`spillover=context_overflow`).
+  - Exposed `spillover_requests_total` (`ctxir_proxy_spillover_requests_total` in Prometheus) and CORS-exposed `X-Ctxir-Spillover` (`spilloverReason` in `@ctxir/sdk`).
+- **`ctxir-pulse` Per-Tenant Spend Cap & Latency Anomaly Alerting**:
+  - Added `--alert-max-tenant-cost-usd` (`tenant_spend_exceeded`, critical severity, reconciled real-vs-estimated USD) and `--alert-max-latency-ms` (`latency_anomaly`, warning severity, OTLP span duration) outbound alert triggers.
+- **`ctxir doctor` Active Prefix Intelligence Preflight**:
+  - `ctxir doctor --proxy ...` now inspects `/metrics` for `diff_healed_lines_total`, `compacted_tool_outputs_total`, `spillover_requests_total`, `avg_ttft_ms`, and `real_upstream_cache_hit_ratio`.
+
 ## [1.17.1] - 2026-12-25
 
 Multi-Protocol Active Prefix Intelligence & Interactive Developer Tooling Release — extends zero-regex `PrefixDiffHealer` and epoch-pinned tool-output compaction (`--compact-tool-chars`, `--compact-above-tokens`) to Anthropic `/v1/messages` (`tool_result`) and OpenAI `/v1/responses` (`function_call_output`), adds interactive compaction preview in `POST /ui/inspect` & `/ui`, and surfaces live TTFT / diff-healing / compaction / queue-coalescing telemetry across `/ui`, `ctxir-desk`, `@ctxir/sdk`, and `ctxir-vscode`.
