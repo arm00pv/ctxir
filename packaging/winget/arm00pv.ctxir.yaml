@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
 PackageIdentifier: arm00pv.ctxir
-PackageVersion: 1.17.0
+PackageVersion: 1.17.1
 PackageLocale: en-US
 Publisher: arm00pv
 PublisherUrl: https://github.com/arm00pv/ctxir
@@ -24,7 +24,7 @@ Installers:
         PortableCommandAlias: ctxir
       - RelativeFilePath: ctxir-proxy.exe
         PortableCommandAlias: ctxir-proxy
-    InstallerUrl: https://github.com/arm00pv/ctxir/releases/download/v1.17.0/ctxir-bins-windows-x86_64.zip
-    InstallerSha256: 1FA4B09274637169DCD5395BDCCAAAB0275E22BB973FCBFCA04A4C1BCE0F1BB7
+    InstallerUrl: https://github.com/arm00pv/ctxir/releases/download/v1.17.1/ctxir-bins-windows-x86_64.zip
+    InstallerSha256: 5D8AA6FA97C92457ED613664BC6D98499E2006BF652C240F001F1C3392F19C42
 ManifestType: singleton
 ManifestVersion: 1.6.0
