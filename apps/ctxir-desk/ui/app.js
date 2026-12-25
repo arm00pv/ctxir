@@ -1,6 +1,18 @@
 // ctxir-desk zero-dependency UI controller (keeps API key strictly in DOM memory)
 const $ = (id) => document.getElementById(id);
 
+function initProxyUrlFromQuery() {
+  try {
+    const qp = new URLSearchParams(window.location.search);
+    const proxyParam = qp.get("proxy");
+    if (proxyParam && $("proxy-url")) {
+      $("proxy-url").value = proxyParam;
+    }
+  } catch (_err) {
+    // Ignore when opened via file://
+  }
+}
+
 function baseUrl() {
   return ($("proxy-url").value || "http://127.0.0.1:8787").replace(/\/+$/, "");
 }
@@ -42,6 +54,7 @@ async function refreshAll() {
     if ($("kpi-compact")) $("kpi-compact").textContent = String(metrics.compacted_tool_outputs_total ?? 0);
     if ($("kpi-ttft")) $("kpi-ttft").textContent = Number(metrics.avg_ttft_ms || 0).toFixed(1);
     if ($("kpi-queue")) $("kpi-queue").textContent = String(metrics.prefix_queue_reordered_total ?? 0);
+    if ($("kpi-spillover")) $("kpi-spillover").textContent = String(metrics.spillover_requests_total ?? 0);
 
     try {
       const tenants = await fetchJson("/admin/tenants");
@@ -87,6 +100,7 @@ $("reload-policy-btn").addEventListener("click", async () => {
 $("inspect-btn").addEventListener("click", async () => {
   try {
     const raw = $("inspect-input").value.trim();
+    const compactPreview = Boolean($("compact-preview-chk") && $("compact-preview-chk").checked);
     let payload;
     try {
       const parsed = JSON.parse(raw);
@@ -96,6 +110,9 @@ $("inspect-btn").addEventListener("click", async () => {
         path: "/v1/chat/completions",
         body: { model: "gpt-4o", messages: [{ role: "system", content: raw }, { role: "user", content: "Inspect" }] },
       };
+    }
+    if (compactPreview) {
+      payload.compact_preview = true;
     }
     const out = await fetchJson("/ui/inspect", {
       method: "POST",
@@ -108,5 +125,30 @@ $("inspect-btn").addEventListener("click", async () => {
   }
 });
 
+if ($("trace-file-input")) {
+  $("trace-file-input").addEventListener("change", async (evt) => {
+    const file = evt.target.files && evt.target.files[0];
+    if (!file) return;
+    try {
+      const data = JSON.parse(await file.text());
+      const steps = Array.isArray(data.steps) ? data.steps : [];
+      const lines = [
+        `Flow: ${data.flow_name || "unknown"} (${data.schema || "unknown"})`,
+        `Root Prefix BLAKE3: ${String(data.root_prefix_hash || "").slice(0, 16)} | Preserved: ${Boolean(data.root_prefix_preserved)}`,
+        `Warm KV-Cache Hit: ${(Number(data.avg_warm_sim_cache_hit_ratio || 0) * 100).toFixed(1)}% | Cost: $${Number(data.total_cost_usd || 0).toFixed(6)} | Saved: $${Number(data.total_savings_usd || 0).toFixed(6)}`,
+        "",
+        ...steps.map(
+          (s, idx) =>
+            `${idx + 1}. [${s.agent}] model=${s.model} tokens=${s.prompt_tokens} hit=${(Number(s.sim_cache_hit_ratio || 0) * 100).toFixed(1)}% latency=${s.latency_ms}ms ttft=${s.ttft_ms ?? "—"}ms`,
+        ),
+      ];
+      $("trace-output").textContent = lines.join("\n");
+    } catch (err) {
+      $("trace-output").textContent = `Failed to parse trace JSON: ${err.message}`;
+    }
+  });
+}
+
+initProxyUrlFromQuery();
 refreshAll();
 setInterval(refreshAll, 5000);

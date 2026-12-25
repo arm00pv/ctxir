@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>ctxir-desk — Prefix-Cache & FinOps Workbench</title>
+  <title>ctxir-desk — Prefix-Cache &amp; FinOps Workbench</title>
   <style>
-    :root { --bg: #0b1020; --card: #121a30; --border: #223055; --text: #e8eefc; --muted: #93a4c8; --accent: #f97316; --ok: #22c55e; --bad: #ef4444; }
+    :root { --bg: #0b1020; --card: #121a30; --border: #223055; --text: #e8eefc; --muted: #93a4c8; --accent: #f97316; --ok: #22c55e; --bad: #ef4444; --blue: #38bdf8; }
     * { box-sizing: border-box; }
     body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
     header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 20px; border-bottom: 1px solid var(--border); background: #0f162a; }
@@ -17,17 +17,18 @@
     input, textarea, button { background: #0c1224; color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px; font: inherit; }
     button { cursor: pointer; background: var(--accent); border-color: var(--accent); color: #0b1020; font-weight: 600; }
     button.secondary { background: transparent; color: var(--text); border-color: var(--border); }
-    main { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; padding: 18px 20px; max-width: 1280px; margin: 0 auto; }
+    main { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px; padding: 18px 20px; max-width: 1320px; margin: 0 auto; }
     .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
-    .card h2 { margin: 0 0 12px; font-size: 0.95rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
-    .kpi-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+    .card h2 { margin: 0 0 12px; font-size: 0.92rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; display: flex; justify-content: space-between; align-items: center; }
+    .kpi-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
     .kpi { background: #0d1426; border: 1px solid var(--border); border-radius: 8px; padding: 10px; }
-    .kpi .label { font-size: 0.75rem; color: var(--muted); }
-    .kpi .val { font-size: 1.3rem; font-weight: 700; margin-top: 4px; }
+    .kpi .label { font-size: 0.72rem; color: var(--muted); }
+    .kpi .val { font-size: 1.2rem; font-weight: 700; margin-top: 4px; }
     table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
     th, td { text-align: left; padding: 6px 4px; border-bottom: 1px solid var(--border); }
     textarea { width: 100%; min-height: 110px; font-family: ui-monospace, monospace; font-size: 0.82rem; }
-    pre { background: #0d1426; border: 1px solid var(--border); border-radius: 8px; padding: 10px; overflow: auto; font-size: 0.8rem; max-height: 220px; }
+    pre { background: #0d1426; border: 1px solid var(--border); border-radius: 8px; padding: 10px; overflow: auto; font-size: 0.8rem; max-height: 240px; }
+    label.inline { display: inline-flex; align-items: center; gap: 6px; font-size: 0.84rem; color: var(--muted); cursor: pointer; }
   </style>
 </head>
 <body>
@@ -37,24 +38,25 @@
       <span id="status-pill" class="pill">Connecting…</span>
     </div>
     <div class="controls">
-      <input id="proxy-url" type="text" value="http://127.0.0.1:8787" size="24" aria-label="Proxy URL" />
-      <input id="api-key" type="password" placeholder="Optional X-Ctxir-Api-Key (memory only)" size="28" aria-label="Proxy API Key" />
+      <input id="proxy-url" type="text" value="http://127.0.0.1:8787" size="22" aria-label="Proxy URL" />
+      <input id="api-key" type="password" placeholder="Optional X-Ctxir-Api-Key (memory only)" size="26" aria-label="Proxy API Key" />
       <button id="refresh-btn" type="button">Refresh</button>
       <button id="reload-policy-btn" class="secondary" type="button">Reload Policy</button>
     </div>
   </header>
   <main>
     <section class="card">
-      <h2>Live KV-Cache & FinOps</h2>
+      <h2>Live KV-Cache &amp; Active Intelligence</h2>
       <div class="kpi-grid">
         <div class="kpi"><div class="label">Cache Hit Ratio</div><div id="kpi-hit" class="val">—</div></div>
         <div class="kpi"><div class="label">Total Requests</div><div id="kpi-reqs" class="val">—</div></div>
+        <div class="kpi"><div class="label">Avg TTFT (ms)</div><div id="kpi-ttft" class="val">0.0</div></div>
         <div class="kpi"><div class="label">Est. Cost Today</div><div id="kpi-cost" class="val">—</div></div>
         <div class="kpi"><div class="label">Est. Cache Savings</div><div id="kpi-saved" class="val">—</div></div>
         <div class="kpi"><div class="label">Diff-Healed Lines</div><div id="kpi-diff" class="val">0</div></div>
         <div class="kpi"><div class="label">Compacted Tools</div><div id="kpi-compact" class="val">0</div></div>
-        <div class="kpi"><div class="label">Avg TTFT (ms)</div><div id="kpi-ttft" class="val">0.0</div></div>
         <div class="kpi"><div class="label">Queue Coalesced</div><div id="kpi-queue" class="val">0</div></div>
+        <div class="kpi"><div class="label">Cloud Spillovers</div><div id="kpi-spillover" class="val">0</div></div>
       </div>
     </section>
 
@@ -67,14 +69,23 @@
     </section>
 
     <section class="card" style="grid-column: 1 / -1;">
-      <h2>Prefix Auto-Heal Inspector (POST /ui/inspect)</h2>
+      <h2>Prefix Auto-Heal &amp; Compaction Inspector (POST /ui/inspect)</h2>
       <textarea id="inspect-input">You are an enterprise assistant.
 request_id: req-desk-42
-timestamp: 2026-12-24T12:00:00Z</textarea>
-      <div style="margin-top: 8px; display: flex; gap: 8px;">
-        <button id="inspect-btn" type="button">Inspect & Auto-Heal</button>
+timestamp: 2026-12-25T12:00:00Z</textarea>
+      <div style="margin-top: 8px; display: flex; flex-wrap: wrap; align-items: center; gap: 12px;">
+        <button id="inspect-btn" type="button">Inspect &amp; Auto-Heal</button>
+        <label class="inline"><input id="compact-preview-chk" type="checkbox" /> Preview epoch tool compaction</label>
       </div>
-      <pre id="inspect-output">Click "Inspect & Auto-Heal" to run POST /ui/inspect against the connected proxy.</pre>
+      <pre id="inspect-output">Click "Inspect &amp; Auto-Heal" to run POST /ui/inspect against the connected proxy.</pre>
+    </section>
+
+    <section class="card" style="grid-column: 1 / -1;">
+      <h2>ctxir-flow Trace Inspector (ctxir-flow.trace.v1)</h2>
+      <div style="display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 10px;">
+        <input id="trace-file-input" type="file" accept=".json,application/json" aria-label="Load ctxir-flow trace JSON" />
+      </div>
+      <pre id="trace-output">Load a saved run.ctxir-trace.json file from ctxir-flow (Python or @ctxir/flow TS) to inspect root BLAKE3 hash, warm hit ratio, and per-agent TTFT.</pre>
     </section>
   </main>
   <script src="./app.js"></script>

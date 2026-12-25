@@ -357,6 +357,12 @@ cmd /c "`"C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxili
     - Layer 2A `ctxir-flow`: `root_prefix_hash=e6f3bf55ecc52d70`, `root_prefix_preserved=True`, **`warm_sim_hit_pct=92.2%`**, real streamed TTFT **`3,467.17 ms -> 1,533.55 ms` (`2.26x` faster warm step / `-55.8%`)**, typed `AuditDecision(approved=True, risk_score=10)` validated.
     - Layer 2B `ctxir-gate`: **`passed=True`** (924-byte PR Markdown report).
     - Layer 3 `ctxir-pulse`: **`ingested_spans=4`** (2 from `ctxir-proxy` + 2 from `ctxir-flow`), `reconciled_savings_usd=$0.001824` (`41.89%` effective discount across cold+warm).
+- **Phase 62 (Project #5 Launch — Standalone `ctxir-desk` v0.1.0 Desktop Workbench & Public Repo `arm00pv/ctxir-desk`, Done)**:
+  - Upgraded `apps/ctxir-desk/` into a complete standalone desktop product:
+    - Upgraded zero-build UI (`ui/index.html`, `ui/app.js`) with Cloud Spillovers KPI (`kpi-spillover`), `compact_preview: true` toggle on `POST /ui/inspect`, `?proxy=` auto-connect query parameter, and client-side `ctxir-flow.trace.v1` Trace Inspector (`trace-file-input`) while preserving zero `localStorage`/`sessionStorage` usage.
+    - Added one-command Python desktop launcher (`src/ctxir_desk/launcher.py`, `pyproject.toml`, `ctxir-desk --upstream ... --compact-tool-chars ...`) starting embedded `ctxir.CtxirProxyServer` + static UI server + auto-opening the workbench, plus complete Tauri v2 Rust shell (`src-tauri/Cargo.toml`, `build.rs`, `src/main.rs`) and Flatpak manifest.
+    - Verified **3/3 `ctxir-desk` tests passed**, `ctxir-desk --smoke-test`, and **10/10 existing `arm00pv/ctxir` desk contract tests passed**.
+  - Published standalone GitHub repo **`https://github.com/arm00pv/ctxir-desk`** with **`v0.1.0`** GitHub Release (`.whl`, `.tar.gz`, `SHA256SUMS.txt`) and cross-linked on `https://arm00pv.github.io/ctxir/` + `README.md`.
 - **Design Invariants Noted in Phases 28–35**:
   - Represent `TenantPolicy.allowed_models` as `Option<Vec<String>>` (Rust) / `list[str] | None` (Python) so an enterprise tenant specifying `"allowed_models": []` explicitly overrides a restricted `default.allowed_models` back to unrestricted, whereas omitting the field inherits `default`.
   - Include CORS response headers on `401`, `403`, and `429` error responses so browser and IDE extensions can inspect structured error JSON (`error`, `model`, `allowed_models`, `retry_after_seconds`) without opaque CORS failures.

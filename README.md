@@ -155,6 +155,7 @@ uv pip install maturin pytest
 
 - **[`arm00pv/ctxir-flow`](https://github.com/arm00pv/ctxir-flow)** (`packages/ctxir-flow/`) — Standalone prefix-native multi-agent workflow framework in Python + TypeScript (`@ctxir/flow`) with live MCP mounting, real-time TTFT streaming, `HybridModel` local-to-cloud spillover, and built-in `ctxir-flow review` Git PR reviewer built on `ctxir>=1.18.0`.
 - **[`arm00pv/ctxir-gate`](https://github.com/arm00pv/ctxir-gate)** (`actions/ctxir-gate/`) — Standalone GitHub Action (`uses: arm00pv/ctxir-gate@v1`) gating PRs on KV-cache hit rate & USD cost regressions across both `ctxir` frame traces and `ctxir-flow.trace.v1` runs.
+- **[`arm00pv/ctxir-desk`](https://github.com/arm00pv/ctxir-desk)** (`apps/ctxir-desk/`) — Standalone cross-OS desktop workbench (`Tauri v2` + `Flatpak` + instant `ctxir-desk` launcher) bundling `ctxir-proxy`, Active Prefix Intelligence KPIs, compaction preview playground, and `ctxir-flow` trace inspector.
 - **[`arm00pv/ctxir-pulse`](https://github.com/arm00pv/ctxir-pulse)** (`packages/ctxir-pulse/`) — Standalone AI FinOps collector, multi-cluster fleet registry, executive ROI/CSV reporting API, centralized policy broadcast control plane, and dark glassmorphic `/dashboard` built on `ctxir>=1.18.0`.
 - **[`arm00pv/homebrew-tap`](https://github.com/arm00pv/homebrew-tap)** & **[`arm00pv/scoop-bucket`](https://github.com/arm00pv/scoop-bucket)** — Native macOS/Linux Homebrew and Windows Scoop distribution taps synced automatically on every release.
 

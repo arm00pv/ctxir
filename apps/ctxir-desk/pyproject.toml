@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ctxir-desk"
+version = "0.1.0"
+description = "Cross-OS desktop workbench for ctxir — bundles ctxir-proxy, Active Prefix Intelligence KPIs, compaction preview playground, and ctxir-flow trace inspector (Tauri v2 + Flatpak + Python desktop launcher)."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+authors = [{ name = "ctxir contributors" }]
+keywords = ["ctxir", "desktop", "tauri", "flatpak", "kv-cache", "finops", "ollama", "llm"]
+dependencies = [
+  "ctxir>=1.18.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+ctxir-desk = "ctxir_desk.launcher:main"
+
+[project.urls]
+Homepage = "https://github.com/arm00pv/ctxir-desk"
+Repository = "https://github.com/arm00pv/ctxir-desk"
+CoreEngine = "https://github.com/arm00pv/ctxir"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.data-files]
+"share/ctxir-desk/ui" = ["ui/index.html", "ui/app.js"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
