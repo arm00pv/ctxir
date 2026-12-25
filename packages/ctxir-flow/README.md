@@ -126,5 +126,5 @@ ctxir-flow review --repo . --hybrid-local lfm3:latest --model deepseek-v4.1-flas
 
 ## Ecosystem
 
-- Core Rust + Python engine & proxy: [`arm00pv/ctxir`](https://github.com/arm00pv/ctxir) (`pip install ctxir`)
-- Prefix-native multi-agent framework: [`arm00pv/ctxir-flow`](https://github.com/arm00pv/ctxir-flow)
+- Core Rust + Python engine & proxy: [`arm00pv/ctxir`](https://github.com/arm00pv/ctxir) (`pip install ctxir`, `npm install @ctxir/sdk`)
+- Prefix-native multi-agent framework (Python + TypeScript `@ctxir/flow` in [`ts/`](ts/)): [`arm00pv/ctxir-flow`](https://github.com/arm00pv/ctxir-flow)

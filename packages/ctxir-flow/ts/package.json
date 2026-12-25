@@ -1,0 +1,53 @@
+{
+  "name": "@ctxir/flow",
+  "version": "0.3.0",
+  "description": "Prefix-native multi-agent workflow framework for TypeScript & Node.js built on @ctxir/sdk — shared KV-cache prefixes, live MCP HTTP mounting, streaming TTFT, HybridModel local-to-cloud spillover, and CI cache gates.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./src/index.ts"
+    }
+  },
+  "files": [
+    "dist",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "@ctxir/sdk": ">=1.18.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "node --test test/flow.test.ts"
+  },
+  "keywords": [
+    "ctxir",
+    "ctxir-flow",
+    "ai-agents",
+    "multi-agent",
+    "kv-cache",
+    "prompt-caching",
+    "mcp",
+    "ollama",
+    "openai",
+    "anthropic"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/arm00pv/ctxir-flow.git",
+    "directory": "ts"
+  },
+  "homepage": "https://github.com/arm00pv/ctxir-flow"
+}

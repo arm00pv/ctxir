@@ -27,3 +27,17 @@ jobs:
         run: |
           ctxir-flow --version
           python -m build --outdir dist
+
+  typescript:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+      - name: Run @ctxir/flow Node test suite
+        working-directory: ts
+        run: node --test test/flow.test.ts
+      - name: Typecheck & compile @ctxir/flow
+        working-directory: ts
+        run: npx -y -p typescript@5.9 tsc -p tsconfig.json
