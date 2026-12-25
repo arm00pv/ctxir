@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ctxir-flow"
+version = "0.1.0"
+description = "Prefix-native multi-agent workflow framework built on ctxir — typed agents, shared KV-cache prefixes, epoch tool compaction, local-to-cloud spillover, and CI cost gates."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [{ name = "ctxir contributors" }]
+keywords = ["llm", "agents", "multi-agent", "kv-cache", "prefix-caching", "ctxir", "ollama", "mcp", "finops"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+  "ctxir>=1.18.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+ctxir-flow = "ctxir_flow.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/arm00pv/ctxir-flow"
+Repository = "https://github.com/arm00pv/ctxir-flow"
+CoreEngine = "https://github.com/arm00pv/ctxir"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

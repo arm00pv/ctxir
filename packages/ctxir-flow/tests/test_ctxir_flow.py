@@ -1,0 +1,267 @@
+"""Comprehensive test suite for standalone `ctxir-flow` built on `ctxir >= 1.18.0`."""
+
+from __future__ import annotations
+
+import json
+import threading
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from ctxir_flow import (
+    BudgetExceededError,
+    CacheGateError,
+    Flow,
+    HybridModel,
+    MockModel,
+    ModelResponse,
+    ToolCallRequest,
+    fingerprint_tools,
+    schema_for,
+    tool,
+    validate_output,
+)
+from ctxir_flow.cli import main as cli_main
+
+
+@dataclass
+class AuditVerdict:
+    approved: bool
+    summary: str
+    risk_score: int
+
+
+def test_schema_for_and_validate_output_fenced_json_and_errors() -> None:
+    s = schema_for(AuditVerdict)
+    assert s["title"] == "AuditVerdict"
+    assert s["required"] == ["approved", "risk_score", "summary"]
+
+    parsed = validate_output(
+        AuditVerdict,
+        'Here is the verdict:\n```json\n{"approved": true, "summary": "Looks safe", "risk_score": "2"}\n```',
+    )
+    assert parsed == AuditVerdict(approved=True, summary="Looks safe", risk_score=2)
+
+    with pytest.raises(ValueError, match="missing required fields"):
+        validate_output(AuditVerdict, '{"approved": true}')
+
+
+def test_tool_decorator_produces_identical_blake3_fingerprint_regardless_of_order() -> None:
+    @tool
+    def z_grep(pattern: str, max_hits: int = 10) -> str:
+        """Search files by regex pattern."""
+        return f"hits:{pattern}:{max_hits}"
+
+    @tool
+    def a_read(path: str) -> str:
+        """Read a file from disk."""
+        return f"content:{path}"
+
+    fp1 = fingerprint_tools([z_grep, a_read])
+    fp2 = fingerprint_tools([a_read, z_grep])
+    assert len(fp1) == 64
+    assert fp1 == fp2
+    assert z_grep.invoke({"pattern": "ctxir", "max_hits": 3}) == "hits:ctxir:3"
+
+
+def test_flow_sequential_typed_output_auto_retry_tool_loop_and_prefix_preservation(tmp_path: Path) -> None:
+    shared_root = "\n".join(
+        f"Security Policy {i:02d}: Enforce strict input validation, zero PII logging, and BLAKE3 prefix integrity."
+        for i in range(1, 30)
+    )
+    call_count = 0
+
+    def handler(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> ModelResponse:
+        nonlocal call_count
+        call_count += 1
+        assert tools is not None and [t["function"]["name"] for t in tools] == ["read_diff"]
+        # Call 1: security_audit invokes read_diff tool
+        if call_count == 1:
+            return ModelResponse(
+                text="",
+                model="mock-gpt",
+                provider="mock",
+                tool_calls=(ToolCallRequest(id="tc_1", name="read_diff", arguments='{"file":"auth.py"}'),),
+                prompt_tokens=600,
+                cached_tokens=0,
+            )
+        # Call 2: security_audit returns malformed JSON -> triggers automatic validation retry!
+        if call_count == 2:
+            return ModelResponse(
+                text="not valid json yet",
+                model="mock-gpt",
+                provider="mock",
+                prompt_tokens=650,
+                cached_tokens=550,
+            )
+        # Call 3: security_audit self-heals and returns valid AuditVerdict JSON
+        if call_count == 3:
+            return ModelResponse(
+                text='{"approved": true, "summary": "Rate limiter verified", "risk_score": 1}',
+                model="mock-gpt",
+                provider="mock",
+                prompt_tokens=700,
+                cached_tokens=610,
+            )
+        # Call 4: release_notes agent shares exact same root prefix
+        return ModelResponse(
+            text="Added per-tenant rate limiting with verified security audit.",
+            model="mock-gpt",
+            provider="mock",
+            prompt_tokens=680,
+            cached_tokens=600,
+        )
+
+    mock = MockModel(handler=handler, model="mock-gpt")
+    flow = Flow(
+        name="pr-review",
+        shared_context=shared_root,
+        shared_docs={"repo": "ctxir monorepo architecture doc."},
+        model=mock,
+        compact_tool_chars=400,
+    )
+
+    @flow.tool
+    def read_diff(file: str) -> str:
+        """Read git diff for a file."""
+        return f"diff --git a/{file} b/{file}\n+rate_limit = True"
+
+    @flow.agent(output_type=AuditVerdict)
+    def security_audit(ctx):  # type: ignore[no-untyped-def]
+        """Audit the diff and return AuditVerdict JSON."""
+        return ctx.task
+
+    @flow.agent
+    def release_notes(ctx):  # type: ignore[no-untyped-def]
+        """Draft concise release notes."""
+        return ctx.task
+
+    res = flow.run("Review auth.py rate limiter")
+    assert res.root_prefix_preserved is True
+    assert len(res.steps) == 2
+    assert res.steps[0].tool_calls_executed == 1
+    assert res.steps[0].retries == 1
+    assert res.output_of("security_audit") == AuditVerdict(
+        approved=True, summary="Rate limiter verified", risk_score=1
+    )
+    assert res.avg_warm_sim_cache_hit_ratio >= 0.70
+    assert res.total_savings_usd > 0.0
+
+    # Verify all 4 wire calls sent the exact same immutable system prompt!
+    sys_prompts = [c["messages"][0]["content"] for c in mock.calls]
+    assert len(set(sys_prompts)) == 1
+
+    # Verify CI gate passes on good run & trace CLI inspect/gate work
+    res.assert_cache_budget(min_warm_hit_ratio=0.70, max_cost_usd=1.0)
+    trace_file = res.save_trace(tmp_path / "run.ctxir-trace.json")
+    assert cli_main(["inspect", str(trace_file)]) == 0
+    assert cli_main(["gate", str(trace_file), "--min-hit", "0.70"]) == 0
+    assert cli_main(["gate", str(trace_file), "--min-hit", "0.9999"]) == 1
+
+    with pytest.raises(CacheGateError):
+        res.assert_cache_budget(min_warm_hit_ratio=0.9999)
+
+
+def test_flow_parallel_fanout_and_budget_guard() -> None:
+    shared_root = "Shared immutable system instructions.\n" * 40
+    mock = MockModel(responses=["Branch A ok", "Branch B ok", "Branch C ok"])
+    flow = Flow(name="parallel-fanout", shared_context=shared_root, model=mock)
+
+    @flow.agent
+    def a(ctx):  # type: ignore[no-untyped-def]
+        return f"Analyze A: {ctx.task}"
+
+    @flow.agent
+    def b(ctx):  # type: ignore[no-untyped-def]
+        return f"Analyze B: {ctx.task}"
+
+    @flow.agent
+    def c(ctx):  # type: ignore[no-untyped-def]
+        return f"Analyze C: {ctx.task}"
+
+    res = flow.run_parallel("Evaluate v1.18.0")
+    assert res.root_prefix_preserved is True
+    assert len(res.steps) == 3
+    assert len({s.root_prefix_hash for s in res.steps}) == 1
+    assert res.avg_warm_sim_cache_hit_ratio >= 0.80
+
+    # Hard budget guard triggers when cap is tiny
+    tight_flow = Flow(
+        name="tight-budget",
+        shared_context=shared_root,
+        model=MockModel(responses=["ok", "ok"]),
+        max_cost_usd=0.0000001,
+    )
+    tight_flow.agent(lambda ctx: ctx.task, name="s1")
+    with pytest.raises(BudgetExceededError):
+        tight_flow.run("Spend check")
+
+
+def test_hybrid_model_spills_on_overflow_and_local_error() -> None:
+    local_ok = MockModel(responses=["local-answer"], model="lfm3:latest")
+    cloud = MockModel(responses=["cloud-overflow", "cloud-failover"], model="deepseek-cloud")
+    hybrid = HybridModel(local=local_ok, cloud=cloud, spillover_above_tokens=100, compact_tool_chars=200)
+
+    # 1. Small prompt stays local
+    r1 = hybrid.complete([{"role": "user", "content": "short hello"}])
+    assert r1.model == "lfm3:latest"
+    assert r1.spillover_reason is None
+
+    # 2. Oversized prompt spills to cloud
+    r2 = hybrid.complete([{"role": "user", "content": "word " * 300}])
+    assert r2.model == "deepseek-cloud"
+    assert r2.spillover_reason == "context_overflow"
+
+    # 3. Local exception spills seamlessly to cloud
+    def broken(_m: Any, _t: Any) -> str:
+        raise RuntimeError("local ollama 503")
+
+    hybrid_err = HybridModel(local=MockModel(handler=broken), cloud=cloud, spillover_above_tokens=5000)
+    r3 = hybrid_err.complete([{"role": "user", "content": "small fallback"}])
+    assert r3.model == "deepseek-cloud"
+    assert r3.spillover_reason == "upstream_error"
+
+
+def test_flow_emits_otlp_spans_to_pulse_and_cli_init(tmp_path: Path) -> None:
+    received: list[dict[str, Any]] = []
+
+    class _PulseStub(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            n = int(self.headers.get("Content-Length") or "0")
+            received.append(json.loads(self.rfile.read(n).decode("utf-8")))
+            self.send_response(202)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _PulseStub)
+    pulse_url = f"http://127.0.0.1:{srv.server_address[1]}/ingest/otlp"
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        flow = Flow(
+            name="pulse-demo",
+            shared_context="Shared context for OTLP verification.",
+            model=MockModel(responses=["done"]),
+            tenant="acme",
+            pulse_url=pulse_url,
+        )
+        flow.agent(lambda ctx: ctx.task, name="worker")
+        flow.run("Emit span")
+        assert len(received) == 1
+        span = received[0]["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+        assert span["name"] == "ctxir_flow.worker"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=3.0)
+
+    proj_dir = tmp_path / "starter"
+    assert cli_main(["init", str(proj_dir)]) == 0
+    assert (proj_dir / "flow_app.py").is_file()
