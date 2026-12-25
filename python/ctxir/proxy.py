@@ -2107,18 +2107,29 @@ def _build_handler_class(
                     body = envelope.get("body")
                     if not isinstance(body, dict):
                         raise ValueError("`body` must be a JSON object")
+                    req_compact_chars = envelope.get("compact_tool_chars")
+                    req_compact_preview = bool(envelope.get("compact_preview"))
+                    req_compact_above = envelope.get("compact_above_tokens")
                 except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
                     self._send_json(400, {"error": f"invalid inspect payload: {exc}"})
                     return
+                inspect_cfg = dataclass_replace(config, strict_lint=False)
+                if isinstance(req_compact_chars, int) and req_compact_chars >= 0:
+                    inspect_cfg = dataclass_replace(inspect_cfg, compact_tool_chars=req_compact_chars)
+                elif req_compact_preview and inspect_cfg.compact_tool_chars == 0:
+                    inspect_cfg = dataclass_replace(inspect_cfg, compact_tool_chars=400)
+                if isinstance(req_compact_above, int) and req_compact_above >= 0:
+                    inspect_cfg = dataclass_replace(inspect_cfg, compact_above_tokens=req_compact_above)
                 inspect_mw = ContextMiddleware(
                     "openai",
                     "default",
-                    anthropic_cache_ttl=config.anthropic_cache_ttl,
-                    extract_volatile_ephemerals=config.extract_volatile_ephemerals,
+                    anthropic_cache_ttl=inspect_cfg.anthropic_cache_ttl,
+                    extract_volatile_ephemerals=inspect_cfg.extract_volatile_ephemerals,
                     strict_lint=False,
                 )
+                inspect_metrics = ProxyMetrics()
                 healed, extra_hdrs, audit = heal_proxy_payload(
-                    target_path, body, inspect_mw, config
+                    target_path, body, inspect_mw, inspect_cfg, metrics=inspect_metrics
                 )
                 if audit is None:
                     self._send_json(
@@ -2133,6 +2144,8 @@ def _build_handler_class(
                         "provider": audit.compiled.provider,
                         "auto_healed": bool(audit.extracted_volatile_lines),
                         "extracted_volatile_lines": audit.extracted_volatile_lines,
+                        "compacted_tools_count": inspect_metrics.compacted_tool_outputs_total,
+                        "compacted_chars_saved": inspect_metrics.compacted_chars_saved_total,
                         "stable_prefix_hash": audit.frame.stable_prefix_hash(),
                         "lint_clean": audit.lint_report.is_clean,
                         "lint_findings": [

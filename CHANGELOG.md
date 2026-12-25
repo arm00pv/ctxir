@@ -2,6 +2,17 @@
 
 All notable changes to `ctxir` are documented in this file.
 
+## [1.17.1] - 2026-12-25
+
+Multi-Protocol Active Prefix Intelligence & Interactive Developer Tooling Release — extends zero-regex `PrefixDiffHealer` and epoch-pinned tool-output compaction (`--compact-tool-chars`, `--compact-above-tokens`) to Anthropic `/v1/messages` (`tool_result`) and OpenAI `/v1/responses` (`function_call_output`), adds interactive compaction preview in `POST /ui/inspect` & `/ui`, and surfaces live TTFT / diff-healing / compaction / queue-coalescing telemetry across `/ui`, `ctxir-desk`, `@ctxir/sdk`, and `ctxir-vscode`.
+
+### Added
+- **Anthropic `/v1/messages` & OpenAI `/v1/responses` Active Prefix Intelligence Parity** (Rust `ctxir-proxy` & Python `ctxir proxy`):
+  - Zero-regex `PrefixDiffHealer` now auto-heals mutating lines inside Anthropic `system` (protecting `cache_control: ephemeral` breakpoints) and OpenAI Responses `instructions`.
+  - Epoch-pinned tool-output compaction + sticky `--compact-above-tokens` watermark now compact stale oversized Anthropic `tool_result` blocks (both string and text-array content) and OpenAI Responses `function_call_output.output` items losslessly while preserving `tool_use_id`, `call_id`, `is_error`, and structured `function_call`/`tool_use`/`thinking` blocks verbatim.
+- **Interactive Compaction Preview in `POST /ui/inspect` & `/ui` Playground**: optional `compact_preview: true` / `compact_tool_chars` / `compact_above_tokens` fields in `/ui/inspect` return `compacted_tools_count` & `compacted_chars_saved` without mutating live proxy state, paired with a live checkbox toggle in the `/ui` playground.
+- **Live Active Prefix Intelligence Telemetry Across Every UI & SDK**: added `Diff-Healed Lines`, `Compacted Tools`, `Avg TTFT (ms)`, and `Queue Coalesced` cards/fields across Python & Rust `/ui`, `ctxir-desk`, `@ctxir/sdk` (`diffHealedLines`, `compactedTools`, `queueReordered`), and `ctxir-vscode` (status bar TTFT + Overview sidebar + inspection report).
+
 ## [1.17.0] - 2026-12-24
 
 Active Prefix Intelligence Release — turns `ctxir-proxy` from passive regex healing into an active local + cloud KV-cache optimizer with zero-regex dynamic system-prompt healing, sticky `num_ctx` watermark epoch compaction for verbose tool outputs, single-slot prefix-affinity request coalescing for multi-agent local runners, SSE `stream_options.include_usage` injection + measured `avg_ttft_ms`, and end-to-end real upstream FinOps propagation & alerting into `ctxir-pulse`.

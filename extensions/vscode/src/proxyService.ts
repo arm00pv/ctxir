@@ -31,6 +31,11 @@ export interface ProxyMetrics {
   real_upstream_cache_hit_ratio?: number | null;
   real_upstream_cost_usd_today?: number;
   real_upstream_savings_usd_today?: number;
+  diff_healed_lines_total?: number;
+  compacted_tool_outputs_total?: number;
+  compacted_chars_saved_total?: number;
+  prefix_queue_reordered_total?: number;
+  avg_ttft_ms?: number;
   unique_stable_prefixes: number;
   failover_events: number;
   error_requests: number;
@@ -73,6 +78,8 @@ export interface InspectResult {
   provider: string;
   auto_healed: boolean;
   extracted_volatile_lines: string[];
+  compacted_tools_count?: number;
+  compacted_chars_saved?: number;
   stable_prefix_hash: string | null;
   extra_upstream_headers: Record<string, string>;
   healed_payload: Record<string, unknown>;
@@ -230,10 +237,12 @@ export function formatStatusBarText(snap: DashboardSnapshot): string {
   const saved = Number(
     snap.metrics.real_upstream_savings_usd_today || snap.metrics.total_estimated_savings_usd_today || 0,
   );
+  const ttft = Number(snap.metrics.avg_ttft_ms || 0);
+  const ttftSuffix = ttft > 0 ? ` · ${ttft.toFixed(0)}ms` : "";
   if (saved > 0) {
-    return `$(flame) ctxir ${hitLabel} · $${saved.toFixed(4)} saved`;
+    return `$(flame) ctxir ${hitLabel} · $${saved.toFixed(4)} saved${ttftSuffix}`;
   }
-  return `$(flame) ctxir ${hitLabel} (${snap.metrics.healed_requests} healed)`;
+  return `$(flame) ctxir ${hitLabel} (${snap.metrics.healed_requests} healed)${ttftSuffix}`;
 }
 
 /** Render a clean Markdown report for an `/ui/inspect` auto-heal result. */
@@ -244,6 +253,7 @@ export function formatInspectReport(result: InspectResult): string {
     `- **Route**: \`${result.path}\``,
     `- **Provider**: \`${result.provider}\``,
     `- **Auto-Healed**: \`${result.auto_healed ? "yes" : "no (already cache-safe)"}\``,
+    `- **Compacted Tools**: \`${result.compacted_tools_count ?? 0}\` (\`${result.compacted_chars_saved ?? 0}\` chars saved)`,
     `- **Stable Prefix Hash**: \`${result.stable_prefix_hash ?? "none"}\``,
     `- **Extracted Volatile Lines (${result.extracted_volatile_lines.length})**:`,
   ];

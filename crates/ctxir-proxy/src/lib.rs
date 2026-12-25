@@ -4250,6 +4250,19 @@ fn handle_single_request(
         };
         let mut inspect_cfg = state.config.clone();
         inspect_cfg.strict_lint = false;
+        if let Some(n) = envelope.get("compact_tool_chars").and_then(|v| v.as_u64()) {
+            inspect_cfg.compact_tool_chars = n as usize;
+        } else if envelope
+            .get("compact_preview")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            && inspect_cfg.compact_tool_chars == 0
+        {
+            inspect_cfg.compact_tool_chars = 400;
+        }
+        if let Some(n) = envelope.get("compact_above_tokens").and_then(|v| v.as_u64()) {
+            inspect_cfg.compact_above_tokens = n as usize;
+        }
         let mut temp_sim = PrefixCacheSimulator::new(500_000, PricingModel::vllm_cluster());
         match heal_proxy_payload(target_path, body_val, &mut temp_sim, &inspect_cfg) {
             Ok(Some(outcome)) => {
@@ -4263,6 +4276,8 @@ fn handle_single_request(
                     "provider": outcome.protocol,
                     "auto_healed": outcome.extracted_volatile_count > 0,
                     "extracted_volatile_lines": outcome.extracted_volatile_lines,
+                    "compacted_tools_count": outcome.compacted_tools_count,
+                    "compacted_chars_saved": outcome.compacted_chars_saved,
                     "stable_prefix_hash": outcome.stable_prefix_hash,
                     "extra_upstream_headers": extra_map,
                     "healed_payload": outcome.body,

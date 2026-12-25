@@ -150,6 +150,7 @@ _EMBEDDED_DASHBOARD_HTML = r"""<!doctype html>
           <option value="/v1/messages">Anthropic Messages (/v1/messages)</option>
         </select>
         <button id="load-sample">Load Cache-Busting Sample</button>
+        <label class="muted" style="display:inline-flex;align-items:center;gap:5px;"><input id="inspect-compact" type="checkbox"> Preview Tool Compaction (400 chars)</label>
         <button id="run-inspect" class="primary">Inspect &amp; Auto-Heal</button>
       </div>
       <div class="playground">
@@ -236,7 +237,7 @@ _EMBEDDED_DASHBOARD_HTML = r"""<!doctype html>
     async function runInspect() {
       const outEl = document.getElementById("inspect-out");
       try {
-        const res = await fetch("/ui/inspect", { method: "POST", headers: adminHeaders({ "Content-Type": "application/json" }), body: JSON.stringify({ path: document.getElementById("inspect-path").value, body: JSON.parse(document.getElementById("inspect-in").value) }) });
+        const res = await fetch("/ui/inspect", { method: "POST", headers: adminHeaders({ "Content-Type": "application/json" }), body: JSON.stringify({ path: document.getElementById("inspect-path").value, compact_preview: Boolean(document.getElementById("inspect-compact")?.checked), body: JSON.parse(document.getElementById("inspect-in").value) }) });
         outEl.textContent = JSON.stringify(await res.json(), null, 2);
       } catch (err) { outEl.textContent = "Error: " + err; }
     }

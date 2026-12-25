@@ -273,6 +273,7 @@
           <option value="/v1/messages">Anthropic Messages (/v1/messages)</option>
         </select>
         <button id="load-sample">Load Cache-Busting Sample</button>
+        <label class="muted" style="display:inline-flex;align-items:center;gap:5px;"><input id="inspect-compact" type="checkbox"> Preview Tool Compaction (400 chars)</label>
         <button id="run-inspect" class="primary">Inspect &amp; Auto-Heal</button>
       </div>
       <div class="playground">
@@ -478,10 +479,11 @@
       const outEl = document.getElementById("inspect-out");
       try {
         const body = JSON.parse(document.getElementById("inspect-in").value);
+        const compactPreview = Boolean(document.getElementById("inspect-compact")?.checked);
         const res = await fetch("/ui/inspect", {
           method: "POST",
           headers: adminHeaders({ "Content-Type": "application/json" }),
-          body: JSON.stringify({ path, body })
+          body: JSON.stringify({ path, compact_preview: compactPreview, body })
         });
         const data = await res.json();
         outEl.textContent = JSON.stringify(data, null, 2);

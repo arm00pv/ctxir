@@ -4,7 +4,7 @@ replicaCount: 2
 image:
   repository: ghcr.io/arm00pv/ctxir
   pullPolicy: IfNotPresent
-  tag: "1.17.0"
+  tag: "1.17.1"
 
 imagePullSecrets: []
 nameOverride: ""

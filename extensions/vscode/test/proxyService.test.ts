@@ -45,17 +45,37 @@ test("formatStatusBarText and formatInspectReport produce crisp developer summar
   });
   assert.equal(onlineText, "$(flame) ctxir 94.2% · $0.0042 saved");
 
+  const ttftText = formatStatusBarText({
+    online: true,
+    metrics: {
+      requests_total: 10,
+      healed_requests: 8,
+      volatile_lines_extracted: 12,
+      avg_simulated_cache_hit_ratio: 0.942,
+      real_upstream_cache_hit_ratio: 0.915,
+      avg_ttft_ms: 48.2,
+      unique_stable_prefixes: 2,
+      failover_events: 0,
+      error_requests: 0,
+      real_upstream_savings_usd_today: 0.0125,
+    },
+  });
+  assert.equal(ttftText, "$(flame) ctxir 91.5% real · $0.0125 saved · 48ms");
+
   const md = formatInspectReport({
     path: "/v1/chat/completions",
     provider: "openai",
     auto_healed: true,
     extracted_volatile_lines: ["request_id: req-99"],
+    compacted_tools_count: 2,
+    compacted_chars_saved: 3400,
     stable_prefix_hash: "abc123456789",
     extra_upstream_headers: {},
     healed_payload: { model: "gpt-4o", messages: [] },
   });
   assert.ok(md.includes("request_id: req-99"));
   assert.ok(md.includes("abc123456789"));
+  assert.ok(md.includes("`2` (`3400` chars saved)"));
 });
 
 test("CtxirProxyService fetches snapshot, inspects selection, and triggers policy reload", async () => {

@@ -44,17 +44,28 @@ class OverviewTreeProvider implements vscode.TreeDataProvider<SimpleTreeItem> {
     }
     const h = this.snap.health;
     const m = this.snap.metrics;
-    const hitPct = `${((m.avg_simulated_cache_hit_ratio || 0) * 100).toFixed(1)}%`;
-    const cost = Number(m.total_estimated_cost_usd_today ?? 0);
-    const saved = Number(m.total_estimated_savings_usd_today ?? 0);
+    const hasReal =
+      m.real_upstream_cache_hit_ratio !== null && m.real_upstream_cache_hit_ratio !== undefined;
+    const hitPct = `${(((hasReal ? Number(m.real_upstream_cache_hit_ratio) : Number(m.avg_simulated_cache_hit_ratio || 0))) * 100).toFixed(1)}% (${hasReal ? "real" : "sim"})`;
+    const cost = Number(m.real_upstream_cost_usd_today || m.total_estimated_cost_usd_today || 0);
+    const saved = Number(m.real_upstream_savings_usd_today || m.total_estimated_savings_usd_today || 0);
 
     const items: SimpleTreeItem[] = [
       new SimpleTreeItem("Status", `Online · v${h.version} (${h.engine})`, "pass"),
       new SimpleTreeItem("Upstream", h.upstream, "globe"),
       new SimpleTreeItem("Pricing Profile", h.pricing_profile || "vllm", "credit-card"),
-      new SimpleTreeItem("Avg Sim KV-Cache Hit", hitPct, "flame"),
+      new SimpleTreeItem("KV-Cache Hit", hitPct, "flame"),
       new SimpleTreeItem("Requests / Auto-Healed", `${m.requests_total} / ${m.healed_requests}`, "pulse"),
-      new SimpleTreeItem("Volatile Lines Moved", String(m.volatile_lines_extracted), "sparkle"),
+      new SimpleTreeItem(
+        "Diff-Healed / Compacted",
+        `${m.diff_healed_lines_total ?? 0} lines · ${m.compacted_tool_outputs_total ?? 0} tools`,
+        "sparkle",
+      ),
+      new SimpleTreeItem(
+        "Avg TTFT / Queue Coalesced",
+        `${Number(m.avg_ttft_ms || 0).toFixed(1)} ms · ${m.prefix_queue_reordered_total ?? 0} coalesced`,
+        "dashboard",
+      ),
       new SimpleTreeItem(
         "Today Spend / Saved",
         `$${cost.toFixed(4)} / $${saved.toFixed(4)} saved`,
