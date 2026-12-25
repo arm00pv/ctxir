@@ -85,5 +85,6 @@ jobs:
         working-directory: ts
         run: |
           node --test test/flow.test.ts
-          npx -y -p typescript@5.9 tsc -p tsconfig.json
+          npm install --no-save typescript@5.9 @types/node
+          npx tsc -p tsconfig.json
           npm publish --provenance --access public

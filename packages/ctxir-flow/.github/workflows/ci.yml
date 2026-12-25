@@ -40,4 +40,6 @@ jobs:
         run: node --test test/flow.test.ts
       - name: Typecheck & compile @ctxir/flow
         working-directory: ts
-        run: npx -y -p typescript@5.9 tsc -p tsconfig.json
+        run: |
+          npm install --no-save typescript@5.9 @types/node
+          npx tsc -p tsconfig.json
