@@ -48,7 +48,7 @@ _CORS_EXPOSE_HEADERS = (
     "X-Ctxir-Affinity-Key, X-Ctxir-Target-Replica, X-Ctxir-Sim-Cache-Hit, "
     "X-Ctxir-Est-Cost-Usd, X-Ctxir-Est-Savings-Usd, "
     "X-Ctxir-Upstream-Prompt-Tokens, X-Ctxir-Upstream-Cached-Tokens, "
-    "X-Ctxir-Compacted-Tools, X-Ctxir-Diff-Healed-Lines, X-Ctxir-Queue-Reordered, "
+    "X-Ctxir-Compacted-Tools, X-Ctxir-Diff-Healed-Lines, X-Ctxir-Queue-Reordered, X-Ctxir-Spillover, "
     "X-RateLimit-Limit, X-RateLimit-Remaining, X-Ctxir-Tenant-Tokens-Used, "
     "X-Ctxir-Tenant-Tokens-Remaining, X-Ctxir-Tenant-Tokens-Limit, "
     "X-Ctxir-Tenant-Budget-Used-Usd, X-Ctxir-Tenant-Budget-Remaining-Usd, "
@@ -628,6 +628,9 @@ class ProxyConfig:
     compact_tool_chars: int = 0
     compact_above_tokens: int = 0
     prefix_affinity_queue: bool = False
+    fallback_upstream: str | None = None
+    spillover_above_tokens: int = 0
+    fallback_model: str | None = None
     inject_stream_usage: bool = False
     trace_recorder: TraceRecorder | None = None
 
@@ -655,6 +658,9 @@ class ProxyConfig:
             "true",
             "yes",
         )
+        env_fallback_up = (os.environ.get("CTXIR_FALLBACK_UPSTREAM") or "").strip() or None
+        env_spillover_toks = int(os.environ.get("CTXIR_SPILLOVER_ABOVE_TOKENS") or "0")
+        env_fallback_model = (os.environ.get("CTXIR_FALLBACK_MODEL") or "").strip() or None
         env_inject_usage = os.environ.get("CTXIR_INJECT_STREAM_USAGE", "").strip().lower() in (
             "1",
             "true",
@@ -717,6 +723,9 @@ class ProxyConfig:
             "compact_tool_chars": env_compact_tools,
             "compact_above_tokens": env_compact_above,
             "prefix_affinity_queue": env_prefix_queue,
+            "fallback_upstream": env_fallback_up,
+            "spillover_above_tokens": env_spillover_toks,
+            "fallback_model": env_fallback_model,
             "inject_stream_usage": env_inject_usage,
             "trace_recorder": recorder,
         }
@@ -760,6 +769,7 @@ class ProxyMetrics:
     compacted_tool_outputs_total: int = 0
     compacted_chars_saved_total: int = 0
     prefix_queue_reordered_total: int = 0
+    spillover_requests_total: int = 0
     _ttft_sum_ms: float = 0.0
     _ttft_count: int = 0
     _sim_hit_sum: float = 0.0
@@ -959,6 +969,10 @@ class ProxyMetrics:
         with self._lock:
             self.prefix_queue_reordered_total += 1
 
+    def record_spillover(self) -> None:
+        with self._lock:
+            self.spillover_requests_total += 1
+
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
             avg_hit = (
@@ -1003,6 +1017,7 @@ class ProxyMetrics:
                 "compacted_tool_outputs_total": self.compacted_tool_outputs_total,
                 "compacted_chars_saved_total": self.compacted_chars_saved_total,
                 "prefix_queue_reordered_total": self.prefix_queue_reordered_total,
+                "spillover_requests_total": self.spillover_requests_total,
                 "avg_ttft_ms": (
                     round(self._ttft_sum_ms / self._ttft_count, 2)
                     if self._ttft_count > 0
@@ -1116,6 +1131,9 @@ class ProxyMetrics:
             "# HELP ctxir_proxy_prefix_queue_reordered_total Concurrent requests reordered to coalesce identical KV prefixes.",
             "# TYPE ctxir_proxy_prefix_queue_reordered_total counter",
             f"ctxir_proxy_prefix_queue_reordered_total {snap['prefix_queue_reordered_total']}",
+            "# HELP ctxir_proxy_spillover_requests_total Requests spilled over to --fallback-upstream due to context overflow or primary upstream errors.",
+            "# TYPE ctxir_proxy_spillover_requests_total counter",
+            f"ctxir_proxy_spillover_requests_total {snap['spillover_requests_total']}",
             "# HELP ctxir_proxy_avg_ttft_ms Rolling average measured upstream Time-To-First-Token / first-byte latency in milliseconds.",
             "# TYPE ctxir_proxy_avg_ttft_ms gauge",
             f"ctxir_proxy_avg_ttft_ms {snap['avg_ttft_ms']:.2f}",
@@ -2736,7 +2754,32 @@ def _build_handler_class(
                 unhealthy_reps = [r for r in ranked if not health_map.get(r, True)]
                 candidate_replicas = healthy_reps + unhealthy_reps
             else:
-                candidate_replicas = upstreams
+                candidate_replicas = list(upstreams)
+
+            spillover_reason: str | None = None
+            fallback_url = (config.fallback_upstream or "").strip().rstrip("/") or None
+            if (
+                fallback_url is not None
+                and audit is not None
+                and config.spillover_above_tokens > 0
+                and audit.frame.estimated_tokens() > config.spillover_above_tokens
+            ):
+                spillover_reason = "context_overflow"
+                candidate_replicas = [fallback_url]
+            elif fallback_url is not None:
+                candidate_replicas.append(fallback_url)
+
+            def _apply_fallback_model(raw_payload: bytes) -> bytes:
+                if not config.fallback_model or not raw_payload:
+                    return raw_payload
+                try:
+                    obj = json.loads(raw_payload.decode("utf-8"))
+                    if isinstance(obj, dict):
+                        obj["model"] = config.fallback_model
+                        return json.dumps(obj).encode("utf-8")
+                except Exception:
+                    pass
+                return raw_payload
 
             if audit is not None:
                 ctxir_resp_headers["X-Ctxir-Auto-Healed"] = (
@@ -2765,12 +2808,21 @@ def _build_handler_class(
                     metrics.record_queue_reordered()
                     ctxir_resp_headers["X-Ctxir-Queue-Reordered"] = "true"
 
+            primary_count = (
+                0
+                if spillover_reason == "context_overflow"
+                else (len(candidate_replicas) - 1 if fallback_url is not None else len(candidate_replicas))
+            )
             last_connect_exc: Exception | None = None
             for attempt, replica_base in enumerate(candidate_replicas):
+                is_fallback_attempt = fallback_url is not None and attempt >= primary_count
+                dispatch_body = (
+                    _apply_fallback_model(outgoing_body) if is_fallback_attempt else outgoing_body
+                )
                 target_url = _join_upstream_url(replica_base, self.path)
                 req = urllib.request.Request(
                     target_url,
-                    data=outgoing_body if method in ("POST", "PUT", "PATCH") else None,
+                    data=dispatch_body if method in ("POST", "PUT", "PATCH") else None,
                     headers=forward_headers,
                     method=method,
                 )
@@ -2783,7 +2835,11 @@ def _build_handler_class(
                         if not is_stream:
                             metrics.record_ttft((time.perf_counter() - up_send_t0) * 1000.0)
                             first_byte_recorded = True
-                        if attempt > 0:
+                        if is_fallback_attempt:
+                            reason = spillover_reason or "upstream_error"
+                            metrics.record_spillover()
+                            ctxir_resp_headers["X-Ctxir-Spillover"] = reason
+                        if attempt > 0 and not is_fallback_attempt:
                             metrics.record_failover()
                             _emit_webhook(
                                 "replica_failover",
@@ -2971,7 +3027,16 @@ def _build_handler_class(
                                 pass
                         return
                 except urllib.error.HTTPError as exc:
-                    if attempt > 0:
+                    if (
+                        exc.code in (502, 503, 504)
+                        and attempt + 1 < len(candidate_replicas)
+                    ):
+                        last_connect_exc = exc
+                        continue
+                    if is_fallback_attempt:
+                        metrics.record_spillover()
+                        ctxir_resp_headers["X-Ctxir-Spillover"] = spillover_reason or "upstream_error"
+                    if attempt > 0 and not is_fallback_attempt:
                         metrics.record_failover()
                     ctxir_resp_headers["X-Ctxir-Target-Replica"] = replica_base
                     if audit is not None:

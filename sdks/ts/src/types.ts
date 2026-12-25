@@ -79,6 +79,7 @@ export interface MetricsSnapshot {
   compacted_tool_outputs_total?: number;
   compacted_chars_saved_total?: number;
   prefix_queue_reordered_total?: number;
+  spillover_requests_total?: number;
   avg_ttft_ms?: number;
   unique_stable_prefixes: number;
   requests_by_protocol: Record<string, number>;
@@ -140,6 +141,7 @@ export interface CtxirResponseMeta {
   diffHealedLines?: number;
   compactedTools?: number;
   queueReordered?: boolean;
+  spilloverReason?: string | null;
   rateLimit: RateLimitMeta | null;
   tenantQuota: TenantQuotaMeta | null;
   tenantBudget: TenantBudgetMeta | null;

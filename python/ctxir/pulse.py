@@ -42,6 +42,8 @@ class PulseConfig:
     cors_allow_origin: str | None = None
     alert_webhook_url: str | None = None
     alert_min_hit_ratio: float | None = None
+    alert_max_tenant_cost_usd: float | None = None
+    alert_max_latency_ms: float | None = None
 
 
 def _extract_otlp_attr_value(val: Any) -> Any:
@@ -360,7 +362,9 @@ class PulseStore:
                     COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
                     COALESCE(AVG(hit_ratio), 0.0) AS avg_hit_ratio,
                     COALESCE(SUM(est_cost_usd), 0.0) AS est_cost_usd,
-                    COALESCE(SUM(est_savings_usd), 0.0) AS est_savings_usd
+                    COALESCE(SUM(est_savings_usd), 0.0) AS est_savings_usd,
+                    COALESCE(SUM(real_cost_usd), 0.0) AS real_cost_usd,
+                    COALESCE(SUM(real_savings_usd), 0.0) AS real_savings_usd
                 FROM telemetry_events
                 {where_ts}
                 GROUP BY tenant
@@ -376,7 +380,9 @@ class PulseStore:
                     COUNT(*) AS requests,
                     COALESCE(AVG(hit_ratio), 0.0) AS avg_hit_ratio,
                     COALESCE(SUM(est_cost_usd), 0.0) AS est_cost_usd,
-                    COALESCE(SUM(est_savings_usd), 0.0) AS est_savings_usd
+                    COALESCE(SUM(est_savings_usd), 0.0) AS est_savings_usd,
+                    COALESCE(SUM(real_cost_usd), 0.0) AS real_cost_usd,
+                    COALESCE(SUM(real_savings_usd), 0.0) AS real_savings_usd
                 FROM telemetry_events
                 {where_ts}
                 GROUP BY cluster
@@ -809,26 +815,80 @@ class CtxirPulseServer:
                         self._send_json(400, {"error": "invalid_json"})
                         return
                     ingested = pulse.store.ingest_otlp_payload(payload if isinstance(payload, dict) else {})
-                    if cfg.alert_min_hit_ratio is not None and ingested > 0:
-                        s_now = pulse.store.summary()
-                        eff_hr = (
-                            s_now["real_upstream_hit_ratio"]
-                            if s_now.get("real_upstream_hit_ratio") is not None
-                            else s_now.get("fleet_hit_ratio", 1.0)
-                        )
-                        if float(eff_hr) + 1e-9 < cfg.alert_min_hit_ratio:
-                            pulse._dispatch_outbound_alert(
-                                severity="warning",
-                                event_type="cache_hit_degraded",
-                                text=(
-                                    f"[ctxir-pulse] Fleet KV-cache hit ratio at {float(eff_hr) * 100:.1f}% "
-                                    f"(threshold: {cfg.alert_min_hit_ratio * 100:.1f}%)"
-                                ),
-                                details={
-                                    "hit_ratio": float(eff_hr),
-                                    "real_upstream": s_now.get("real_upstream_hit_ratio") is not None,
-                                },
-                            )
+                    if ingested > 0:
+                        if cfg.alert_min_hit_ratio is not None or cfg.alert_max_tenant_cost_usd is not None:
+                            s_now = pulse.store.summary()
+                            if cfg.alert_min_hit_ratio is not None:
+                                eff_hr = (
+                                    s_now["real_upstream_hit_ratio"]
+                                    if s_now.get("real_upstream_hit_ratio") is not None
+                                    else s_now.get("fleet_hit_ratio", 1.0)
+                                )
+                                if float(eff_hr) + 1e-9 < cfg.alert_min_hit_ratio:
+                                    pulse._dispatch_outbound_alert(
+                                        severity="warning",
+                                        event_type="cache_hit_degraded",
+                                        text=(
+                                            f"[ctxir-pulse] Fleet KV-cache hit ratio at {float(eff_hr) * 100:.1f}% "
+                                            f"(threshold: {cfg.alert_min_hit_ratio * 100:.1f}%)"
+                                        ),
+                                        details={
+                                            "hit_ratio": float(eff_hr),
+                                            "real_upstream": s_now.get("real_upstream_hit_ratio") is not None,
+                                        },
+                                    )
+                            if cfg.alert_max_tenant_cost_usd is not None:
+                                for trow in s_now.get("tenants") or []:
+                                    t_cost = max(
+                                        float(trow.get("real_cost_usd") or 0.0),
+                                        float(trow.get("est_cost_usd") or 0.0),
+                                    )
+                                    if t_cost > cfg.alert_max_tenant_cost_usd:
+                                        t_name = str(trow.get("tenant") or "default")
+                                        pulse._dispatch_outbound_alert(
+                                            severity="critical",
+                                            event_type="tenant_spend_exceeded",
+                                            text=(
+                                                f"[ctxir-pulse] Tenant `{t_name}` spend ${t_cost:.4f} exceeded "
+                                                f"alert threshold ${cfg.alert_max_tenant_cost_usd:.4f}"
+                                            ),
+                                            details={
+                                                "tenant": t_name,
+                                                "cost_usd": round(t_cost, 6),
+                                                "threshold_usd": cfg.alert_max_tenant_cost_usd,
+                                            },
+                                        )
+                        if cfg.alert_max_latency_ms is not None and isinstance(payload, dict):
+                            for rspan in payload.get("resourceSpans") or []:
+                                for sspan in (rspan.get("scopeSpans") or []) if isinstance(rspan, dict) else []:
+                                    for sp in (sspan.get("spans") or []) if isinstance(sspan, dict) else []:
+                                        if not isinstance(sp, dict):
+                                            continue
+                                        try:
+                                            s_ns = int(sp.get("startTimeUnixNano") or 0)
+                                            e_ns = int(sp.get("endTimeUnixNano") or 0)
+                                        except (TypeError, ValueError):
+                                            continue
+                                        dur_ms = (e_ns - s_ns) / 1e6 if e_ns > s_ns else 0.0
+                                        if dur_ms > cfg.alert_max_latency_ms:
+                                            attrs = _otlp_attrs_to_dict(sp.get("attributes"))
+                                            t_name = str(attrs.get("ctxir.tenant") or "default")
+                                            model = str(attrs.get("gen_ai.request.model") or "unknown")
+                                            pulse._dispatch_outbound_alert(
+                                                severity="warning",
+                                                event_type="latency_anomaly",
+                                                text=(
+                                                    f"[ctxir-pulse] High LLM latency {dur_ms:.1f}ms for "
+                                                    f"tenant `{t_name}` model `{model}` "
+                                                    f"(threshold: {cfg.alert_max_latency_ms:.1f}ms)"
+                                                ),
+                                                details={
+                                                    "tenant": t_name,
+                                                    "model": model,
+                                                    "latency_ms": round(dur_ms, 2),
+                                                    "threshold_ms": cfg.alert_max_latency_ms,
+                                                },
+                                            )
                     self._send_json(202, {"accepted": True, "spans_ingested": ingested})
                     return
 

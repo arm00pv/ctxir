@@ -8,6 +8,8 @@
 //! decodes HTTP/1.1 chunked JSON & SSE responses incrementally, and exposes `/ui`,
 //! `/health`, `/metrics`, and `/metrics/prometheus`.
 
+#![recursion_limit = "256"]
+
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -37,7 +39,7 @@ const OPENAPI_JSON: &str = include_str!("openapi.json");
 const DASHBOARD_CSP: &str = "default-src 'self' 'unsafe-inline'; connect-src 'self' https://api.github.com; frame-ancestors 'none'";
 const CORS_ALLOW_METHODS: &str = "GET, POST, PUT, DELETE, OPTIONS";
 const CORS_ALLOW_HEADERS: &str = "Authorization, Content-Type, X-Ctxir-Api-Key, X-Ctxir-Tenant, X-Tenant-Id, x-api-key, anthropic-version, anthropic-beta";
-const CORS_EXPOSE_HEADERS: &str = "X-Ctxir-Auto-Healed, X-Ctxir-Extracted-Count, X-Ctxir-Stable-Prefix-Hash, X-Ctxir-Affinity-Key, X-Ctxir-Target-Replica, X-Ctxir-Sim-Cache-Hit, X-Ctxir-Est-Cost-Usd, X-Ctxir-Est-Savings-Usd, X-Ctxir-Upstream-Prompt-Tokens, X-Ctxir-Upstream-Cached-Tokens, X-Ctxir-Compacted-Tools, X-Ctxir-Diff-Healed-Lines, X-Ctxir-Queue-Reordered, X-RateLimit-Limit, X-RateLimit-Remaining, X-Ctxir-Tenant-Tokens-Used, X-Ctxir-Tenant-Tokens-Remaining, X-Ctxir-Tenant-Tokens-Limit, X-Ctxir-Tenant-Budget-Used-Usd, X-Ctxir-Tenant-Budget-Remaining-Usd, X-Ctxir-Tenant-Budget-Limit-Usd, Retry-After";
+const CORS_EXPOSE_HEADERS: &str = "X-Ctxir-Auto-Healed, X-Ctxir-Extracted-Count, X-Ctxir-Stable-Prefix-Hash, X-Ctxir-Affinity-Key, X-Ctxir-Target-Replica, X-Ctxir-Sim-Cache-Hit, X-Ctxir-Est-Cost-Usd, X-Ctxir-Est-Savings-Usd, X-Ctxir-Upstream-Prompt-Tokens, X-Ctxir-Upstream-Cached-Tokens, X-Ctxir-Compacted-Tools, X-Ctxir-Diff-Healed-Lines, X-Ctxir-Queue-Reordered, X-Ctxir-Spillover, X-RateLimit-Limit, X-RateLimit-Remaining, X-Ctxir-Tenant-Tokens-Used, X-Ctxir-Tenant-Tokens-Remaining, X-Ctxir-Tenant-Tokens-Limit, X-Ctxir-Tenant-Budget-Used-Usd, X-Ctxir-Tenant-Budget-Remaining-Usd, X-Ctxir-Tenant-Budget-Limit-Usd, Retry-After";
 
 #[derive(Debug, Clone)]
 pub struct ProxyConfig {
@@ -102,6 +104,12 @@ pub struct ProxyConfig {
     pub compact_above_tokens: usize,
     /// When true, coalesce concurrent local LLM requests sharing the same KV prefix ahead of different-prefix waiters.
     pub prefix_affinity_queue: bool,
+    /// Optional cloud/secondary upstream URL for context-overflow or 502/503/504 spillover.
+    pub fallback_upstream: Option<String>,
+    /// When > 0 and `fallback_upstream` is set, spillover whenever healed prompt exceeds this token threshold.
+    pub spillover_above_tokens: usize,
+    /// Optional model name override applied when routing via `fallback_upstream`.
+    pub fallback_model: Option<String>,
     /// Auto-inject `stream_options: {"include_usage": true}` on streaming OpenAI `/v1/chat/completions` requests.
     pub inject_stream_usage: bool,
 }
@@ -144,6 +152,9 @@ impl Default for ProxyConfig {
             compact_tool_chars: 0,
             compact_above_tokens: 0,
             prefix_affinity_queue: false,
+            fallback_upstream: None,
+            spillover_above_tokens: 0,
+            fallback_model: None,
             inject_stream_usage: false,
         }
     }
@@ -815,6 +826,23 @@ impl ProxyConfig {
                 cfg.prefix_affinity_queue = true;
             }
         }
+        if let Ok(v) = std::env::var("CTXIR_FALLBACK_UPSTREAM") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                cfg.fallback_upstream = Some(trimmed.to_owned());
+            }
+        }
+        if let Ok(v) = std::env::var("CTXIR_SPILLOVER_ABOVE_TOKENS") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                cfg.spillover_above_tokens = n;
+            }
+        }
+        if let Ok(v) = std::env::var("CTXIR_FALLBACK_MODEL") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                cfg.fallback_model = Some(trimmed.to_owned());
+            }
+        }
         if let Ok(v) = std::env::var("CTXIR_INJECT_STREAM_USAGE") {
             if matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes") {
                 cfg.inject_stream_usage = true;
@@ -854,6 +882,7 @@ pub struct ProxyMetrics {
     pub compacted_tool_outputs_total: u64,
     pub compacted_chars_saved_total: u64,
     pub prefix_queue_reordered_total: u64,
+    pub spillover_requests_total: u64,
     ttft_sum_ms: f64,
     ttft_count: u64,
     sim_hit_sum: f64,
@@ -988,6 +1017,10 @@ impl ProxyMetrics {
         self.prefix_queue_reordered_total += 1;
     }
 
+    pub fn record_spillover(&mut self) {
+        self.spillover_requests_total += 1;
+    }
+
     pub fn record_ttft(&mut self, ttft_ms: f64) {
         self.ttft_sum_ms += ttft_ms;
         self.ttft_count += 1;
@@ -1115,6 +1148,7 @@ impl ProxyMetrics {
             "compacted_tool_outputs_total": self.compacted_tool_outputs_total,
             "compacted_chars_saved_total": self.compacted_chars_saved_total,
             "prefix_queue_reordered_total": self.prefix_queue_reordered_total,
+            "spillover_requests_total": self.spillover_requests_total,
             "avg_ttft_ms": self.avg_ttft_ms(),
             "unique_stable_prefixes": self.unique_prefixes.len(),
             "requests_by_protocol": self.protocol_counts,
@@ -1219,6 +1253,9 @@ impl ProxyMetrics {
             "# HELP ctxir_proxy_prefix_queue_reordered_total Concurrent requests reordered to coalesce identical KV prefixes.".to_owned(),
             "# TYPE ctxir_proxy_prefix_queue_reordered_total counter".to_owned(),
             format!("ctxir_proxy_prefix_queue_reordered_total {}", self.prefix_queue_reordered_total),
+            "# HELP ctxir_proxy_spillover_requests_total Requests spilled over to --fallback-upstream due to context overflow or primary upstream errors.".to_owned(),
+            "# TYPE ctxir_proxy_spillover_requests_total counter".to_owned(),
+            format!("ctxir_proxy_spillover_requests_total {}", self.spillover_requests_total),
             "# HELP ctxir_proxy_avg_ttft_ms Rolling average measured upstream Time-To-First-Token / first-byte latency in milliseconds.".to_owned(),
             "# TYPE ctxir_proxy_avg_ttft_ms gauge".to_owned(),
             format!("ctxir_proxy_avg_ttft_ms {:.2}", self.avg_ttft_ms()),
@@ -3513,6 +3550,7 @@ struct SharedState {
     simulator: Mutex<PrefixCacheSimulator>,
     diff_healer: Mutex<PrefixDiffHealer>,
     prefix_scheduler: PrefixAffinityScheduler,
+    fallback_upstream: Option<ParsedUpstream>,
     metrics: Mutex<ProxyMetrics>,
 }
 
@@ -5046,7 +5084,7 @@ fn handle_single_request(
 
     // Rank upstream replicas via BLAKE3 Rendezvous Hashing (HRW), placing proactively-healthy
     // replicas first and demoting known-unhealthy replicas to last-resort failover.
-    let candidate_order: Vec<&ParsedUpstream> = if state.upstreams.len() > 1 {
+    let mut candidate_order: Vec<&ParsedUpstream> = if state.upstreams.len() > 1 {
         let key = affinity_key.as_deref().unwrap_or(clean_path);
         let urls: Vec<String> = state.upstreams.iter().map(|u| u.raw_url.clone()).collect();
         let ranked = rank_replicas_hrw(key, &urls);
@@ -5072,48 +5110,135 @@ fn handle_single_request(
         state.upstreams.iter().collect()
     };
 
-    let mut connected: Option<(UpstreamStream, &ParsedUpstream)> = None;
+    let spillover_overflow = state.fallback_upstream.is_some()
+        && state.config.spillover_above_tokens > 0
+        && healed_meta
+            .as_ref()
+            .is_some_and(|h| h.input_tokens > state.config.spillover_above_tokens);
+    let primary_count = if spillover_overflow {
+        candidate_order.clear();
+        if let Some(ref fb) = state.fallback_upstream {
+            candidate_order.push(fb);
+        }
+        0usize
+    } else {
+        let pc = candidate_order.len();
+        if let Some(ref fb) = state.fallback_upstream {
+            candidate_order.push(fb);
+        }
+        pc
+    };
+
+    let apply_fallback_model = |raw: &[u8]| -> Vec<u8> {
+        let Some(ref fb_model) = state.config.fallback_model else {
+            return raw.to_vec();
+        };
+        if raw.is_empty() {
+            return Vec::new();
+        }
+        if let Ok(mut val) = serde_json::from_slice::<Value>(raw) {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("model".to_owned(), Value::String(fb_model.clone()));
+                if let Ok(bytes) = serde_json::to_vec(&val) {
+                    return bytes;
+                }
+            }
+        }
+        raw.to_vec()
+    };
+
+    struct DispatchedUpstream<'a> {
+        reader: BufReader<UpstreamStream>,
+        status_line: String,
+        replica: &'a ParsedUpstream,
+        ttft_ms: f64,
+        is_fallback: bool,
+        attempt: usize,
+    }
+    let mut dispatched: Option<DispatchedUpstream<'_>> = None;
     let mut last_err = String::new();
     for (attempt, replica) in candidate_order.iter().enumerate() {
-        match connect_upstream(
+        let is_fallback = state.fallback_upstream.is_some() && attempt >= primary_count;
+        let mut upstream = match connect_upstream(
             replica,
             None,
             timeout,
             #[cfg(feature = "tls")]
             &state.tls_config,
         ) {
-            Ok(s) => {
-                if attempt > 0 {
-                    if let Ok(mut m) = state.metrics.lock() {
-                        m.record_failover();
-                    }
-                    state.emit_webhook(
-                        "replica_failover",
-                        json!({
-                            "tenant": tenant_key,
-                            "path": clean_path,
-                            "selected_replica": replica.raw_url,
-                            "failed_attempt_count": attempt,
-                            "last_error": last_err,
-                        }),
-                    );
-                }
-                connected = Some((s, replica));
-                break;
-            }
+            Ok(s) => s,
             Err(e) => {
                 last_err = format!("{} ({e})", replica.raw_url);
+                continue;
             }
+        };
+        let dispatch_body = if is_fallback {
+            apply_fallback_model(&outgoing_body)
+        } else {
+            outgoing_body.clone()
+        };
+        let upstream_path = join_upstream_path(&replica.base_path, &path);
+        let mut req_head = format!(
+            "{method} {upstream_path} HTTP/1.1\r\nHost: {}\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
+            replica.host_header
+        );
+        if !dispatch_body.is_empty() || matches!(method.as_str(), "POST" | "PUT" | "PATCH") {
+            req_head.push_str(&format!("Content-Length: {}\r\n", dispatch_body.len()));
         }
+        for (k, v) in &forward_headers {
+            req_head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req_head.push_str("\r\n");
+
+        let up_send_t0 = Instant::now();
+        if upstream.write_all(req_head.as_bytes()).is_err()
+            || (!dispatch_body.is_empty() && upstream.write_all(&dispatch_body).is_err())
+            || upstream.flush().is_err()
+        {
+            last_err = format!("{} (upstream write failed)", replica.raw_url);
+            continue;
+        }
+        let mut reader = BufReader::new(upstream);
+        let mut status_line = String::new();
+        if reader.read_line(&mut status_line).unwrap_or(0) == 0 {
+            last_err = format!("{} (empty upstream response)", replica.raw_url);
+            continue;
+        }
+        let ttft_ms = up_send_t0.elapsed().as_secs_f64() * 1000.0;
+        let sc = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(200);
+        if matches!(sc, 502..=504) && attempt + 1 < candidate_order.len() {
+            last_err = format!("{} (HTTP {sc})", replica.raw_url);
+            continue;
+        }
+        dispatched = Some(DispatchedUpstream {
+            reader,
+            status_line,
+            replica,
+            ttft_ms,
+            is_fallback,
+            attempt,
+        });
+        break;
     }
 
-    let (mut upstream, chosen_replica) = match connected {
-        Some(pair) => pair,
+    let DispatchedUpstream {
+        reader: mut up_reader,
+        status_line,
+        replica: chosen_replica,
+        ttft_ms,
+        is_fallback,
+        attempt: chosen_attempt,
+    } = match dispatched {
+        Some(d) => d,
         None => {
             if let Ok(mut m) = state.metrics.lock() {
                 m.record_error();
             }
-            let err_json = json!({"error": format!("upstream connect error: {last_err}")}).to_string();
+            let err_json = json!({"error": format!("upstream error: {last_err}")}).to_string();
             let _ = write_simple_response(
                 &mut client,
                 502,
@@ -5125,6 +5250,32 @@ fn handle_single_request(
             return;
         }
     };
+
+    if is_fallback {
+        let reason = if spillover_overflow {
+            "context_overflow"
+        } else {
+            "upstream_error"
+        };
+        if let Ok(mut m) = state.metrics.lock() {
+            m.record_spillover();
+        }
+        ctxir_resp_headers.push(("X-Ctxir-Spillover".to_owned(), reason.to_owned()));
+    } else if chosen_attempt > 0 {
+        if let Ok(mut m) = state.metrics.lock() {
+            m.record_failover();
+        }
+        state.emit_webhook(
+            "replica_failover",
+            json!({
+                "tenant": tenant_key,
+                "path": clean_path,
+                "selected_replica": chosen_replica.raw_url,
+                "failed_attempt_count": chosen_attempt,
+                "last_error": last_err,
+            }),
+        );
+    }
 
     ctxir_resp_headers.push((
         "X-Ctxir-Target-Replica".to_owned(),
@@ -5142,58 +5293,6 @@ fn handle_single_request(
             );
         }
     }
-
-    let upstream_path = join_upstream_path(&chosen_replica.base_path, &path);
-    let mut req_head = format!(
-        "{method} {upstream_path} HTTP/1.1\r\nHost: {}\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
-        chosen_replica.host_header
-    );
-    if !outgoing_body.is_empty() || matches!(method.as_str(), "POST" | "PUT" | "PATCH") {
-        req_head.push_str(&format!("Content-Length: {}\r\n", outgoing_body.len()));
-    }
-    for (k, v) in &forward_headers {
-        req_head.push_str(&format!("{k}: {v}\r\n"));
-    }
-    req_head.push_str("\r\n");
-
-    let up_send_t0 = Instant::now();
-    if upstream.write_all(req_head.as_bytes()).is_err()
-        || (!outgoing_body.is_empty() && upstream.write_all(&outgoing_body).is_err())
-        || upstream.flush().is_err()
-    {
-        if let Ok(mut m) = state.metrics.lock() {
-            m.record_error();
-        }
-        let err_json = json!({"error": "upstream write failed"}).to_string();
-        let _ = write_simple_response(
-            &mut client,
-            502,
-            "Bad Gateway",
-            "application/json",
-            &[],
-            err_json.as_bytes(),
-        );
-        return;
-    }
-
-    let mut up_reader = BufReader::new(upstream);
-    let mut status_line = String::new();
-    if up_reader.read_line(&mut status_line).unwrap_or(0) == 0 {
-        if let Ok(mut m) = state.metrics.lock() {
-            m.record_error();
-        }
-        let err_json = json!({"error": "empty upstream response"}).to_string();
-        let _ = write_simple_response(
-            &mut client,
-            502,
-            "Bad Gateway",
-            "application/json",
-            &[],
-            err_json.as_bytes(),
-        );
-        return;
-    }
-    let ttft_ms = up_send_t0.elapsed().as_secs_f64() * 1000.0;
     if let Ok(mut m) = state.metrics.lock() {
         m.record_ttft(ttft_ms);
     }
@@ -5557,6 +5656,10 @@ impl ProxyServer {
             }
             _ => None,
         };
+        let fallback_upstream = match config.fallback_upstream.as_deref() {
+            Some(fb) if !fb.trim().is_empty() => Some(parse_upstream_url(fb)?),
+            _ => None,
+        };
         let state = Arc::new(SharedState {
             config,
             pricing_profile,
@@ -5576,6 +5679,7 @@ impl ProxyServer {
             simulator: Mutex::new(simulator),
             diff_healer: Mutex::new(PrefixDiffHealer::default()),
             prefix_scheduler: PrefixAffinityScheduler::new(4),
+            fallback_upstream,
             metrics: Mutex::new(metrics),
         });
         let stop_flag = Arc::new(AtomicBool::new(false));

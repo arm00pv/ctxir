@@ -304,6 +304,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Coalesce concurrent local LLM requests sharing the same KV prefix before different-prefix waiters (env: CTXIR_PREFIX_AFFINITY_QUEUE)",
     )
     p_proxy.add_argument(
+        "--fallback-upstream",
+        default=None,
+        help="Optional cloud/secondary upstream URL for context-overflow or 502/503/504 spillover (env: CTXIR_FALLBACK_UPSTREAM)",
+    )
+    p_proxy.add_argument(
+        "--spillover-above-tokens",
+        type=int,
+        default=None,
+        help="Spillover to --fallback-upstream whenever healed prompt exceeds N tokens (env: CTXIR_SPILLOVER_ABOVE_TOKENS)",
+    )
+    p_proxy.add_argument(
+        "--fallback-model",
+        default=None,
+        help="Optional model override applied when routing via --fallback-upstream (env: CTXIR_FALLBACK_MODEL)",
+    )
+    p_proxy.add_argument(
         "--inject-stream-usage",
         action="store_true",
         default=None,
@@ -409,6 +425,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_pulse.add_argument("--cors-origin", default=None, help="Optional CORS Access-Control-Allow-Origin")
     p_pulse.add_argument("--alert-webhook-url", default=None, help="Optional outbound alert webhook URL (Slack/Discord/PagerDuty)")
     p_pulse.add_argument("--alert-min-hit-ratio", type=float, default=None, help="Optional KV-cache hit ratio threshold below which an alert fires")
+    p_pulse.add_argument("--alert-max-tenant-cost-usd", type=float, default=None, help="Optional per-tenant USD spend cap above which a critical FinOps alert fires")
+    p_pulse.add_argument("--alert-max-latency-ms", type=float, default=None, help="Optional span latency threshold (ms) above which a warning anomaly alert fires")
 
     p_mcp = sub.add_parser(
         "mcp",
@@ -671,6 +689,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             compact_tool_chars=args.compact_tool_chars,
             compact_above_tokens=args.compact_above_tokens,
             prefix_affinity_queue=True if args.prefix_affinity_queue else None,
+            fallback_upstream=args.fallback_upstream,
+            spillover_above_tokens=args.spillover_above_tokens,
+            fallback_model=args.fallback_model,
             inject_stream_usage=True if args.inject_stream_usage else None,
             trace_recorder=recorder,
         )
@@ -813,6 +834,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             cors_allow_origin=args.cors_origin,
             alert_webhook_url=args.alert_webhook_url,
             alert_min_hit_ratio=args.alert_min_hit_ratio,
+            alert_max_tenant_cost_usd=args.alert_max_tenant_cost_usd,
+            alert_max_latency_ms=args.alert_max_latency_ms,
         )
         server = CtxirPulseServer(pulse_cfg)
         print(

@@ -23,6 +23,8 @@ USAGE:
               [--anthropic-ttl 5m|1h] [--strict-lint] [--no-extract-volatile]
               [--no-auto-diff-heal] [--compact-tool-chars <n>]
               [--compact-above-tokens <n>] [--prefix-affinity-queue]
+              [--fallback-upstream <url>] [--spillover-above-tokens <n>]
+              [--fallback-model <model>]
               [--inject-stream-usage] [--debug-requests]
 
 ENVIRONMENT VARIABLES:
@@ -37,6 +39,7 @@ ENVIRONMENT VARIABLES:
   CTXIR_ANTHROPIC_TTL, CTXIR_STRICT_LINT, CTXIR_NO_EXTRACT_VOLATILE,
   CTXIR_NO_AUTO_DIFF_HEAL, CTXIR_COMPACT_TOOL_CHARS,
   CTXIR_COMPACT_ABOVE_TOKENS, CTXIR_PREFIX_AFFINITY_QUEUE,
+  CTXIR_FALLBACK_UPSTREAM, CTXIR_SPILLOVER_ABOVE_TOKENS, CTXIR_FALLBACK_MODEL,
   CTXIR_INJECT_STREAM_USAGE, CTXIR_DEBUG_REQUESTS
 
 ENDPOINTS:
@@ -347,6 +350,38 @@ fn main() -> ExitCode {
                 }
             }
             "--prefix-affinity-queue" => cfg.prefix_affinity_queue = true,
+            "--fallback-upstream" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    if !v.is_empty() {
+                        cfg.fallback_upstream = Some(v.clone());
+                    }
+                } else {
+                    eprintln!("error: --fallback-upstream requires an HTTP(S) URL");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--spillover-above-tokens" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<usize>().ok()) {
+                    Some(n) => cfg.spillover_above_tokens = n,
+                    None => {
+                        eprintln!("error: --spillover-above-tokens requires a non-negative integer");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            "--fallback-model" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    if !v.is_empty() {
+                        cfg.fallback_model = Some(v.clone());
+                    }
+                } else {
+                    eprintln!("error: --fallback-model requires a model name");
+                    return ExitCode::FAILURE;
+                }
+            }
             "--inject-stream-usage" => cfg.inject_stream_usage = true,
             "--debug-requests" => cfg.debug_requests = true,
             other => {

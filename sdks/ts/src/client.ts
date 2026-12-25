@@ -131,6 +131,7 @@ export function extractCtxirMeta(headers: Headers): CtxirResponseMeta {
     diffHealedLines: parseOptionalInt(headers.get("x-ctxir-diff-healed-lines")) ?? 0,
     compactedTools: parseOptionalInt(headers.get("x-ctxir-compacted-tools")) ?? 0,
     queueReordered: headers.get("x-ctxir-queue-reordered") === "true",
+    spilloverReason: headers.get("x-ctxir-spillover"),
     rateLimit:
       rlLimit !== null && rlRem !== null ? { limit: rlLimit, remaining: rlRem } : null,
     tenantQuota:
