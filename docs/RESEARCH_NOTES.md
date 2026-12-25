@@ -346,6 +346,17 @@ cmd /c "`"C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxili
   - Upgraded `actions/ctxir-gate/` with unified `gate_runner.py` supporting BOTH `ctxir` frame traces and `ctxir-flow.trace.v1` multi-agent traces (`root_prefix_preserved`, `min-hit-ratio`, `max-cost-usd`, baseline delta %, idempotent PR comment updates via `gh pr comment --edit-last`), Node 24-ready `actions/setup-python@v6`, and live self-testing `.github/workflows/ci.yml`.
   - Published standalone GitHub Action repo **`https://github.com/arm00pv/ctxir-gate`** with tags **`v1.0.0`** & **`v1`** (`uses: arm00pv/ctxir-gate@v1`) and verified live self-test CI green.
   - Upgraded `docs/site/index.html` (`https://arm00pv.github.io/ctxir/`) to showcase the full **4-product `ctxir` ecosystem** (`ctxir v1.18.0`, `ctxir-flow`, `ctxir-gate@v1`, `ctxir-pulse`), live verified benchmark metrics (`3.58x` / `-88%` compaction, `2.29x` `PrefixDiffHealer`, `1.39x` / `95%+` `ctxir-flow`), and one-click install tabs for every product; verified automated GitHub Pages deployment green.
+- **Phase 61 (Live 4-Product Ecosystem E2E Integration Verification: `ctxir-proxy` + `ctxir-flow` + `ctxir-gate` + `ctxir-pulse`, Done)**:
+  - Added reproducible 4-product E2E integration demo (`examples/phase61_full_4product_live_e2e.py`) and CI regression test (`python/tests/test_phase61_four_product_e2e.py`) composing all 4 standalone products simultaneously:
+    1. `ctxir-pulse` (`PulseControlPlane`) listening on `/ingest/otlp`, `/api/clusters/register`, `/api/report`.
+    2. `ctxir-proxy` (`CtxirProxyServer`) proxying to live Ollama Cloud with `PrefixDiffHealer`, `--compact-tool-chars 800`, `--inject-stream-usage`, and OTLP push to `ctxir-pulse`.
+    3. `ctxir-flow` (`Flow` + `Model.proxy` + `flow.stream`) executing a 2-agent streaming PR review (`security_auditor` typed `AuditDecision` + `release_summarizer`) through `ctxir-proxy`.
+    4. `ctxir-gate` (`actions/ctxir-gate/gate_runner.py`) gating the exported `ctxir-flow.trace.v1` file.
+  - **Live Cloud Verification (`deepseek-v4.1-flash:1214-cloud`, 14s end-to-end)**:
+    - Layer 1 `ctxir-proxy`: `requests_total=2`, `avg_ttft_ms=465.65ms`, `cluster_healthy=True` via live `ctxir-pulse` probe.
+    - Layer 2A `ctxir-flow`: `root_prefix_hash=e6f3bf55ecc52d70`, `root_prefix_preserved=True`, **`warm_sim_hit_pct=92.2%`**, real streamed TTFT **`3,467.17 ms -> 1,533.55 ms` (`2.26x` faster warm step / `-55.8%`)**, typed `AuditDecision(approved=True, risk_score=10)` validated.
+    - Layer 2B `ctxir-gate`: **`passed=True`** (924-byte PR Markdown report).
+    - Layer 3 `ctxir-pulse`: **`ingested_spans=4`** (2 from `ctxir-proxy` + 2 from `ctxir-flow`), `reconciled_savings_usd=$0.001824` (`41.89%` effective discount across cold+warm).
 - **Design Invariants Noted in Phases 28–35**:
   - Represent `TenantPolicy.allowed_models` as `Option<Vec<String>>` (Rust) / `list[str] | None` (Python) so an enterprise tenant specifying `"allowed_models": []` explicitly overrides a restricted `default.allowed_models` back to unrestricted, whereas omitting the field inherits `default`.
   - Include CORS response headers on `401`, `403`, and `429` error responses so browser and IDE extensions can inspect structured error JSON (`error`, `model`, `allowed_models`, `retry_after_seconds`) without opaque CORS failures.
