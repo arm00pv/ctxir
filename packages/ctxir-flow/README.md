@@ -74,13 +74,43 @@ model = HybridModel(
 )
 ```
 
+## Live MCP Server Mounting (Stdio & HTTP) with Schema Lockfile
+
+```python
+with Flow(name="ops-team", shared_context="...", model=Model.ollama("lfm3:latest")) as flow:
+    # Deterministically sorts & BLAKE3-fingerprints MCP tools via ctxir;
+    # raises McpDriftError if upstream tools silently drift from lockfile!
+    flow.mount_mcp_stdio(["python", "my_mcp_server.py"], server_name="ops", lockfile="ctxir-mcp.lock.json", strict_lock=True)
+    # Or mount a Streamable HTTP MCP server:
+    # flow.mount_mcp_http("http://127.0.0.1:8080/mcp", server_name="remote-ops")
+```
+
+## Real-Time Token & TTFT Streaming
+
+```python
+for event in flow.stream("Audit PR #142 for rate-limiting regressions"):
+    if event.kind == "token":
+        print(event.text, end="", flush=True)
+    elif event.kind == "agent_done":
+        print(f"\n[{event.agent}] ttft={event.ttft_ms}ms")
+```
+
+## Measured Live Head-to-Head Results (`examples/benchmark_vs_naive.py`)
+
+| Model | Runner | Root Prefix Preserved | Warm KV-Cache Hit | Warm Latency (Steps 2-3) |
+| --- | --- | :---: | ---: | ---: |
+| **Cloud 763B** (`deepseek-v4.1-flash:1214-cloud`, ~2,060 tok) | Naive Multi-Agent | `False` | `0.0%` | `1,053 ms` |
+| **Cloud 763B** (`deepseek-v4.1-flash:1214-cloud`, ~2,060 tok) | **`ctxir-flow`** | **`True`** | **`96.6%`** | **`927 ms` (`1.14x`, TTFT `308-376ms`)** |
+| **Local CPU Ollama** (`lfm3:latest`, ~1,100 tok) | Naive Multi-Agent | `False` | `0.0%` | `54,277 ms` |
+| **Local CPU Ollama** (`lfm3:latest`, ~1,100 tok) | **`ctxir-flow`** | **`True`** | **`95.1%`** | **`38,955 ms` (`1.39x` faster)** |
+
 ## CLI
 
 ```bash
 ctxir-flow init my-agents
 ctxir-flow inspect run.ctxir-trace.json
 ctxir-flow gate run.ctxir-trace.json --min-hit 0.75 --max-cost-usd 0.05
-ctxir-flow bench --model deepseek-v4.1-flash:1214-cloud
+ctxir-flow bench --model deepseek-v4.1-flash:1214-cloud --compare-naive
 ```
 
 ## Ecosystem

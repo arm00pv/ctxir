@@ -79,10 +79,11 @@ def _cmd_inspect(trace_path: str) -> int:
         f"Saved: ${float(data.get('total_savings_usd', 0.0)):.6f}"
     )
     for idx, step in enumerate(data.get("steps") or [], start=1):
+        ttft_part = f" ttft={step.get('ttft_ms')}ms" if step.get("ttft_ms") is not None else ""
         print(
             f"  {idx}. [{step.get('agent')}] model={step.get('model')} "
             f"sim_hit={float(step.get('sim_cache_hit_ratio', 0.0)) * 100:.1f}% "
-            f"tokens={step.get('prompt_tokens')} latency={step.get('latency_ms')}ms "
+            f"tokens={step.get('prompt_tokens')} latency={step.get('latency_ms')}ms{ttft_part} "
             f"spillover={step.get('spillover_reason') or 'none'}"
         )
     return 0
@@ -110,11 +111,58 @@ def _cmd_gate(trace_path: str, *, min_hit: float, max_cost: float | None) -> int
     return 0
 
 
-def _cmd_bench(model_name: str, base_url: str) -> int:
+def _cmd_bench(model_name: str, base_url: str, *, compare_naive: bool = False) -> int:
+    import time
+    import urllib.request
+    import ctxir
+
     shared_rules = "\n".join(
-        f"Architecture Invariant {i:02d}: Keep deterministic BLAKE3 prefix hashing and strict zero-PII telemetry."
-        for i in range(1, 35)
+        f"Architecture Invariant {i:02d}: Keep deterministic BLAKE3 prefix hashing, immutable system prompts, and strict zero-PII telemetry."
+        for i in range(1, 70)
     )
+    task = "Migrate authentication tokens to short-lived JWTs."
+
+    if compare_naive:
+        naive_sim = ctxir.PrefixCacheSimulator(500_000, ctxir.PricingModel.vllm_cluster())
+        naive_hits: list[float] = []
+        naive_warm_ms = 0.0
+        for idx, (aname, inst) in enumerate(
+            [
+                ("planner", "Draft a 1-sentence plan."),
+                ("reviewer", "Verify the plan against Invariant 01 in 1 sentence."),
+                ("approver", "Reply APPROVED or REJECTED in 3 words."),
+            ]
+        ):
+            nsys = f"Timestamp: 2026-12-25T10:00:0{idx}Z | Agent: {aname}\n{inst}\n\n{shared_rules}"
+            nframe = (
+                ctxir.ContextFrame()
+                .with_pinned_prefix("sys", nsys)
+                .with_turn("user", "user", task)
+            )
+            naive_hits.append(float(naive_sim.eval_request(nframe).cache_hit_ratio))
+            req = urllib.request.Request(
+                f"{base_url.rstrip('/')}/api/chat",
+                data=json.dumps(
+                    {
+                        "model": model_name,
+                        "messages": [{"role": "system", "content": nsys}, {"role": "user", "content": task}],
+                        "stream": False,
+                        "options": {"temperature": 0.0, "num_predict": 16},
+                    }
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            t0 = time.perf_counter()
+            with urllib.request.urlopen(req, timeout=180.0) as r:
+                r.read()
+            if idx > 0:
+                naive_warm_ms += (time.perf_counter() - t0) * 1000.0
+        naive_warm_hit = sum(naive_hits[1:]) / max(1, len(naive_hits) - 1)
+    else:
+        naive_warm_ms = 0.0
+        naive_warm_hit = 0.0
+
     flow = Flow(
         name="live-bench",
         shared_context=shared_rules,
@@ -137,16 +185,29 @@ def _cmd_bench(model_name: str, base_url: str) -> int:
         """Reply APPROVED or REJECTED in 3 words."""
         return ctx.task
 
-    res = flow.run("Migrate authentication tokens to short-lived JWTs.")
+    res = None
+    for evt in flow.stream(task):
+        if evt.kind == "flow_done":
+            res = evt.result
+    assert res is not None
+
     print(
         f"ctxir-flow live bench ({model_name}): root_preserved={res.root_prefix_preserved}, "
         f"warm_sim_hit={res.avg_warm_sim_cache_hit_ratio * 100:.1f}%, "
         f"est_savings=${res.total_savings_usd:.6f}"
     )
     for s in res.steps:
+        ttft_s = f", ttft={s.ttft_ms:.0f}ms" if s.ttft_ms is not None else ""
         print(
             f"  - {s.agent}: tokens={s.prompt_tokens}, sim_hit={s.sim_cache_hit_ratio * 100:.1f}%, "
-            f"latency={s.latency_ms:.0f}ms"
+            f"latency={s.latency_ms:.0f}ms{ttft_s}"
+        )
+    if compare_naive:
+        flow_warm_ms = sum(s.latency_ms for s in res.steps[1:])
+        speedup = (naive_warm_ms / flow_warm_ms) if flow_warm_ms > 0 else 1.0
+        print(
+            f"Head-to-Head vs Naive: warm_hit {naive_warm_hit * 100:.1f}% -> {res.avg_warm_sim_cache_hit_ratio * 100:.1f}% | "
+            f"warm_latency {naive_warm_ms:.0f}ms -> {flow_warm_ms:.0f}ms ({speedup:.2f}x)"
         )
     return 0
 
@@ -173,6 +234,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_bench = sub.add_parser("bench", help="Run a live 3-agent prefix-sharing benchmark against Ollama")
     p_bench.add_argument("--model", default="deepseek-v4.1-flash:1214-cloud")
     p_bench.add_argument("--base-url", default="http://127.0.0.1:11434")
+    p_bench.add_argument("--compare-naive", action="store_true", help="Also run a naive baseline for head-to-head comparison")
 
     args = parser.parse_args(argv)
     if args.command == "init":
@@ -182,7 +244,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "gate":
         return _cmd_gate(args.trace_file, min_hit=args.min_hit, max_cost=args.max_cost_usd)
     if args.command == "bench":
-        return _cmd_bench(args.model, args.base_url)
+        return _cmd_bench(args.model, args.base_url, compare_naive=args.compare_naive)
     return 1
 
 

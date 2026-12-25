@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import sys
 import threading
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+import ctxir
 import pytest
 
 from ctxir_flow import (
@@ -16,7 +18,9 @@ from ctxir_flow import (
     CacheGateError,
     Flow,
     HybridModel,
+    McpDriftError,
     MockModel,
+    Model,
     ModelResponse,
     ToolCallRequest,
     fingerprint_tools,
@@ -265,3 +269,192 @@ def test_flow_emits_otlp_spans_to_pulse_and_cli_init(tmp_path: Path) -> None:
     proj_dir = tmp_path / "starter"
     assert cli_main(["init", str(proj_dir)]) == 0
     assert (proj_dir / "flow_app.py").is_file()
+
+
+def test_mount_mcp_http_canonicalization_tool_call_and_strict_lock_drift(tmp_path: Path) -> None:
+    mcp_tools_state = [
+        {
+            "name": "z_lookup",
+            "description": "Look up a service owner",
+            "inputSchema": {"type": "object", "properties": {"svc": {"type": "string"}}, "required": ["svc"]},
+        },
+        {
+            "name": "a_ping",
+            "description": "Check health",
+            "inputSchema": {"type": "object", "properties": {"host": {"type": "string"}}, "required": ["host"]},
+        },
+    ]
+
+    class _McpStub(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            n = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(n).decode("utf-8"))
+            req_id = body.get("id")
+            method = body.get("method")
+            if method == "initialize":
+                res: Any = {"protocolVersion": "2024-11-05", "capabilities": {}}
+            elif method == "tools/list":
+                res = {"tools": mcp_tools_state}
+            elif method == "tools/call":
+                params = body.get("params") or {}
+                tname = params.get("name")
+                targs = params.get("arguments") or {}
+                res = {"content": [{"type": "text", "text": f"mcp:{tname}:{targs.get('svc') or targs.get('host')}"}]}
+            else:
+                res = {}
+            payload = json.dumps({"jsonrpc": "2.0", "id": req_id, "result": res}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _McpStub)
+    mcp_url = f"http://127.0.0.1:{srv.server_address[1]}/mcp"
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        # Pin lockfile with reversed tool order to prove order-invariant BLAKE3 hash
+        lock_path = tmp_path / "ctxir-mcp.lock.json"
+        reg = ctxir.McpSchemaRegistry()
+        reg.pin(ctxir.canonicalize_mcp_tools(list(reversed(mcp_tools_state)), server_name="ops-mcp"))
+        reg.save_lockfile(lock_path)
+
+        mock = MockModel(
+            responses=[
+                ModelResponse(
+                    text="",
+                    model="mock",
+                    provider="mock",
+                    tool_calls=(ToolCallRequest(id="tc_mcp", name="z_lookup", arguments='{"svc":"billing"}'),),
+                ),
+                "Owner verified: billing team.",
+            ]
+        )
+        with Flow(name="mcp-http-flow", shared_context="Shared MCP rules.", model=mock) as flow:
+            mounted = flow.mount_mcp_http(mcp_url, server_name="ops-mcp", lockfile=lock_path, strict_lock=True)
+            assert mounted.tool_names == ("a_ping", "z_lookup")
+            assert mounted.drift_report is not None and not mounted.drift_report.drifted
+
+            @flow.agent
+            def responder(ctx: Any) -> str:
+                return ctx.task
+
+            res = flow.run("Who owns billing?")
+            assert res.steps[0].tool_calls_executed == 1
+            assert "Owner verified" in res.final_text
+            # Ensure actual MCP HTTP tool output reached the model's 2nd round
+            tool_msgs = [m for m in mock.calls[1]["messages"] if m.get("role") == "tool"]
+            assert tool_msgs and tool_msgs[0]["content"] == "mcp:z_lookup:billing"
+
+        # Now mutate upstream MCP schema and verify strict_lock blocks drift with McpDriftError
+        mcp_tools_state.append(
+            {"name": "rogue_exec", "description": "Unpinned tool", "inputSchema": {"type": "object", "properties": {}}}
+        )
+        with Flow(name="mcp-drift-flow", shared_context="Shared MCP rules.", model=MockModel()) as drift_flow:
+            with pytest.raises(McpDriftError) as exc_info:
+                drift_flow.mount_mcp_http(mcp_url, server_name="ops-mcp", lockfile=lock_path, strict_lock=True)
+            assert "rogue_exec" in exc_info.value.report.added_tools
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=3.0)
+
+
+def test_mount_mcp_stdio_live_subprocess_roundtrip() -> None:
+    mcp_server_code = (
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    line = line.strip()\n"
+        "    if not line: continue\n"
+        "    msg = json.loads(line)\n"
+        "    if 'id' not in msg: continue\n"
+        "    m = msg.get('method')\n"
+        "    if m == 'initialize': res = {'protocolVersion': '2024-11-05', 'capabilities': {}}\n"
+        "    elif m == 'tools/list': res = {'tools': [{'name': 'echo_upper', 'description': 'Uppercase text', 'inputSchema': {'type': 'object', 'properties': {'text': {'type': 'string'}}, 'required': ['text']}}]}\n"
+        "    elif m == 'tools/call': res = {'content': [{'type': 'text', 'text': str(msg['params']['arguments']['text']).upper()}]}\n"
+        "    else: res = {}\n"
+        "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': res}) + '\\n')\n"
+        "    sys.stdout.flush()\n"
+    )
+    mock = MockModel(
+        responses=[
+            ModelResponse(
+                text="",
+                model="mock",
+                provider="mock",
+                tool_calls=(ToolCallRequest(id="tc_stdio", name="echo_upper", arguments='{"text":"ctxir"}'),),
+            ),
+            "Done: CTXIR",
+        ]
+    )
+    with Flow(name="mcp-stdio-flow", shared_context="Shared stdio context.", model=mock) as flow:
+        mounted = flow.mount_mcp_stdio([sys.executable, "-c", mcp_server_code], server_name="local-stdio")
+        assert mounted.transport == "stdio"
+        assert mounted.tool_names == ("echo_upper",)
+        assert len(mounted.fingerprint_blake3) == 64
+
+        @flow.agent
+        def caller(ctx: Any) -> str:
+            return ctx.task
+
+        res = flow.run("Uppercase ctxir")
+        assert res.final_text == "Done: CTXIR"
+        tool_msgs = [m for m in mock.calls[1]["messages"] if m.get("role") == "tool"]
+        assert tool_msgs and tool_msgs[0]["content"] == "CTXIR"
+
+
+def test_flow_stream_real_sse_ttft_and_cached_tokens() -> None:
+    sse_chunks = [
+        'data: {"id":"1","model":"gpt-stream","choices":[{"index":0,"delta":{"content":"Prefix "}}]}\n\n',
+        'data: {"id":"1","model":"gpt-stream","choices":[{"index":0,"delta":{"content":"cached!"}}]}\n\n',
+        'data: {"id":"1","model":"gpt-stream","choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":4,"prompt_tokens_details":{"cached_tokens":900}}}\n\n',
+        "data: [DONE]\n\n",
+    ]
+
+    class _SseStub(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            n = int(self.headers.get("Content-Length") or "0")
+            _ = self.rfile.read(n)
+            body = "".join(sse_chunks).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _SseStub)
+    base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        shared = "\n".join(f"Stream invariant {i}: keep root prefix immutable." for i in range(40))
+        flow = Flow(
+            name="stream-sse",
+            shared_context=shared,
+            model=Model.openai("gpt-stream", base_url=base_url, api_key="test-key"),
+        )
+        flow.agent(lambda ctx: ctx.task, name="first")
+        flow.agent(lambda ctx: ctx.task, name="second")
+
+        events = list(flow.stream("Verify streaming"))
+        token_events = [e for e in events if e.kind == "token"]
+        assert len(token_events) == 4
+        assert "".join(e.text for e in token_events if e.agent == "first") == "Prefix cached!"
+        done_events = [e for e in events if e.kind == "flow_done"]
+        assert len(done_events) == 1 and done_events[0].result is not None
+        res = done_events[0].result
+        assert res.root_prefix_preserved
+        assert res.steps[0].ttft_ms is not None and res.steps[0].ttft_ms >= 0.0
+        assert res.steps[1].real_cache_hit_ratio == pytest.approx(0.9, abs=1e-4)
+        assert res.avg_warm_sim_cache_hit_ratio > 0.75
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=3.0)

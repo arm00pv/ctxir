@@ -9,9 +9,15 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Generic, TypeVar
+from typing import Any, Callable, Generic, Iterator, Sequence, TypeVar
 
 import ctxir
+from ctxir_flow.mcp import (
+    McpHttpClient,
+    McpMountResult,
+    McpStdioClient,
+    discover_and_wrap_mcp_tools,
+)
 from ctxir_flow.models import BaseModel, ModelResponse
 from ctxir_flow.schema import schema_for, validate_output
 from ctxir_flow.tools import ToolSpec, fingerprint_tools, tool as make_tool
@@ -43,6 +49,7 @@ class StepRecord:
     est_cost_usd: float
     est_savings_usd: float
     latency_ms: float
+    ttft_ms: float | None = None
     tool_calls_executed: int = 0
     retries: int = 0
     spillover_reason: str | None = None
@@ -131,6 +138,19 @@ class FlowRunResult:
             raise CacheGateError("ctxir-flow gate failed: " + "; ".join(violations))
 
 
+@dataclass(frozen=True)
+class StreamEvent:
+    """Real-time event emitted by `Flow.stream(...)`."""
+
+    kind: str  # "agent_start" | "token" | "tool_call" | "tool_result" | "agent_done" | "flow_done"
+    agent: str
+    text: str = ""
+    ttft_ms: float | None = None
+    tool_name: str | None = None
+    step: StepRecord | None = None
+    result: FlowRunResult | None = None
+
+
 @dataclass
 class AgentContext:
     task: str
@@ -196,6 +216,7 @@ class Flow:
         self.max_cost_usd = max_cost_usd
         self.tenant = tenant
         self.pulse_url = pulse_url
+        self._mcp_clients: list[Any] = []
         self._diff_healer = ctxir.PrefixDiffHealer()
         self._sim_lock = threading.Lock()
         self._simulator = ctxir.PrefixCacheSimulator(
@@ -219,6 +240,72 @@ class Flow:
         if fn is not None:
             return _register(fn)
         return _register
+
+    def mount_mcp_http(
+        self,
+        url: str,
+        *,
+        server_name: str = "mcp-http",
+        headers: dict[str, str] | None = None,
+        lockfile: str | Path | None = None,
+        strict_lock: bool = False,
+        timeout_s: float = 30.0,
+    ) -> McpMountResult:
+        """Mount a live Streamable HTTP MCP server with deterministic `ctxir` tool canonicalization."""
+        client = McpHttpClient(url, headers=headers, timeout_s=timeout_s)
+        specs, mount_res = discover_and_wrap_mcp_tools(
+            client,
+            server_name=server_name,
+            transport="http",
+            lockfile=lockfile,
+            strict_lock=strict_lock,
+        )
+        self._mcp_clients.append(client)
+        self._tools.extend(specs)
+        return mount_res
+
+    def mount_mcp_stdio(
+        self,
+        command: Sequence[str],
+        *,
+        server_name: str = "mcp-stdio",
+        env: dict[str, str] | None = None,
+        cwd: str | Path | None = None,
+        lockfile: str | Path | None = None,
+        strict_lock: bool = False,
+        timeout_s: float = 30.0,
+    ) -> McpMountResult:
+        """Mount a live stdio subprocess MCP server with deterministic `ctxir` tool canonicalization."""
+        client = McpStdioClient(command, env=env, cwd=cwd, timeout_s=timeout_s)
+        try:
+            specs, mount_res = discover_and_wrap_mcp_tools(
+                client,
+                server_name=server_name,
+                transport="stdio",
+                lockfile=lockfile,
+                strict_lock=strict_lock,
+            )
+        except Exception:
+            client.close()
+            raise
+        self._mcp_clients.append(client)
+        self._tools.extend(specs)
+        return mount_res
+
+    def close(self) -> None:
+        """Close any mounted MCP stdio/HTTP clients cleanly."""
+        while self._mcp_clients:
+            client = self._mcp_clients.pop()
+            try:
+                client.close()
+            except Exception:
+                pass
+
+    def __enter__(self) -> Flow:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
 
     def agent(
         self,
@@ -475,12 +562,171 @@ class Flow:
             est_cost_usd=round(float(sim_res.actual_cost_usd), 6),
             est_savings_usd=round(float(sim_res.saved_usd), 6),
             latency_ms=resp.latency_ms,
+            ttft_ms=resp.ttft_ms,
             tool_calls_executed=total_tool_calls,
             retries=retries,
             spillover_reason=resp.spillover_reason,
         )
         self._emit_pulse_span(step, start_ns, end_ns)
         return step
+
+    def _stream_single_agent(
+        self,
+        agent: AgentDef[Any],
+        root_frame: ctxir.ContextFrame,
+        root_hash: str,
+        ctx: AgentContext,
+    ) -> Iterator[StreamEvent]:
+        start_ns = time.time_ns()
+        active_model = agent.model or self.model
+        fork = root_frame.fork_through("memory_slice")
+        user_prompt = agent.prompt_builder(ctx) if agent.prompt_builder else ctx.task
+
+        turn_lines = [f"[Agent: {agent.name}]", agent.instructions, "", f"Task:\n{user_prompt}"]
+        if ctx.previous_outputs:
+            prior_json = json.dumps(
+                {
+                    k: (asdict(v) if hasattr(v, "__dataclass_fields__") else v)
+                    for k, v in ctx.previous_outputs.items()
+                },
+                sort_keys=True,
+            )
+            turn_lines.append(f"\nPrior agent outputs:\n{prior_json}")
+        if agent.output_type is not None:
+            schema_json = json.dumps(schema_for(agent.output_type), sort_keys=True)
+            turn_lines.append(
+                f"\nRespond ONLY with valid JSON conforming to this schema:\n{schema_json}"
+            )
+
+        fork = fork.with_turn(f"{agent.name}-task", "user", "\n".join(turn_lines))
+        compiled = fork.compile("openai", active_model.model_name)
+        wire_messages: list[dict[str, Any]] = list(compiled.payload.get("messages") or [])
+        wire_tools = [t.to_openai_dict() for t in sorted(self._tools, key=lambda x: x.name)] or None
+        tool_by_name = {t.name: t for t in self._tools}
+
+        with self._sim_lock:
+            sim_res = self._simulator.eval_request(fork)
+
+        yield StreamEvent(kind="agent_start", agent=agent.name)
+
+        total_tool_calls = 0
+        retries = 0
+        resp: ModelResponse | None = None
+        parsed_output: Any = None
+        turn_seq = 0
+        first_ttft: float | None = None
+
+        for _round in range(max(1, agent.max_tool_rounds + agent.max_retries + 1)):
+            dispatch_msgs = wire_messages
+            if self.compact_tool_chars > 0:
+                dispatch_msgs, _, _ = ctxir.compact_tool_outputs_checkpoint(
+                    wire_messages, max_tool_chars=self.compact_tool_chars
+                )
+            round_t0 = time.perf_counter()
+            round_resp: ModelResponse | None = None
+            for delta, final in active_model.stream_complete(
+                dispatch_msgs,
+                tools=wire_tools,
+                temperature=agent.temperature,
+                max_tokens=agent.max_tokens,
+                extra_headers={"X-Ctxir-Affinity-Key": root_hash} if root_hash else None,
+            ):
+                if delta:
+                    if first_ttft is None:
+                        first_ttft = round((time.perf_counter() - round_t0) * 1000.0, 2)
+                    yield StreamEvent(kind="token", agent=agent.name, text=delta, ttft_ms=first_ttft)
+                if final is not None:
+                    round_resp = final
+            assert round_resp is not None
+            resp = round_resp
+            if first_ttft is None and resp.ttft_ms is not None:
+                first_ttft = resp.ttft_ms
+
+            if resp.tool_calls and total_tool_calls < agent.max_tool_rounds * 4:
+                wire_messages.append(
+                    {
+                        "role": "assistant",
+                        "content": resp.text or None,
+                        "tool_calls": [
+                            {
+                                "id": tc.id,
+                                "type": "function",
+                                "function": {"name": tc.name, "arguments": tc.arguments},
+                            }
+                            for tc in resp.tool_calls
+                        ],
+                    }
+                )
+                for tc in resp.tool_calls:
+                    total_tool_calls += 1
+                    yield StreamEvent(kind="tool_call", agent=agent.name, tool_name=tc.name, text=tc.arguments)
+                    spec = tool_by_name.get(tc.name)
+                    if spec is None:
+                        t_out = f"error: unknown tool `{tc.name}`"
+                    else:
+                        try:
+                            t_out = spec.invoke(tc.arguments)
+                        except Exception as exc:
+                            t_out = f"error executing tool `{tc.name}`: {exc}"
+                    yield StreamEvent(kind="tool_result", agent=agent.name, tool_name=tc.name, text=t_out)
+                    wire_messages.append({"role": "tool", "tool_call_id": tc.id, "content": t_out})
+                    turn_seq += 1
+                    fork = fork.with_turn(f"{agent.name}-tool-{turn_seq}", "tool", t_out, tc.id, tc.name)
+                continue
+
+            if agent.output_type is not None:
+                try:
+                    parsed_output = validate_output(agent.output_type, resp.text)
+                    break
+                except Exception as exc:
+                    if retries >= agent.max_retries:
+                        raise ValueError(
+                            f"agent `{agent.name}` failed output validation after {retries + 1} attempts: {exc}"
+                        ) from exc
+                    retries += 1
+                    wire_messages.append({"role": "assistant", "content": resp.text})
+                    wire_messages.append(
+                        {
+                            "role": "user",
+                            "content": f"Validation error: {exc}. Return ONLY valid JSON matching the schema.",
+                        }
+                    )
+                    continue
+            else:
+                parsed_output = resp.text
+                break
+
+        assert resp is not None
+        end_ns = time.time_ns()
+        real_pt = resp.prompt_tokens or fork.estimated_tokens()
+        real_ct = resp.cached_tokens if resp.cached_tokens is not None else sim_res.cached_tokens
+        real_hr = (
+            round(resp.cached_tokens / resp.prompt_tokens, 6)
+            if (resp.cached_tokens is not None and resp.prompt_tokens > 0)
+            else None
+        )
+        step = StepRecord(
+            agent=agent.name,
+            model=resp.model,
+            provider=resp.provider,
+            text=resp.text,
+            output=parsed_output,
+            root_prefix_hash=fork.fork_through("memory_slice").root_prefix_hash() or "",
+            stable_prefix_hash=fork.stable_prefix_hash() or "",
+            sim_cache_hit_ratio=round(float(sim_res.cache_hit_ratio), 6),
+            real_cache_hit_ratio=real_hr,
+            prompt_tokens=real_pt,
+            cached_tokens=real_ct,
+            est_cost_usd=round(float(sim_res.actual_cost_usd), 6),
+            est_savings_usd=round(float(sim_res.saved_usd), 6),
+            latency_ms=resp.latency_ms,
+            ttft_ms=resp.ttft_ms if resp.ttft_ms is not None else first_ttft,
+            tool_calls_executed=total_tool_calls,
+            retries=retries,
+            spillover_reason=resp.spillover_reason,
+        )
+        self._emit_pulse_span(step, start_ns, end_ns)
+        yield StreamEvent(kind="agent_done", agent=agent.name, text=step.text, ttft_ms=step.ttft_ms, step=step)
 
     def _finalize(
         self,
@@ -548,6 +794,50 @@ class Flow:
                 )
 
         return self._finalize(task, root_hash, steps)
+
+    def stream(
+        self,
+        task: str,
+        *,
+        agents: list[AgentDef[Any]] | None = None,
+        shared_state: dict[str, Any] | None = None,
+    ) -> Iterator[StreamEvent]:
+        """Stream agents sequentially in real time, yielding token deltas, TTFT, and the final `FlowRunResult`."""
+        active_agents = list(agents if agents is not None else self._agents)
+        if not active_agents:
+            raise ValueError("no agents registered on flow; decorate with @flow.agent first")
+
+        root_frame = self.build_root_frame()
+        root_hash = root_frame.fork_through("memory_slice").root_prefix_hash() or ""
+        state = dict(shared_state or {})
+        prev_outputs: dict[str, Any] = {}
+        steps: list[StepRecord] = []
+        running_cost = 0.0
+
+        for ag in active_agents:
+            ctx = AgentContext(
+                task=task,
+                shared_state=state,
+                previous_outputs=dict(prev_outputs),
+                root_prefix_hash=root_hash,
+            )
+            step: StepRecord | None = None
+            for evt in self._stream_single_agent(ag, root_frame, root_hash, ctx):
+                yield evt
+                if evt.kind == "agent_done" and evt.step is not None:
+                    step = evt.step
+            assert step is not None
+            steps.append(step)
+            prev_outputs[ag.name] = step.output
+            running_cost += step.est_cost_usd
+            if self.max_cost_usd is not None and running_cost > self.max_cost_usd + 1e-9:
+                raise BudgetExceededError(
+                    f"flow `{self.name}` exceeded max_cost_usd=${self.max_cost_usd:.6f} "
+                    f"(spent ${running_cost:.6f} after agent `{ag.name}`)"
+                )
+
+        result = self._finalize(task, root_hash, steps)
+        yield StreamEvent(kind="flow_done", agent="", text=result.final_text, result=result)
 
     def run_parallel(
         self,
