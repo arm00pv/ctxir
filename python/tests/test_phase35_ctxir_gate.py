@@ -144,8 +144,10 @@ def test_ctxir_gate_cli_exit_codes_and_markdown_output(tmp_path: Path) -> None:
 def test_ctxir_gate_github_action_and_internal_gitignore() -> None:
     root = Path(__file__).resolve().parents[2]
     action_yml = (root / "actions" / "ctxir-gate" / "action.yml").read_text(encoding="utf-8")
+    runner_py = (root / "actions" / "ctxir-gate" / "gate_runner.py").read_text(encoding="utf-8")
     assert 'using: "composite"' in action_yml
-    assert "python -m ctxir gate" in action_yml
+    assert "gate_runner.py" in action_yml
+    assert '"ctxir"' in runner_py and '"gate"' in runner_py
     assert "GITHUB_STEP_SUMMARY" in action_yml
     assert "gh pr comment" in action_yml
 
